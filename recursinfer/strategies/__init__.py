@@ -11,4 +11,8 @@ def order_strategy_from_env():
         from .ewsjf import EWSJFStrategy
 
         return EWSJFStrategy.from_env()
+    if env_bool("RSI_AGING_ENABLE", False):
+        from .aging import AgingStrategy
+
+        return AgingStrategy.from_env()
     return None

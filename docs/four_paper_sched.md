@@ -39,3 +39,25 @@ score      = q_f * (w_base + w_urgency * C_s + w_fairness * log1p(cost_units))
 | `RSI_EWSJF_Q_LONG` | 1.0 | 长请求队列因子 |
 
 单卡实验结论（详见 `single_card/docs/01_EWSJF.md` 与 `results/results_week2_r1_r66.csv` 中 R25）：完整 EWSJF 评分在 1×910B + Qwen3-4B 饱和混合负载上容易让长请求较快 overtake 短请求，mixed c16 / 1:4 短 TTFT 均值回退明显，判为 C 级实验原型，默认不启用。
+
+## 2. Aging+APC（arXiv:2606.09061）
+
+实现文件：`recursinfer/strategies/aging.py`。
+
+启用后，等待队列按连续 aging 优先级从大到小排序：
+
+```text
+K_i = alpha * wait_seconds - beta * remaining_prompt_tokens
+```
+
+其中 `remaining_prompt_tokens = max(0, num_tokens - num_computed_tokens)`，等待时间从请求首次进入 `ReplayScheduler.waiting` 开始累计。等待越久 key 越大，剩余工作越少 key 越大；不再依赖硬阈值或 `long_max_wait_ms` 超时。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---:|---|
+| `RSI_AGING_ENABLE` | 0 | 是否启用 Aging+APC 连续优先级排序 |
+| `RSI_AGING_ALPHA` | 1000.0 | 等待时间权重（每秒） |
+| `RSI_AGING_BETA` | 1.0 | 剩余 prompt token 权重 |
+
+若同时设置 `RSI_EWSJF_ENABLE=1` 与 `RSI_AGING_ENABLE=1`，当前实现优先使用 EWSJF 排序；建议只开启一个。
+
+单卡实验结论（详见 `single_card/docs/02_Aging_APC.md`）：R11/R23/R24 跨会话复核显示 mixed c32 短 TTFT mean 可稳定降低约 21%~23%、短 P95 约 38%~40%，但吞吐收益不稳定且纯 short/long 负载有回退，判为 B 级“短请求时延优先”候选，默认不启用。

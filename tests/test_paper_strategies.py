@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from recursinfer.strategies import order_strategy_from_env
+from recursinfer.strategies.aging import AgingStrategy
 from recursinfer.strategies.ewsjf import EWSJFStrategy
 
 
@@ -81,3 +82,38 @@ class EWSJFTests(unittest.TestCase):
                 scheduler._strategy_seen_ns["l"] = scheduler._strategy_seen_ns["s"] + 2_000_000_000
                 scheduler.schedule()
                 self.assertEqual([r.request_id for r in scheduler.running], ["s", "l"])
+
+
+class AgingTests(unittest.TestCase):
+    def test_disabled_by_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(AgingStrategy.enabled())
+
+    def test_aged_long_beats_fresh_short(self):
+        strategy = AgingStrategy(alpha=1000.0, beta=1.0)
+        aged_long = Req("long", 4096)
+        fresh_short = Req("short", 512)
+        ordered = strategy.order(
+            [fresh_short, aged_long],
+            now_s=10.0,
+            seen_s={"long": 5.0, "short": 10.0},
+        )
+        self.assertEqual([r.request_id for r in ordered], ["long", "short"])
+
+    def test_young_long_does_not_beat_short(self):
+        strategy = AgingStrategy(alpha=1000.0, beta=1.0)
+        young_long = Req("long", 4096)
+        short = Req("short", 512)
+        ordered = strategy.order(
+            [young_long, short],
+            now_s=10.0,
+            seen_s={"long": 9.5, "short": 9.0},
+        )
+        self.assertEqual([r.request_id for r in ordered], ["short", "long"])
+
+    def test_factory_reads_env(self):
+        with patch.dict(os.environ, {"RSI_AGING_ENABLE": "1", "RSI_AGING_ALPHA": "900", "RSI_AGING_BETA": "1.3"}, clear=True):
+            strategy = order_strategy_from_env()
+            self.assertIsInstance(strategy, AgingStrategy)
+            self.assertEqual(strategy.alpha, 900.0)
+            self.assertEqual(strategy.beta, 1.3)
