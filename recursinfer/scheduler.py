@@ -8,8 +8,8 @@ from time import perf_counter_ns, time_ns
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from .replay import Policy, scheduling_limits
-from .strategies import order_strategy_from_env, ppas_from_env
-from .strategies.common import request_id
+from .strategies import order_strategy_from_env, ppas_from_env, vel_from_env
+from .strategies.common import env_bool, request_id
 from .utility import blocks
 
 
@@ -25,6 +25,8 @@ class ReplayScheduler(Scheduler):
         self._feedback = None
         self._order_strategy = order_strategy_from_env()
         self._ppas = ppas_from_env()
+        self._velserve = vel_from_env()
+        self._velserve_combo = env_bool("RSI_PPAS_VELSERVE_COMBO", False)
         self._strategy_seen_ns = {}
         self.emit(
             "ready",
@@ -109,8 +111,15 @@ class ReplayScheduler(Scheduler):
     def _adjust_budget(self, policy_budget):
         """Tighten the active policy token budget using optional strategies."""
         budget = int(policy_budget)
+        pressure = False
         if self._ppas is not None:
-            budget, _pressure = self._ppas.select(budget, self.running, self.waiting)
+            budget, pressure = self._ppas.select(budget, self.running, self.waiting)
+        if self._velserve is not None:
+            vel_budget = self._velserve.budget(policy_budget)
+            if self._ppas is not None and self._velserve_combo and pressure:
+                budget = vel_budget
+            else:
+                budget = min(budget, vel_budget)
         return max(1, min(int(policy_budget), budget))
 
     def _load_planner(self, planner):
@@ -223,10 +232,17 @@ class ReplayScheduler(Scheduler):
             self.max_num_running_reqs = action["seqs"]
             self.max_num_scheduled_tokens = self._adjust_budget(action["budget"])
             self.kv_cache_manager.watermark_blocks = action["watermark"]
+        started_ns = perf_counter_ns()
         try:
             result = super().schedule(*args, **kwargs)
         finally:
             self.scheduler_reserve_full_isl = reserve_full
+        if (
+            self._velserve is not None
+            and self.seq is not None
+            and any(getattr(r, "num_output_tokens", 0) > 0 for r in self.running)
+        ):
+            self._velserve.observe((perf_counter_ns() - started_ns) / 1e6)
         if self.seq is not None and (self.requests or result.total_num_scheduled_tokens):
             if self._feedback is not None:
                 self._feedback.dispatched(self._decision_ns, list(result.num_scheduled_tokens.values()))

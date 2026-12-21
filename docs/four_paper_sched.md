@@ -95,3 +95,37 @@ pressure -> Bcap；否则 -> Bmax
 说明：当 `planner` 为 `experience` / `frozen` 时，`Feedback.decide` 仍按原 policy 的 `action["budget"]` 做准入预测；P-PAS+ 仅收紧实际 `max_num_scheduled_tokens`。若需完全一致的联合规划，可在 `single_card/` 的独立 overlay 中参考更完整的单卡版本。
 
 单卡实验结论（详见 `single_card/docs/03_PPAS.md`）：`ppas_bcap1024_srf` 相对 `srf_cap_tb2048` 在 mixed c32 上吞吐 +2.07%~+3.26%、TPOT mean -9.1%~-10.2%，但总 TTFT P95 +10.1%~+11.1%，判为 B 级吞吐/TPOT 优先候选，默认不启用。
+
+## 4. VelServe（arXiv:2611.18392）
+
+实现文件：`recursinfer/strategies/velserve.py`。
+
+启用后，`ReplayScheduler` 记录每个含 decode running 请求的调度步耗时，维护最近 `WINDOW` 步延迟窗口；每 `CALIB_EVERY` 个观测计算窗口 P95（`tail_ms`）：
+
+- `tail_ms > TARGET_MS`：`current_budget -= SHRINK`
+- `tail_ms < 0.85 * TARGET_MS`：`current_budget += GROW`
+- 预算始终限制在 `[MIN_BUDGET, MAX_BUDGET]`，并与当前 policy budget 取 `min` 后生效（不突破 policy 上界与 receipt 校验）。
+
+与 P-PAS+ 组合：设置 `RSI_PPAS_VELSERVE_COMBO=1` 且同时启用两者时，压力态预算改用 VelServe 校准值（“P-PAS 决定何时收缩，VelServe 决定收缩到多少”）；非压力态仍按原 P-PAS+ / policy 逻辑。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---:|---|
+| `RSI_VELSERVE_ENABLE` | 0 | 是否启用 VelServe 尾部校准预算 |
+| `RSI_VELSERVE_TARGET_MS` | 140.0 | 目标迭代延迟（ms） |
+| `RSI_VELSERVE_MIN_BUDGET` | 1024 | 预算下界 |
+| `RSI_VELSERVE_MAX_BUDGET` | 2048 | 预算上界 |
+| `RSI_VELSERVE_WINDOW` | 128 | 延迟滚动窗口长度（最小 8） |
+| `RSI_VELSERVE_CALIB_EVERY` | 32 | 每多少个观测校准一次 |
+| `RSI_VELSERVE_SHRINK` | 128 | 超目标时预算收缩步长 |
+| `RSI_VELSERVE_GROW` | 64 | 低于 0.85 目标时预算增长步长 |
+| `RSI_VELSERVE_INIT_BUDGET` | 2048 | 初始预算（限制在上下界内） |
+| `RSI_PPAS_VELSERVE_COMBO` | 0 | 与 P-PAS+ 组合时允许 VelServe 驱动压力态预算 |
+
+单卡实验结论（详见 `single_card/docs/04_VelServe.md`）：R20 `velserve_tail120_min1536` 在混合负载降低 TPOT 均值约 1.8%~2.7%，但 mixed c32 短 TTFT P95 +21.0%；R22 与 P-PAS+ 组合未超过单独 P-PAS+，均判 C 级组件候选，默认不启用。
+
+## 组合与默认行为
+
+- 所有 `RSI_*_ENABLE` 开关默认关闭；默认情况下 `ReplayScheduler` 行为与上游完全一致。
+- 队列排序策略与预算策略可同时开启；但 EWSJF 与 Aging 同时开启时仅 EWSJF 生效（见 `order_strategy_from_env()`）。
+- 所有预算类策略只能把 `max_num_scheduled_tokens` 从当前 policy 上界向下收紧，不会突破 `Policy` 校验与 `replay.receipt()` 检查。
+- 更完整的单卡 910B + Qwen3-4B 版本（含 aged-release、两阶段释放、软准入等后续迭代、历史 CSV 与复现脚本）位于 `single_card/`，仅作独立参考与复现，不参与上游代码合并。

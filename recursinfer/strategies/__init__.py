@@ -25,3 +25,12 @@ def ppas_from_env():
     from .ppas import PPASStrategy
 
     return PPASStrategy.from_env()
+
+
+def vel_from_env():
+    """Return the optional VelServe tail-calibrated budget strategy, if enabled."""
+    if not env_bool("RSI_VELSERVE_ENABLE", False):
+        return None
+    from .velserve import VelServeStrategy
+
+    return VelServeStrategy.from_env()

@@ -6,10 +6,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from recursinfer.strategies import order_strategy_from_env, ppas_from_env
+from recursinfer.strategies import order_strategy_from_env, ppas_from_env, vel_from_env
 from recursinfer.strategies.aging import AgingStrategy
 from recursinfer.strategies.ewsjf import EWSJFStrategy
 from recursinfer.strategies.ppas import PPASStrategy
+from recursinfer.strategies.velserve import VelServeStrategy
 
 
 class Req:
@@ -158,3 +159,47 @@ class PPASTests(unittest.TestCase):
         budget, pressure = strategy.select(4096, [], [])
         self.assertFalse(pressure)
         self.assertEqual(budget, 3072)
+
+
+class VelServeTests(unittest.TestCase):
+    def test_disabled_by_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(VelServeStrategy.enabled())
+            self.assertIsNone(vel_from_env())
+
+    def test_budget_clamped_to_policy_ceiling(self):
+        strategy = VelServeStrategy(min_budget=1024, max_budget=2048, init_budget=2048)
+        self.assertEqual(strategy.budget(4096), 2048)
+        self.assertEqual(strategy.budget(1024), 1024)
+        self.assertEqual(strategy.budget(512), 512)
+
+    def test_tail_calibration_shrinks_and_grows(self):
+        strategy = VelServeStrategy(
+            target_ms=140.0,
+            min_budget=1024,
+            max_budget=2048,
+            window=16,
+            calib_every=16,
+            shrink=128,
+            grow=64,
+            init_budget=2048,
+        )
+        for _ in range(16):
+            strategy.observe(200.0)
+        self.assertEqual(strategy.current_budget, 1920)
+        self.assertEqual(strategy.budget_changes, 1)
+        for _ in range(16):
+            strategy.observe(50.0)
+        self.assertEqual(strategy.current_budget, 1984)
+        self.assertEqual(strategy.budget_changes, 2)
+
+    def test_factory_reads_env(self):
+        with patch.dict(
+            os.environ,
+            {"RSI_VELSERVE_ENABLE": "1", "RSI_VELSERVE_TARGET_MS": "120", "RSI_VELSERVE_MIN_BUDGET": "1536"},
+            clear=True,
+        ):
+            strategy = vel_from_env()
+            self.assertIsInstance(strategy, VelServeStrategy)
+            self.assertEqual(strategy.target_ms, 120.0)
+            self.assertEqual(strategy.min_budget, 1536)
