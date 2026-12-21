@@ -1,0 +1,14 @@
+"""Optional paper-inspired scheduling strategies (all disabled by default)."""
+
+from __future__ import annotations
+
+from .common import env_bool
+
+
+def order_strategy_from_env():
+    """Return the active waiting-queue ordering strategy, if any."""
+    if env_bool("RSI_EWSJF_ENABLE", False):
+        from .ewsjf import EWSJFStrategy
+
+        return EWSJFStrategy.from_env()
+    return None

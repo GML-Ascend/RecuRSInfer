@@ -1,0 +1,83 @@
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from recursinfer.strategies import order_strategy_from_env
+from recursinfer.strategies.ewsjf import EWSJFStrategy
+
+
+class Req:
+    def __init__(self, rid, prompt, output=0, arrival=0.0):
+        self.request_id = rid
+        self.num_tokens = prompt
+        self.num_prompt_tokens = prompt
+        self.num_computed_tokens = 0
+        self.max_tokens = 256
+        self.num_output_tokens = output
+        self.arrival_time = arrival
+
+
+class MockScheduler:
+    def __init__(self):
+        self.policy = "fcfs"
+        self.max_num_running_reqs, self.max_num_scheduled_tokens = 16, 4096
+        self.kv_cache_config = types.SimpleNamespace(num_blocks=48)
+        self.kv_cache_manager = types.SimpleNamespace(usage=0.8)
+        self.requests, self.running, self.waiting = {}, [], []
+        self.block_size = 1024
+
+    def add_request(self, request):
+        self.requests[getattr(request, "request_id", request)] = request
+        self.waiting.append(request)
+
+    def schedule(self):
+        self.running.extend(self.waiting)
+        self.waiting.clear()
+        return types.SimpleNamespace(total_num_scheduled_tokens=128, num_scheduled_tokens={"req": 128})
+
+
+class EWSJFTests(unittest.TestCase):
+    def test_disabled_by_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(EWSJFStrategy.enabled())
+            self.assertIsNone(order_strategy_from_env())
+
+    def test_score_prefers_aged_short_over_fresh_long(self):
+        strategy = EWSJFStrategy()
+        short = strategy.score(512, 1.0)
+        long = strategy.score(4096, 0.0)
+        self.assertGreater(short, long)
+
+    def test_order_uses_seen_wait_time(self):
+        strategy = EWSJFStrategy()
+        old_short = Req("s", 512)
+        fresh_long = Req("l", 4096)
+        ordered = strategy.order([fresh_long, old_short], now_s=10.0, seen_s={"s": 9.0, "l": 10.0})
+        self.assertEqual([r.request_id for r in ordered], ["s", "l"])
+
+    def test_scheduler_reorders_without_planner(self):
+        parent = types.ModuleType("vllm.v1.core.sched.scheduler")
+        parent.Scheduler = MockScheduler
+        env = {"RSI_RUN": "", "RSI_EWSJF_ENABLE": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            env["RSI_RUN"] = tmp
+            with patch.dict(os.environ, env, clear=False), patch.dict(
+                sys.modules, {parent.__name__: parent}
+            ):
+                from recursinfer.replay import Policy, save
+                from recursinfer.scheduler import ReplayScheduler
+
+                scheduler = ReplayScheduler()
+                save(Path(tmp) / "active.json", dict(wave="w", policy=vars(Policy())))
+                old_short = Req("s", 512)
+                fresh_long = Req("l", 4096)
+                scheduler.add_request(fresh_long)
+                scheduler.add_request(old_short)
+                scheduler._strategy_seen_ns["s"] = scheduler._strategy_seen_ns["s"] - 2_000_000_000
+                scheduler._strategy_seen_ns["l"] = scheduler._strategy_seen_ns["s"] + 2_000_000_000
+                scheduler.schedule()
+                self.assertEqual([r.request_id for r in scheduler.running], ["s", "l"])

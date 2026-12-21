@@ -8,6 +8,8 @@ from time import perf_counter_ns, time_ns
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from .replay import Policy, scheduling_limits
+from .strategies import order_strategy_from_env
+from .strategies.common import request_id
 from .utility import blocks
 
 
@@ -21,6 +23,8 @@ class ReplayScheduler(Scheduler):
         self._request_tags = {}
         self._model = None
         self._feedback = None
+        self._order_strategy = order_strategy_from_env()
+        self._strategy_seen_ns = {}
         self.emit(
             "ready",
             limit=self.limit,
@@ -51,6 +55,7 @@ class ReplayScheduler(Scheduler):
                 if not continuing:
                     self._request_tags = {}
                     self._ingress_ns = []
+                    self._strategy_seen_ns = {}
                 if not continuing or p.get("planner") != "experience":
                     self._load_planner(p.get("planner"))
                 self._rsi_age = {}
@@ -64,6 +69,8 @@ class ReplayScheduler(Scheduler):
                     watermark_blocks=blocks,
                     capacity=self.kv_cache_config.num_blocks,
                 )
+        if self._order_strategy is not None:
+            self._strategy_seen_ns.setdefault(request_id(request), time_ns())
         if self._collect and self.seq is not None:
             tag = len(self._request_tags)
             self._request_tags[request.request_id] = tag
@@ -77,6 +84,26 @@ class ReplayScheduler(Scheduler):
                 ingress_ns=ingress,
             )
         return super().add_request(request)
+
+    def _apply_order_strategy(self):
+        """Reorder the FCFS waiting queue when an optional order strategy is enabled."""
+        if self._order_strategy is None or not len(self.waiting):
+            return
+        pending = list(self.waiting)
+        now_s = time_ns() / 1e9
+        seen_s = {rid: stamp / 1e9 for rid, stamp in self._strategy_seen_ns.items()}
+        ordered = self._order_strategy.order(pending, now_s, seen_s)
+        if [id(req) for req in ordered] == [id(req) for req in pending]:
+            return
+        pop_request = getattr(self.waiting, "pop_request", None)
+        add_request = getattr(self.waiting, "add_request", None)
+        if callable(pop_request) and callable(add_request):
+            for _ in pending:
+                pop_request()
+            for req in ordered:
+                add_request(req)
+        else:
+            self.waiting[:] = ordered
 
     def _load_planner(self, planner):
         self._feedback = None
@@ -183,6 +210,8 @@ class ReplayScheduler(Scheduler):
             action = scheduling_limits(self._rsi_policy, before["R"], self.kv_cache_config.num_blocks)
             if self._rsi_policy.get("planner"):
                 lookahead = self._select(action)
+            elif self._order_strategy is not None:
+                self._apply_order_strategy()
             self.max_num_running_reqs = action["seqs"]
             self.max_num_scheduled_tokens = action["budget"]
             self.kv_cache_manager.watermark_blocks = action["watermark"]
