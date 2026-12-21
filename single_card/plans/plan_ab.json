@@ -1,0 +1,48 @@
+{
+  "configs": [
+    {
+      "tag": "baseline",
+      "env": {},
+      "server_args": [],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    },
+    {
+      "tag": "cfg_lpt1024",
+      "env": {},
+      "server_args": ["--long-prefill-token-threshold", "1024"],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    },
+    {
+      "tag": "srf_only",
+      "env": {"SCHED_SRF_ENABLED": "1", "SCHED_SRF_THRESHOLD": "1024", "SCHED_SRF_LONG_MAX_WAIT_MS": "2000", "SCHED_DYNAMIC_CAP": "0"},
+      "server_args": ["--scheduler-cls", "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    },
+    {
+      "tag": "srf_cap",
+      "env": {"SCHED_SRF_ENABLED": "1", "SCHED_SRF_THRESHOLD": "1024", "SCHED_SRF_LONG_MAX_WAIT_MS": "2000", "SCHED_DYNAMIC_CAP": "1", "SCHED_CAP_MAX": "2048", "SCHED_CAP_MIN": "256", "SCHED_CAP_INIT": "1024", "SCHED_CAP_FIXED": "0", "SCHED_TARGET_TBT_MS": "0"},
+      "server_args": ["--scheduler-cls", "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    }
+  ]
+}

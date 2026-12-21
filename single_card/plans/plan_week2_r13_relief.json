@@ -1,0 +1,37 @@
+{
+  "configs": [
+    {
+      "tag": "srf_cap_tb2048_control_r13",
+      "env": {"SCHED_SRF_ENABLED": "1", "SCHED_SRF_THRESHOLD": "1024", "SCHED_SRF_LONG_MAX_WAIT_MS": "2000", "SCHED_AGING_QUEUE": "0", "SCHED_PPAS_PLUS": "0", "SCHED_DYNAMIC_CAP": "1", "SCHED_CAP_MAX": "2048", "SCHED_CAP_MIN": "256", "SCHED_CAP_INIT": "1024", "SCHED_CAP_FIXED": "0", "SCHED_TARGET_TBT_MS": "0", "SCHED_TOKEN_BUDGET": "2048", "SCHED_TOKEN_BUDGET_SHORT": "0", "SCHED_TOKEN_BUDGET_LONG": "0", "SCHED_TOKEN_BUDGET_LOW": "0", "SCHED_TOKEN_BUDGET_HIGH": "0", "SCHED_BUDGET_WAIT_HIGH": "0"},
+      "server_args": ["--scheduler-cls", "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    },
+    {
+      "tag": "ppas_bcap1024_srf_relief2048",
+      "env": {"SCHED_SRF_ENABLED": "1", "SCHED_SRF_THRESHOLD": "1024", "SCHED_SRF_LONG_MAX_WAIT_MS": "2000", "SCHED_AGING_QUEUE": "0", "SCHED_DYNAMIC_CAP": "0", "SCHED_PPAS_PLUS": "1", "SCHED_PPAS_BMAX": "8192", "SCHED_PPAS_BCAP": "1024", "SCHED_PPAS_NTH": "2", "SCHED_PPAS_ND_LARGE": "2", "SCHED_PPAS_TLARGE": "2048", "SCHED_PPAS_LONG_RELIEF": "1", "SCHED_PPAS_RELIEF_BMAX": "2048", "SCHED_TOKEN_BUDGET": "0", "SCHED_TOKEN_BUDGET_SHORT": "0", "SCHED_TOKEN_BUDGET_LONG": "0", "SCHED_TOKEN_BUDGET_LOW": "0", "SCHED_TOKEN_BUDGET_HIGH": "0", "SCHED_BUDGET_WAIT_HIGH": "0"},
+      "server_args": ["--scheduler-cls", "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    },
+    {
+      "tag": "ppas_bcap1024_srf_relief4096",
+      "env": {"SCHED_SRF_ENABLED": "1", "SCHED_SRF_THRESHOLD": "1024", "SCHED_SRF_LONG_MAX_WAIT_MS": "2000", "SCHED_AGING_QUEUE": "0", "SCHED_DYNAMIC_CAP": "0", "SCHED_PPAS_PLUS": "1", "SCHED_PPAS_BMAX": "8192", "SCHED_PPAS_BCAP": "1024", "SCHED_PPAS_NTH": "2", "SCHED_PPAS_ND_LARGE": "2", "SCHED_PPAS_TLARGE": "2048", "SCHED_PPAS_LONG_RELIEF": "1", "SCHED_PPAS_RELIEF_BMAX": "4096", "SCHED_TOKEN_BUDGET": "0", "SCHED_TOKEN_BUDGET_SHORT": "0", "SCHED_TOKEN_BUDGET_LONG": "0", "SCHED_TOKEN_BUDGET_LOW": "0", "SCHED_TOKEN_BUDGET_HIGH": "0", "SCHED_BUDGET_WAIT_HIGH": "0"},
+      "server_args": ["--scheduler-cls", "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"],
+      "workloads": [
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 16, "limit": 32, "timeout": 900},
+        {"dataset": "mixed_512_4096.jsonl", "workload": "mixed", "concurrency": 32, "limit": 64, "timeout": 1200},
+        {"dataset": "short_512.jsonl", "workload": "short", "concurrency": 16, "limit": 64, "timeout": 600},
+        {"dataset": "long_4096.jsonl", "workload": "long", "concurrency": 8, "limit": 16, "timeout": 900}
+      ]
+    }
+  ]
+}

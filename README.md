@@ -49,6 +49,10 @@ python -m recursinfer
 
 本轮训练中，合批目标为 7 条时的得分高于 10 条。程序选定 7 条后，才用新请求做独立测试。[查看这次实验的完整决策过程](docs/EXPERIENCE.md)。
 
+## 可选：四篇论文调度策略与单卡版本
+
+原生 `ReplayScheduler` 默认行为保持不变。仓库另外提供四组默认关闭的环境变量开关（EWSJF、Aging+APC、P-PAS/P-PAS+、VelServe），详见 [四篇论文调度优化](docs/four_paper_sched.md)。我们在 **1×Ascend 910B 32GB + Qwen3-4B BF16** 上验证过的独立单卡版本、历史结果和复现脚本保存在 [single_card](single_card/README.md)；该目录仅作为单卡验证版本独立保存，不参与上游代码合并。
+
 ## 开源许可
 
 RecuRSInfer 采用 [Apache License 2.0](LICENSE)。
