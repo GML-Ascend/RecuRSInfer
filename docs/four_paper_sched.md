@@ -61,3 +61,37 @@ K_i = alpha * wait_seconds - beta * remaining_prompt_tokens
 若同时设置 `RSI_EWSJF_ENABLE=1` 与 `RSI_AGING_ENABLE=1`，当前实现优先使用 EWSJF 排序；建议只开启一个。
 
 单卡实验结论（详见 `single_card/docs/02_Aging_APC.md`）：R11/R23/R24 跨会话复核显示 mixed c32 短 TTFT mean 可稳定降低约 21%~23%、短 P95 约 38%~40%，但吞吐收益不稳定且纯 short/long 负载有回退，判为 B 级“短请求时延优先”候选，默认不启用。
+
+## 3. P-PAS / P-PAS+（arXiv:2608.15171）
+
+实现文件：`recursinfer/strategies/ppas.py`。
+
+启用后，每步在 `scheduling_limits()` 得到 policy 上界后，根据当前 running / waiting 状态选择本步实际 token budget。该实现**只收紧、不超过当前 policy budget**，因此不改变 `Policy` 字段与 engine receipt 校验规则。
+
+```text
+N_p = running_prefill_count + waiting_count
+N_d = running_decode_count
+pressure = (N_p >= Nth and N_d > 0)
+           or (running_prefill_count == 1 and N_d >= Nd_large
+               and max_remaining_prompt >= Tlarge)
+
+pressure -> Bcap；否则 -> Bmax
+若 LONG_RELIEF 开启且 pressure 且等待队列无短请求 -> RELIEF_BMAX
+最终 budget = min(policy_budget, candidate)
+```
+
+| 环境变量 | 默认值 | 说明 |
+|---|---:|---|
+| `RSI_PPAS_ENABLE` | 0 | 是否启用 P-PAS+ 压力预算 |
+| `RSI_PPAS_BMAX` | 4096 | 非压力态候选预算 |
+| `RSI_PPAS_BCAP` | 2048 | 压力态候选预算（单卡实验常用 1024/1536） |
+| `RSI_PPAS_NTH` | 2 | `N_p` 压力阈值 |
+| `RSI_PPAS_ND_LARGE` | 2 | 大 prefill 重叠 decode 数阈值 |
+| `RSI_PPAS_TLARGE` | 2048 | 大 prefill 剩余 prompt token 阈值 |
+| `RSI_PPAS_LONG_RELIEF` | 0 | 压力态且无短请求等待时放宽到 `RELIEF_BMAX` |
+| `RSI_PPAS_RELIEF_BMAX` | 4096 | long-relief 候选预算 |
+| `RSI_PPAS_SHORT_THRESHOLD` | 1024 | long-relief 判定短请求的 prompt token 阈值 |
+
+说明：当 `planner` 为 `experience` / `frozen` 时，`Feedback.decide` 仍按原 policy 的 `action["budget"]` 做准入预测；P-PAS+ 仅收紧实际 `max_num_scheduled_tokens`。若需完全一致的联合规划，可在 `single_card/` 的独立 overlay 中参考更完整的单卡版本。
+
+单卡实验结论（详见 `single_card/docs/03_PPAS.md`）：`ppas_bcap1024_srf` 相对 `srf_cap_tb2048` 在 mixed c32 上吞吐 +2.07%~+3.26%、TPOT mean -9.1%~-10.2%，但总 TTFT P95 +10.1%~+11.1%，判为 B 级吞吐/TPOT 优先候选，默认不启用。

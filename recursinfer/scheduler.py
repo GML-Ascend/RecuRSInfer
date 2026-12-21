@@ -8,7 +8,7 @@ from time import perf_counter_ns, time_ns
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from .replay import Policy, scheduling_limits
-from .strategies import order_strategy_from_env
+from .strategies import order_strategy_from_env, ppas_from_env
 from .strategies.common import request_id
 from .utility import blocks
 
@@ -24,6 +24,7 @@ class ReplayScheduler(Scheduler):
         self._model = None
         self._feedback = None
         self._order_strategy = order_strategy_from_env()
+        self._ppas = ppas_from_env()
         self._strategy_seen_ns = {}
         self.emit(
             "ready",
@@ -104,6 +105,13 @@ class ReplayScheduler(Scheduler):
                 add_request(req)
         else:
             self.waiting[:] = ordered
+
+    def _adjust_budget(self, policy_budget):
+        """Tighten the active policy token budget using optional strategies."""
+        budget = int(policy_budget)
+        if self._ppas is not None:
+            budget, _pressure = self._ppas.select(budget, self.running, self.waiting)
+        return max(1, min(int(policy_budget), budget))
 
     def _load_planner(self, planner):
         self._feedback = None
@@ -213,7 +221,7 @@ class ReplayScheduler(Scheduler):
             elif self._order_strategy is not None:
                 self._apply_order_strategy()
             self.max_num_running_reqs = action["seqs"]
-            self.max_num_scheduled_tokens = action["budget"]
+            self.max_num_scheduled_tokens = self._adjust_budget(action["budget"])
             self.kv_cache_manager.watermark_blocks = action["watermark"]
         try:
             result = super().schedule(*args, **kwargs)

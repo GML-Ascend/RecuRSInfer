@@ -16,3 +16,12 @@ def order_strategy_from_env():
 
         return AgingStrategy.from_env()
     return None
+
+
+def ppas_from_env():
+    """Return the optional P-PAS/P-PAS+ budget strategy, if enabled."""
+    if not env_bool("RSI_PPAS_ENABLE", False):
+        return None
+    from .ppas import PPASStrategy
+
+    return PPASStrategy.from_env()

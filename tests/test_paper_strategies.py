@@ -6,9 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from recursinfer.strategies import order_strategy_from_env
+from recursinfer.strategies import order_strategy_from_env, ppas_from_env
 from recursinfer.strategies.aging import AgingStrategy
 from recursinfer.strategies.ewsjf import EWSJFStrategy
+from recursinfer.strategies.ppas import PPASStrategy
 
 
 class Req:
@@ -117,3 +118,43 @@ class AgingTests(unittest.TestCase):
             self.assertIsInstance(strategy, AgingStrategy)
             self.assertEqual(strategy.alpha, 900.0)
             self.assertEqual(strategy.beta, 1.3)
+
+
+class PPASTests(unittest.TestCase):
+    def test_disabled_by_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(PPASStrategy.enabled())
+            self.assertIsNone(ppas_from_env())
+
+    def test_pressure_uses_bcap_and_respects_policy_ceiling(self):
+        strategy = PPASStrategy(bmax=4096, bcap=2048, nth=2, nd_large=2, tlarge=2048)
+        running = [Req("d1", 128, output=10), Req("d2", 128, output=10)]
+        waiting = [Req("w1", 512), Req("w2", 512)]
+        budget, pressure = strategy.select(1024, running, waiting)
+        self.assertTrue(pressure)
+        self.assertEqual(budget, 1024)  # policy ceiling wins over Bcap
+        budget2, _ = strategy.select(4096, running, waiting)
+        self.assertEqual(budget2, 2048)
+
+    def test_large_prefill_pressure_without_waiting(self):
+        strategy = PPASStrategy(tlarge=2048)
+        running = [Req("p", 4096, output=0), Req("d1", 128, output=10), Req("d2", 128, output=10)]
+        budget, pressure = strategy.select(4096, running, [])
+        self.assertTrue(pressure)
+        self.assertEqual(budget, 2048)
+
+    def test_non_pressure_uses_bmax_and_long_relief(self):
+        strategy = PPASStrategy(bmax=3072, bcap=2048, long_relief=True, relief_bmax=4096)
+        running = [Req("d1", 128, output=10)]
+        waiting = [Req("w1", 512), Req("w2", 512)]  # 3 prefills incl. running -> pressure
+        budget, pressure = strategy.select(4096, running, waiting)
+        self.assertTrue(pressure)
+        # waiting contains short requests, so long relief does not fire
+        self.assertEqual(budget, 2048)
+        long_waiting = [Req("w1", 4096), Req("w2", 4096)]
+        budget, pressure = strategy.select(4096, running, long_waiting)
+        self.assertTrue(pressure)
+        self.assertEqual(budget, 4096)  # long relief, clamped to policy 4096
+        budget, pressure = strategy.select(4096, [], [])
+        self.assertFalse(pressure)
+        self.assertEqual(budget, 3072)
