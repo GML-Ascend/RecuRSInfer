@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -eo pipefail
+cd "$(dirname "$0")"
+: "${MODEL:?Set MODEL to a local model directory}"
+export RSI_RUN="$(realpath -m "${RSI_RUN:-runs/default}")"
+mkdir -p "$RSI_RUN"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export TOKENIZERS_PARALLELISM=false
+export HF_HUB_OFFLINE=1
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+scheduler=()
+export RSI_EXEC=decode_graph
+execution=(--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16]}')
+profiler=()
+if [[ "${PROFILE:-0}" == 1 ]]; then
+  mkdir -p "$RSI_RUN/profile"
+  settings=$(python -c 'import os,json;print(json.dumps(dict(profiler="torch",torch_profiler_dir=os.environ["RSI_RUN"]+"/profile",torch_profiler_with_stack=False,torch_profiler_record_shapes=True)))')
+  profiler=(--profiler-config "$settings")
+fi
+cache=()
+if [[ -n "${KV_BLOCKS:-}" ]]; then
+  cache=(--num-gpu-blocks-override "$KV_BLOCKS")
+fi
+if [[ "${NATIVE:-0}" != 1 ]]; then
+  scheduler=(--scheduler-cls recursinfer.scheduler.ReplayScheduler)
+fi
+echo "$$" > "$RSI_RUN/server.pid"
+exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
+  --served-model-name replay --tensor-parallel-size "${TP:-2}" \
+  --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens 4096 \
+  --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
+  --enable-chunked-prefill --no-enable-prefix-caching --no-async-scheduling \
+  "${scheduler[@]}" "${cache[@]}" "${profiler[@]}" "${execution[@]}" \
+  --generation-config vllm "$@"

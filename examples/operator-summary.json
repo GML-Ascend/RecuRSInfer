@@ -1,0 +1,53 @@
+{
+  "execution": "decode_graph",
+  "model": "Qwen3.6-35B-A3B",
+  "device": "Ascend-910B3",
+  "runtime": "vllm-ascend-0.30.0-cann9.2.1",
+  "profile_requests": 3,
+  "decode_steps": 7,
+  "covered_steps": [
+    7,
+    7
+  ],
+  "operators": [
+    {
+      "op": "GroupedMatmul",
+      "input_shapes": "32,2048;256,2048,512;;;;;;256",
+      "input_types": "DT_BF16;DT_BF16;FLOAT;UINT64;FLOAT;FLOAT16;FLOAT16;INT64",
+      "output_shapes": "32,512",
+      "calls": 480,
+      "device_us": 27210.56,
+      "median_us": 57.77,
+      "share": 0.1350893,
+      "ranks": 2
+    },
+    {
+      "op": "GroupedMatmul",
+      "input_shapes": "32,256;256,256,2048;;;;;;256",
+      "input_types": "DT_BF16;DT_BF16;FLOAT;UINT64;FLOAT;FLOAT16;FLOAT16;INT64",
+      "output_shapes": "32,2048",
+      "calls": 480,
+      "device_us": 17452.56,
+      "median_us": 36.32,
+      "share": 0.0866448,
+      "ranks": 2
+    },
+    {
+      "op": "MatMulV2",
+      "input_shapes": "4,2048;6144,2048",
+      "input_types": "DT_BF16;DT_BF16",
+      "output_shapes": "4,6144",
+      "calls": 360,
+      "device_us": 10604.54,
+      "median_us": 29.39,
+      "share": 0.0526472,
+      "ranks": 2
+    }
+  ],
+  "dry_run": true,
+  "passed": false,
+  "distinct_services": true,
+  "profiler_during_acceptance": false,
+  "pairs": 5,
+  "matched_requests_per_arm": 80
+}

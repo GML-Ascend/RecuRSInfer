@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RecuRSInfer · 推理调度实验报告</title>
+<style>
+:root{--ink:#152e40;--blue:#37677f;--teal:#006e61;--line:#dbe5e9;--mute:#506778;--tint:#e4f5ef;--warn:#9c4727}
+*{box-sizing:border-box}body{margin:0;background:#f3f6f7;color:var(--ink);font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1150px;margin:auto;padding:28px 22px 54px}
+header,section{background:white;border:1px solid var(--line);border-radius:12px;padding:22px 26px;margin:0 0 16px}
+header{background:#122f43;color:white;border:0;padding:24px 28px}
+h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:19px}header p{color:#c0dae3;margin-top:6px}
+section>p{color:var(--mute);margin:6px 0 12px;font-size:14px}
+.flex{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.tag{padding:3px 13px;border-radius:20px;background:#fff1e2;color:#88401f;font-weight:600}
+.tag.pass,.focus{background:var(--tint);color:var(--teal)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:18px;margin:18px 0}
+.card{padding:0 12px;border-left:3px solid #619eb3}.card:last-child{border-color:var(--teal)}
+.card b{display:block;font-weight:600;font-size:25px;line-height:1.4}.card small{font-size:13px;color:var(--mute)}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+th{color:var(--mute);font-weight:600;background:#f3f7f9}
+td,th{text-align:right;padding:8px 10px;border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}tr:last-child td{border:0}
+td.bad{color:var(--warn)}td.ok{color:var(--teal)}
+button,select{font:inherit;color:var(--ink);background:white;border:1px solid #afc4cd;border-radius:6px;padding:4px 10px;cursor:pointer}
+button[aria-pressed=true]{background:var(--teal);border-color:var(--teal);color:#fff}
+button{margin:3px 5px 3px 0}#detail{padding:12px 16px;margin:10px 0;background:#eef6f8;border-radius:7px}
+#trials tr[data-i]{cursor:pointer}#trials tr[data-i]:hover{outline:1px solid var(--blue);outline-offset:-1px}
+#trials td button{font-size:13px;min-width:94px}
+#status{font-size:14px}#gates{font-size:14px;margin-top:10px}
+.gate{display:flex;gap:10px;align-items:center;padding:5px 0}.gate b{min-width:170px;font-weight:600}
+.note{margin-top:12px;color:var(--mute);font-size:13px}
+@media(max-width:740px){main{padding:10px}header,section{padding:15px}h1{font-size:21px}.grid{grid-template-columns:1fr 1fr;gap:15px}.gate{display:block}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="flex"><h1>RecuRSInfer · 推理调度实验报告</h1><span class="tag" id="status"></span></div>
+<p id="subtitle"></p></header>
+<section>
+<h2>独立验收</h2>
+<p id="goal"></p>
+<p>每组回放相同请求。候选参数和预测窗口在验收前锁定，测试请求不进入经验库。</p>
+<div class="grid" id="cards"></div>
+<div class="scroll"><table id="results"></table></div>
+<div id="gates"></div><p class="note" id="devices"></p>
+</section>
+<section>
+<div class="flex"><h2>联合选参与真实反馈</h2><div id="filters"></div></div>
+<p id="method">点选批次查看当时的预测和回放结果。每行只用此前可见的训练样本重新拟合。已有经验为 0 时采用固定起点。</p>
+<div id="detail" aria-live="polite"></div>
+<div class="scroll"><table id="trials"></table></div>
+<p class="note">KV 上限按单请求的未来 token 数计，水位按全部物理块的比例计。S 用相对于冻结参照的输出吞吐比和达标吞吐比的几何平均，乘以首 token 尾时延惩罚系数。抢占或答对数低于参照时记零分。</p>
+</section>
+<section>
+<h2>锁定策略与逐批结果</h2>
+<p id="locked"></p>
+<div class="scroll"><table id="batches"></table></div>
+<p class="note">输出一致性以整批生成 token 摘要判定。累计吞吐按所有批次的 token 总数除以总秒数计算。首 token 时延取各批 P95 的均值。</p>
+</section>
+</main>
+<script id="summary" type="application/json">__JOINT_DATA__</script>
+<script>
+const d=JSON.parse(document.getElementById('summary').textContent), el=id=>document.getElementById(id);
+const arms=['native','frozen','cold','train'], names={incumbent:'上轮策略',native:'原生 vLLM',frozen:'冻结参照',cold:'冷启动',train:'本轮策略（经验复用）'};
+if(d.results.incumbent)arms.splice(3,0,'incumbent');
+el('method').textContent='每组参数依次测四种到达间隔。高斯过程逐批更新预测，每四批重新选参。只比较四批答对数均不低于参照且得分均为正的组合，按几何平均分锁定。';
+const rank={short:'短提示',long:'长提示',fifo:'先到先服务'};
+const pct=x=>(x>0?'+':'')+(x*100).toFixed(2)+'%', f=(x,n=2)=>x==null?'—':x.toFixed(n);
+function add(root,tag,text,cls){const v=document.createElement(tag);if(text!=null)v.textContent=text;if(cls)v.className=cls;root.append(v);return v}
+function row(t,values,head=false,cls=''){let r=add(el(t),'tr',null,cls);for(const value of values)add(r,head?'th':'td',value);return r}
+el('status').textContent=d.passes?'本轮策略通过验收':d.results.incumbent?'保留上轮策略':'本轮策略未通过验收';
+if(d.passes)el('status').classList.add('pass');
+el('subtitle').textContent='训练经验 '+d.initial+' → '+d.learned+' 对　·　冷启动与经验复用各试 '+d.split.train.length+' 次　·　独立验收 '+d.results.train.requests+' 条请求';
+const versusNative=k=>{
+  const n=d.results.native,r=d.results[k],gain=r.tok_s/n.tok_s-1;
+  const same=d.batches[k].filter((x,i)=>x.output_hash===d.batches.native[i].output_hash).length;
+  return names[k]+'相对原生 '+pct(gain)+'，'+(gain>=.10?'达到':'未达到')+' 10% 吞吐目标，'+same+'/'+d.split.test.length+' 批输出一致。';
+};
+el('goal').textContent=versusNative('train')+(d.results.incumbent?versusNative('incumbent'):'');
+row('results',['策略','输出 tokens/s','达标请求/s','总耗时 s','首 token ms','平均响应 ms','答对','达标','抢占'],true);
+const fastest=arms.reduce((a,b)=>d.results[a].tok_s>=d.results[b].tok_s?a:b);
+for(const k of arms){
+  const v=d.results[k],card=add(el('cards'),'div',null,'card');
+  add(card,'span',names[k]);add(card,'b',f(v.tok_s));add(card,'small',k==='native'?'tokens/s':'相对原生 '+pct(v.tok_s/d.results.native.tok_s-1));
+  row('results',[names[k],f(v.tok_s),f(v.goodput,3),f(v.seconds),f(v.ttft_ms,0),f(v.mean_ms,0),v.correct+'/'+v.requests,v.achieved,v.preemptions??'未采集'],false,k===fastest?'focus':'');
+}
+const baseline=d.performance_baseline, fail=d.adoption_failed;
+const reasons={eligible:'无合格候选',no_preemption:'发生抢占',majority:'更快的批次未过半',faster:'输出吞吐没有提高',goodput:'每秒达标请求数没有提高',latency:'时延条件未满足'};
+const quality=add(el('gates'),'div',null,'gate');
+add(quality,'b','正确性 · '+(fail.includes('correct')?'未通过':'通过'));
+add(quality,'span','本轮答对 '+d.results.train.correct+' 条，原生 vLLM 答对 '+d.results.native.correct+' 条，共 '+d.results.native.requests+' 条。');
+const perf=add(el('gates'),'div',null,'gate'), c=d.comparisons[baseline];
+add(perf,'b','性能与稳定性 · 对比'+names[baseline]);
+add(perf,'span','本轮吞吐变化 '+pct(c.token_gain)+'，'+c.wins+'/'+d.split.test.length+' 批更快。'+fail.filter(x=>x!=='correct').map(x=>reasons[x]).join('、'));
+el('devices').textContent='解码图已开启，48 个 KV 逻辑块。原生服务用卡 '+d.devices.native+'，联合服务用卡 '+d.devices.joint+'。'+(d.devices.native===d.devices.joint?'两路服务先后运行。':'卡组不同，结果可能受设备差异影响。');
+function lane(r){return r.label.split('-')[0]}
+function select(i){
+  const r=d.trials[i],p=r.predicted,y=r.outcome,s=r.stats;
+  for(const tr of el('trials').querySelectorAll('[data-i]')){
+    const on=+tr.dataset.i===i;tr.classList.toggle('focus',on);tr.querySelector('button').setAttribute('aria-pressed',String(on))
+  }
+  el('detail').textContent=names[lane(r)]+' · '+r.label.split('-')[1]+'　'+(p?'预测 S '+f(p.score,3)+'，标准差 '+f(r.uncertainty,3):'固定起点')+'，实测 S '+f(y.score,3)+'。输出吞吐比 '+f(y.throughput,3)+'，达标吞吐比 '+f(y.goodput,3)+'，首 token P95 比 '+f(y.latency,3)+'。共 '+s.plans+' 次准入决策，等待 '+s.waits+' 次，更新 '+s.samples+' 条长度样本。'+(y.quality?'存在错误输出。':'')+(y.preemption?'发生抢占。':'')+(y.mismatch?'输出与参照不一致。':'')
+}
+function draw(group){
+  el('trials').replaceChildren();let first;
+  row('trials',['批次','已有经验','合批','等待步','KV 上限','排序','并发','预算','水位','预测 S','实测 S'],true);
+  d.trials.forEach((r,i)=>{
+    if(group&&lane(r)!==group)return;
+    const a=r.action,v=row('trials',[null,r.history,a.pack,a.wait,a.reserve,rank[a.rank],a.seqs,a.budget,Math.round(100*a.watermark)+'%',f(r.predicted?.score,3),f(r.outcome.score,3)]);
+    if(first==null)first=i;v.dataset.i=i;const b=add(v.firstChild,'button',names[lane(r)]+' '+r.label.split('-')[1]);v.onclick=()=>select(i);
+  });
+  for(const b of el('filters').children)b.setAttribute('aria-pressed',String(b.dataset.group===group));
+  if(first!=null)select(first)
+}
+for(const k of ['','cold','train']){
+  const b=add(el('filters'),'button',names[k]||'全部');b.dataset.group=k;b.onclick=()=>draw(k)
+}
+draw('');
+el('locked').textContent=['cold','train'].map(k=>{const a=d.locked[k];return names[k]+(a?'入选合批目标 '+a.pack+' 条、等待上限 '+a.wait+' 步、KV 上限 '+a.reserve+' token、'+rank[a.rank]+'，并发 '+a.seqs+'、预算 '+a.budget+'、水位 '+Math.round(a.watermark*100)+'%。':'回退到冻结参照。')}).join(' ');
+row('batches',['新请求种子',...arms.map(k=>names[k]+' tokens/s'),'复用相对原生','复用与原生输出一致'],true);
+d.split.test.forEach((seed,i)=>{
+  let x=d.batches.train[i];
+  row('batches',[seed,...arms.map(k=>f(d.batches[k][i].tok_s)),pct(x.tok_s/d.batches.native[i].tok_s-1),d.batches.native[i].output_hash===x.output_hash?'是':'否'])
+});
+</script>
+</body>
+</html>

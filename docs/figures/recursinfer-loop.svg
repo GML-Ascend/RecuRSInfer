@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="183mm" height="98.413333mm" viewBox="0 0 450 242" font-family="Arial, Microsoft YaHei, Noto Sans CJK SC, PingFang SC, sans-serif" text-rendering="geometricPrecision" role="img" aria-labelledby="title desc">
+<title id="title">RecuRSInfer 的训练反馈与独立验收</title>
+<desc id="desc">批次级控制器从经验拟合高斯过程，向步内调度器下发参数。每一步根据队列、生成进度和 KV 余量决定准入。配对回放得分写回训练经验。右侧锁定策略与预测窗口，使用新请求验收，不回写训练。</desc>
+<rect x="0" y="0" width="450" height="242" rx="0" stroke="none" stroke-width="0" fill="#FFFFFF"/>
+<g id="c-batch">
+<rect x="2" y="3" width="320" height="104" rx="4" stroke="#D3E1E5" stroke-width="0.65" fill="#F7FAFB"/>
+<text x="11" y="16" text-anchor="start" font-size="6.07" font-weight="700" fill="#193747">a　批次选参</text>
+</g>
+<g id="c-step">
+<rect x="2" y="126" width="320" height="104" rx="4" stroke="#D3E1E5" stroke-width="0.65" fill="#F7FAFB"/>
+<text x="11" y="139" text-anchor="start" font-size="6.07" font-weight="700" fill="#193747">b　步内调度</text>
+</g>
+<g id="c-test">
+<rect x="330" y="3" width="118" height="227" rx="4" stroke="#D3E1E5" stroke-width="0.65" fill="#F7FAFB"/>
+<text x="339" y="16" text-anchor="start" font-size="6.07" font-weight="700" fill="#193747">c　独立验收</text>
+</g>
+<g id="n-bank">
+<rect x="12" y="48" width="88" height="49" rx="3" stroke="#8DA5B1" stroke-width="0.65" fill="#FFFFFF"/>
+<g transform="translate(56 61)">
+<rect x="-10" y="-6.9" width="20" height="3.8" rx="0.8" stroke="#007F78" stroke-width="0.66" fill="#FFFFFF"/>
+<circle cx="-7" cy="-5" r="0.78" fill="#007F78"/>
+<path d="M-4 -5 h10" fill="none" stroke="#007F78" stroke-width="0.64" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="-10" y="-1.9" width="20" height="3.8" rx="0.8" stroke="#007F78" stroke-width="0.66" fill="#FFFFFF"/>
+<circle cx="-7" cy="0" r="0.78" fill="#007F78"/>
+<path d="M-4 0 h10" fill="none" stroke="#007F78" stroke-width="0.64" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="-10" y="3.1" width="20" height="3.8" rx="0.8" stroke="#007F78" stroke-width="0.66" fill="#FFFFFF"/>
+<circle cx="-7" cy="5" r="0.78" fill="#007F78"/>
+<path d="M-4 5 h10" fill="none" stroke="#007F78" stroke-width="0.64" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="56" y="79" text-anchor="middle" font-size="6.03" font-weight="400" fill="#193747">RecuRSInfer 经验库</text>
+<text x="56" y="89" text-anchor="middle" font-size="5.45" font-weight="400" fill="#193747">负载、动作与实测结果</text>
+</g>
+<g id="n-gp">
+<rect x="118" y="48" width="88" height="49" rx="3" stroke="#007F78" stroke-width="0.9" fill="#E9F7F4"/>
+<g transform="translate(162 61)">
+<path d="M-13 7H14 M-13 7V-7" fill="none" stroke="#536F80" stroke-width="0.62" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-12 0 Q-7 -10 -2 -6 Q4 -1 7 -4 L13 -8 V0 Q8 2 3 2 Q-4 -2 -6 1 L-12 5Z" fill="#B6E5DE" stroke="none" stroke-width="0" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-12 3C-8 2 -7 -6 -3 -4 S5 3 13 -5" fill="none" stroke="#007F78" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="-10" cy="2" r="1.15" fill="#193747"/>
+<circle cx="-5" cy="-4" r="1.15" fill="#193747"/>
+<circle cx="1" cy="-1" r="1.15" fill="#193747"/>
+<circle cx="8" cy="-1" r="1.15" fill="#193747"/>
+<circle cx="12" cy="-5" r="1.15" fill="#193747"/>
+</g>
+<text x="162" y="79" text-anchor="middle" font-size="6.03" font-weight="400" fill="#193747">高斯过程回归</text>
+<text x="162" y="89" text-anchor="middle" font-size="5.45" font-weight="400" fill="#193747">预测得分、不确定性与风险</text>
+</g>
+<g id="n-score">
+<rect x="224" y="48" width="88" height="49" rx="3" stroke="#8DA5B1" stroke-width="0.65" fill="#FFFFFF"/>
+<g transform="translate(268 61)">
+<rect x="-13" y="-1" width="2.5" height="7" rx="0" stroke="none" stroke-width="0" fill="#8BA4AF"/>
+<rect x="-10" y="-3" width="2.5" height="9" rx="0" stroke="none" stroke-width="0" fill="#007F78"/>
+<rect x="-6" y="0" width="2.5" height="6" rx="0" stroke="none" stroke-width="0" fill="#8BA4AF"/>
+<rect x="-3" y="-5" width="2.5" height="11" rx="0" stroke="none" stroke-width="0" fill="#007F78"/>
+<rect x="1" y="-3" width="2.5" height="9" rx="0" stroke="none" stroke-width="0" fill="#8BA4AF"/>
+<rect x="4" y="-2" width="2.5" height="8" rx="0" stroke="none" stroke-width="0" fill="#007F78"/>
+<rect x="8" y="-1" width="2.5" height="7" rx="0" stroke="none" stroke-width="0" fill="#8BA4AF"/>
+<rect x="11" y="-7" width="2.5" height="13" rx="0" stroke="none" stroke-width="0" fill="#007F78"/>
+<path d="M-14 6.5H14" fill="none" stroke="#536F80" stroke-width="0.63" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="268" y="79" text-anchor="middle" font-size="6.03" font-weight="400" fill="#193747">四种到达间隔</text>
+<text x="268" y="89" text-anchor="middle" font-size="5.45" font-weight="400" fill="#193747">按四批得分的几何均值排名</text>
+</g>
+<g id="n-kv">
+<rect x="12" y="149" width="88" height="49" rx="3" stroke="#8DA5B1" stroke-width="0.65" fill="#FFFFFF"/>
+<g transform="translate(56 162)">
+<path d="M-13 6H13 M-12 6 V-6" fill="none" stroke="#536F80" stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-12 -5H-8V-3H-4V-1H0V2H6V4H12V6" fill="none" stroke="#007F78" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-1 0V6 M8 4V6" fill="none" stroke="#193747" stroke-width="0.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2"/>
+</g>
+<text x="56" y="180" text-anchor="middle" font-size="6.03" font-weight="400" fill="#193747">在线长度预测</text>
+<text x="56" y="190" text-anchor="middle" font-size="5.45" font-weight="400" fill="#193747">剩余长度 P50 与 P90</text>
+</g>
+<g id="n-admit">
+<rect x="118" y="149" width="88" height="49" rx="3" stroke="#007F78" stroke-width="0.9" fill="#E9F7F4"/>
+<g transform="translate(162 162)">
+<rect x="-12" y="-4" width="3.5" height="8" rx="0.65" stroke="#007F78" stroke-width="0.7" fill="#FFFFFF"/>
+<rect x="-7" y="-4" width="3.5" height="8" rx="0.65" stroke="#007F78" stroke-width="0.7" fill="#FFFFFF"/>
+<rect x="-2" y="-4" width="3.5" height="8" rx="0.65" stroke="#007F78" stroke-width="0.7" fill="#FFFFFF"/>
+<path d="M4 0H12 M9 -3L12 0L9 3 M7 -7V-3 M7 3V7" fill="none" stroke="#007F78" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="162" y="180" text-anchor="middle" font-size="6.03" font-weight="400" fill="#193747">KV 规划与准入</text>
+<text x="162" y="190" text-anchor="middle" font-size="5.45" font-weight="400" fill="#193747">比较打断解码和等待的代价</text>
+</g>
+<g id="n-execute">
+<rect x="224" y="149" width="88" height="49" rx="3" stroke="#8DA5B1" stroke-width="0.65" fill="#FFFFFF"/>
+<g transform="translate(268 162)">
+<rect x="-9" y="-6" width="18" height="12" rx="1" stroke="#007F78" stroke-width="0.85" fill="#FFFFFF"/>
+<rect x="-5" y="-3" width="10" height="6" rx="1" stroke="#007F78" stroke-width="0.62" fill="#E9F7F4"/>
+<path d="M-6 -8v2 M-6 6v2" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-2 -8v2 M-2 6v2" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M2 -8v2 M2 6v2" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M6 -8v2 M6 6v2" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-12 -3h3 M9 -3h3" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-12 0h3 M9 0h3" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-12 3h3 M9 3h3" fill="none" stroke="#007F78" stroke-width="0.72" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="268" y="180" text-anchor="middle" font-size="6.03" font-weight="400" fill="#193747">vLLM 配对回放</text>
+<text x="268" y="190" text-anchor="middle" font-size="5.45" font-weight="400" fill="#193747">候选与冻结参照使用同批请求</text>
+</g>
+<g id="e-batch0">
+<path d="M100 72.5h15" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M118 72.5l-4 -2 v4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="e-batch1">
+<path d="M206 72.5h15" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M224 72.5l-4 -2 v4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="e-step0">
+<path d="M100 173.5h15" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M118 173.5l-4 -2 v4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="e-step1">
+<path d="M206 173.5h15" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M224 173.5l-4 -2 v4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="e-feedback">
+<path d="M268 48V32H56V45" fill="none" stroke="#007F78" stroke-width="0.85" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2"/>
+<path d="M56 48l-2 -4 h4 Z" fill="#007F78" stroke="#007F78" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="162" y="26.5" text-anchor="middle" font-size="5.65" font-weight="400" fill="#193747">每批写回吞吐、时延、抢占及输出差异</text>
+<g id="e-actions">
+<path d="M162 97V146" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M162 149l-2 -4 h4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="156" y="119" text-anchor="end" font-size="5.55" font-weight="400" fill="#193747">合批目标、等待上限、排序</text>
+<g id="e-outcome">
+<path d="M268 149V100" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M268 97l-2 4 h4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="262" y="119" text-anchor="end" font-size="5.55" font-weight="400" fill="#193747">批次得分 S</text>
+<g id="e-live">
+<path d="M268 198V215H56V201" fill="none" stroke="#007F78" stroke-width="0.85" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2"/>
+<path d="M56 198l-2 4 h4 Z" fill="#007F78" stroke="#007F78" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="162" y="209.5" text-anchor="middle" font-size="5.65" font-weight="400" fill="#193747">生成进度、请求完成事件与步耗时</text>
+<g id="e-lock">
+<path d="M312 72.5H337" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M340 72.5l-4 -2 v4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="n-validation-0">
+<rect x="340" y="48" width="98" height="49" rx="3" stroke="#849EAD" stroke-width="0.73" fill="#FFFFFF"/>
+<text x="389" y="62" text-anchor="middle" font-size="6.02" font-weight="400" fill="#193747">锁定入选策略</text>
+<path d="M355 67h68" fill="none" stroke="#D3E1E5" stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="389" y="77" text-anchor="middle" font-size="5.55" font-weight="400" fill="#193747">固定调度参数</text>
+<text x="389" y="87" text-anchor="middle" font-size="5.55" font-weight="400" fill="#193747">冻结预测窗口</text>
+</g>
+<g id="e-validation-0">
+<path d="M389 97v12" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M389 112l-2 -4 h4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="n-validation-1">
+<rect x="340" y="112" width="98" height="49" rx="3" stroke="#849EAD" stroke-width="0.73" fill="#FFFFFF"/>
+<text x="389" y="126" text-anchor="middle" font-size="6.02" font-weight="400" fill="#193747">新请求配对对照</text>
+<path d="M355 131h68" fill="none" stroke="#D3E1E5" stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="389" y="141" text-anchor="middle" font-size="5.55" font-weight="400" fill="#193747">原生、冻结、冷启动</text>
+<text x="389" y="151" text-anchor="middle" font-size="5.55" font-weight="400" fill="#193747">历史复用与已锁定策略</text>
+</g>
+<g id="e-validation-1">
+<path d="M389 161v12" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M389 176l-2 -4 h4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g id="n-validation-2">
+<rect x="340" y="176" width="98" height="39" rx="3" stroke="#849EAD" stroke-width="0.73" fill="#FFFFFF"/>
+<text x="389" y="190" text-anchor="middle" font-size="6.02" font-weight="400" fill="#193747">采纳检查</text>
+<path d="M355 195h68" fill="none" stroke="#D3E1E5" stroke-width="0.65" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="389" y="205" text-anchor="middle" font-size="5.55" font-weight="400" fill="#193747">输出、吞吐、时延与抢占</text>
+</g>
+<text x="389" y="224.5" text-anchor="middle" font-size="5.55" font-weight="400" fill="#193747">验收数据不回写经验库</text>
+<g id="e-legend-main">
+<path d="M12 237H28" fill="none" stroke="#193747" stroke-width="0.96" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M31 237l-4 -2 v4 Z" fill="#193747" stroke="#193747" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="36" y="239" text-anchor="start" font-size="5.36" font-weight="400" fill="#193747">执行与数据流</text>
+<g id="e-legend-learning">
+<path d="M100 237H116" fill="none" stroke="#007F78" stroke-width="0.85" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2"/>
+<path d="M119 237l-4 -2 v4 Z" fill="#007F78" stroke="#007F78" stroke-width="0.3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="124" y="239" text-anchor="start" font-size="5.36" font-weight="400" fill="#193747">训练反馈</text>
+</svg>

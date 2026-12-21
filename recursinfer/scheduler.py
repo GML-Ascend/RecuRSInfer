@@ -1,0 +1,209 @@
+"""vLLM v1, synchronous scheduler. Switch only between drained replay waves."""
+
+import json
+import os
+from pathlib import Path
+from time import perf_counter_ns, time_ns
+
+from vllm.v1.core.sched.scheduler import Scheduler
+
+from .replay import Policy, scheduling_limits
+from .utility import blocks
+
+
+class ReplayScheduler(Scheduler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.root = Path(os.environ["RSI_RUN"])
+        self.limit = self.max_num_running_reqs, self.max_num_scheduled_tokens
+        self.seq = None
+        self._collect = os.environ.get("RSI_LEARN_TRACE") == "1"
+        self._request_tags = {}
+        self._model = None
+        self._feedback = None
+        self.emit(
+            "ready",
+            limit=self.limit,
+            blocks=self.kv_cache_config.num_blocks,
+            block_size=self.block_size,
+            execution=os.environ.get("RSI_EXEC", "decode_graph"),
+        )
+
+    def emit(self, event, **values):
+        with (self.root / "engine.jsonl").open("a", encoding="utf8") as f:
+            print(json.dumps(dict(event=event, wave=self.seq, time_ns=time_ns(), **values)), file=f)
+
+    def add_request(self, request):
+        if not self.requests:
+            path = self.root / "active.json"
+            if path.exists():
+                data = json.loads(path.read_text())
+                p = data["policy"]
+                Policy(**p)
+                seqs, budget, reserve = p["seqs"], p["budget"], p["reserve"]
+                if not (
+                    1 <= seqs <= self.limit[0] and seqs <= budget <= self.limit[1] and 0 <= reserve < 1
+                ):
+                    raise ValueError("Policy outside the engine's launch envelope")
+                continuing = self.seq == data["wave"]
+                self.seq = data["wave"]
+                self._rsi_policy = p
+                if not continuing:
+                    self._request_tags = {}
+                    self._ingress_ns = []
+                if not continuing or p.get("planner") != "experience":
+                    self._load_planner(p.get("planner"))
+                self._rsi_age = {}
+                self.max_num_running_reqs = seqs
+                self.max_num_scheduled_tokens = budget
+                blocks = int(self.kv_cache_config.num_blocks * reserve)
+                self.kv_cache_manager.watermark_blocks = blocks
+                self.emit(
+                    "applied",
+                    policy=p,
+                    watermark_blocks=blocks,
+                    capacity=self.kv_cache_config.num_blocks,
+                )
+        if self._collect and self.seq is not None:
+            tag = len(self._request_tags)
+            self._request_tags[request.request_id] = tag
+            ingress = round(request.arrival_time * 1e9)
+            self._ingress_ns.append(ingress)
+            self.emit(
+                "arrival",
+                tag=tag,
+                prompt=request.num_prompt_tokens,
+                limit=request.max_tokens,
+                ingress_ns=ingress,
+            )
+        return super().add_request(request)
+
+    def _load_planner(self, planner):
+        self._feedback = None
+        if not planner:
+            return
+        from .decode import load_policy
+
+        self._model = load_policy(self.root, os.environ.get("RSI_EXEC", "decode_graph"))
+        self.emit("model", digest=self._model["digest"])
+        if not self._collect:
+            raise RuntimeError("Request events required")
+        if planner == "experience":
+            from .experience import load_decision
+
+            decision = json.loads((self.root / "decision.json").read_text())
+            self._candidate, self._feedback = load_decision(decision, self._model, self._rsi_policy)
+            self.emit("decision", digest=decision["digest"])
+        else:
+            from .feedback import Feedback
+
+            self._feedback = Feedback(self._model, False)
+
+    def _select(self, action):
+        if not self.waiting:
+            return None
+        start = perf_counter_ns()
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        sizes = [m.block_size for m in managers]
+        pending = list(self.waiting)
+        ages = self._rsi_age = {r.request_id: self._rsi_age.get(r.request_id, 0) + 1 for r in pending}
+        pending.sort(key=lambda r: (-ages[r.request_id], r.arrival_time))
+
+        def state(r):
+            return [
+                r.num_tokens,
+                r.num_computed_tokens,
+                max(1, r.max_tokens - r.num_output_tokens),
+                r.num_prompt_tokens,
+                r.num_output_tokens,
+                self._request_tags.get(r.request_id, -1),
+            ]
+
+        live = [state(r) for r in self.running]
+        waiting = [state(r) for r in pending[:20]]
+        physical = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        usable = physical + sum(blocks(tuple(sizes), j[1]) for j in live)
+        cap = min(usable, self.kv_cache_config.num_blocks - 1)
+        snapshot = dict(
+            pending=waiting,
+            live=live,
+            sizes=sizes,
+            cap=cap,
+            budget=action["budget"],
+            slots=action["seqs"],
+            protected=ages[pending[0].request_id] >= 24,
+            guard=sum(type(m).__name__ == "AscendMambaManager" for m in managers),
+        )
+        snapshot["ages"] = [ages[r.request_id] for r in pending[:20]]
+        planner = self._rsi_policy["planner"]
+        candidate = self._candidate if planner == "experience" else None
+        choice = self._feedback.decide(
+            snapshot, self._ingress_ns, self._decision_ns, candidate, action["watermark"]
+        )
+        if choice["plan"]:
+            ordered = [pending[i] for i in choice["order"]] + pending[len(waiting) :]
+            for _ in pending:
+                self.waiting.pop_request()
+            for req in ordered:
+                self.waiting.add_request(req)
+            action["seqs"] = min(action["seqs"], max(1, len(live) + choice["plan"]["admit"]))
+            self.scheduler_reserve_full_isl = False
+        return dict(**choice, snapshot=snapshot, elapsed_us=(perf_counter_ns() - start) // 1000)
+
+    def _free_request_blocks(self, request):
+        if not self._collect or self.seq is None:
+            return super()._free_request_blocks(request)
+        before = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        done = request.is_finished()
+        result = super()._free_request_blocks(request)
+        after = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        if done and self._feedback is not None:
+            self._feedback.release(
+                request.num_prompt_tokens, request.num_output_tokens, request.max_tokens
+            )
+        self.emit(
+            "release" if done else "evict",
+            tag=self._request_tags[request.request_id],
+            prompt=request.num_prompt_tokens,
+            limit=request.max_tokens,
+            generated=request.num_output_tokens,
+            status=request.status.name,
+            freed=after - before,
+        )
+        return result
+
+    def schedule(self, *args, **kwargs):
+        self._decision_ns = time_ns()
+        lookahead = None
+        reserve_full = getattr(self, "scheduler_reserve_full_isl", True)
+        if self.seq is not None:
+            before = dict(
+                K=int(self.kv_cache_manager.usage * 100), R=len(self.running), Q=len(self.waiting)
+            )
+            action = scheduling_limits(self._rsi_policy, before["R"], self.kv_cache_config.num_blocks)
+            if self._rsi_policy.get("planner"):
+                lookahead = self._select(action)
+            self.max_num_running_reqs = action["seqs"]
+            self.max_num_scheduled_tokens = action["budget"]
+            self.kv_cache_manager.watermark_blocks = action["watermark"]
+        try:
+            result = super().schedule(*args, **kwargs)
+        finally:
+            self.scheduler_reserve_full_isl = reserve_full
+        if self.seq is not None and (self.requests or result.total_num_scheduled_tokens):
+            if self._feedback is not None:
+                self._feedback.dispatched(self._decision_ns, list(result.num_scheduled_tokens.values()))
+            self.emit(
+                "step",
+                decision_ns=self._decision_ns,
+                before=before,
+                action=action,
+                lookahead=lookahead,
+                running=len(self.running),
+                waiting=len(self.waiting),
+                tokens=result.total_num_scheduled_tokens,
+                per_request=list(result.num_scheduled_tokens.values()),
+                preemptions=len(getattr(result, "preempted_req_ids", None) or ()),
+                kv=self.kv_cache_manager.usage,
+            )
+        return result

@@ -1,0 +1,284 @@
+"""One contextual optimizer for scheduling, engine limits and online KV prediction."""
+
+from dataclasses import asdict
+from itertools import product
+from math import isfinite, sqrt
+from statistics import geometric_mean, mean
+
+from .feedback import Feedback
+from .records import check
+from .replay import SLO, Policy, digest
+
+# The full action domain is part of the persisted training-data fingerprint.
+GRID = dict(
+    pack=(1, 4, 7, 10),
+    wait=(0, 6, 12, 22),
+    reserve=(48, 96, 192),
+    rank=("fifo", "short", "long"),
+    seqs=(8, 16),
+    budget=(2048, 4096),
+    watermark=(0.0, 0.04, 0.08),
+)
+START = dict(
+    pack=4, wait=12, reserve=192, rank="fifo", seqs=16, budget=4096, watermark=0.0, coalesce=True
+)
+OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
+WINDOW = 128
+
+
+def engine_policy(a):
+    check(
+        (a.keys() == GRID.keys() or (a.keys() == GRID.keys() | {"coalesce"} and a["coalesce"] is True))
+        and all(type(a[k]) is type(v[0]) and a[k] in v for k, v in GRID.items()),
+        "Invalid joint action",
+    )
+    check(a["pack"] <= a["seqs"], "Infeasible batch")
+    return Policy(a["seqs"], a["budget"], a["watermark"], planner="experience")
+
+
+def decision(action, state, base, train):
+    body = dict(action=action, state=state, calibration=base["digest"], train=train)
+    return dict(body, digest=digest(body))
+
+
+def load_decision(obj, base, policy):
+    a = obj["action"]
+    check(
+        type(obj["train"]) is bool
+        and obj == decision(a, obj["state"], base, obj["train"])
+        and asdict(engine_policy(a)) == policy,
+        "Joint decision mismatch",
+    )
+    return a, Feedback.restore(base, obj["state"], obj["train"])
+
+
+def environment(signature, base):
+    return digest(dict(schema=1, graph=signature, calibration=base["digest"], slo=SLO, grid=GRID))
+
+
+def empty(env, base):
+    return dict(environment=env, count=0, records=[], state=Feedback(base, True).snapshot())
+
+
+def sealed(bank):
+    return dict(bank=bank, digest=digest(bank))
+
+
+def training_seed(seed):
+    return (
+        type(seed) is int and 1000000 <= seed < 11000000 and (seed % 100 < 32 or 40 <= seed % 100 < 72)
+    )
+
+
+def recover(obj, env, base):
+    bank = obj["bank"]
+    check(obj == sealed(bank) and bank["environment"] == env, "Experience or environment mismatch")
+    check(
+        type(bank["count"]) is int
+        and bank["count"] >= 0
+        and len(bank["records"]) == min(bank["count"], WINDOW),
+        "Incomplete experience",
+    )
+    check(len({r["seed"] for r in bank["records"]}) == len(bank["records"]), "Repeated training data")
+    Feedback.restore(base, bank["state"], False)
+    if bank["count"] == 0:
+        check(bank == empty(env, base), "Invalid initial bank")
+    else:
+        check(bank["records"][-1]["after"] == digest(bank["state"]), "Wrong feedback state")
+    for i, row in enumerate(bank["records"]):
+        engine_policy(row["action"])
+        check(
+            row["split"] == "train"
+            and training_seed(row["seed"])
+            and len(row["context"]) == 9
+            and all(isfinite(x) for x in row["context"])
+            and row["outcome"] == outcome(row["trial"], row["reference"]),
+            "Non-training sample",
+        )
+        if i:
+            check(row["before"] == bank["records"][i - 1]["after"], "Broken feedback chain")
+    return bank
+
+
+def context(requests, state, base):
+    """Pre-run manifest only. Never inspect answers, generated tokens or measured outcomes."""
+    predictor = Feedback.restore(base, state, False)
+    sizes = [len(r["prompt"].encode()) for r in requests]
+    cap = max(r["max_tokens"] for r in requests)
+    p50, p90, _ = predictor.estimate(120, 0, cap)
+    pure, mixed = predictor.costs()
+    return [
+        len(sizes) / 32,
+        mean(sizes) / 2048,
+        max(sizes) / 4096,
+        cap / 192,
+        (requests[-1]["at_ms"] - requests[0]["at_ms"]) / 2000,
+        p50 / cap,
+        p90 / cap,
+        min(2.0, pure / 50),
+        min(2.0, mixed / 400),
+    ]
+
+
+def features(a):
+    return [
+        a["pack"] / 8,
+        a["wait"] / 20,
+        a["reserve"] / 160,
+        *(0.65 * (a["rank"] == v) for v in GRID["rank"]),
+        a["seqs"] / 12,
+        a["budget"] / 3072,
+        a["watermark"] / 0.1,
+        float(a.get("coalesce", False)),
+    ]
+
+
+def propose(bank, requests, base, tried):
+    x = context(requests, bank["state"], base)
+    query = suggest(bank["records"], x, tried)
+    return dict(query, history=digest(bank))
+
+
+def suggest(history, x, tried):
+    """Re-fit from committed pairs; offline reconstruction needs no raw requests."""
+    import numpy as np
+
+    from .optimize import posterior
+
+    prefix = dict(context=x, samples=len(history))
+    if not history:
+        return dict(prefix, action=START, predicted=None, uncertainty=None)
+    if len(tried) % 4:
+        choices = [tried[-1]]
+    else:
+        # Keep the full prefill budget and select a new four-rate panel.
+        options = (
+            dict(START, pack=b, wait=w, rank=r)
+            for b, w, r in product((4, 7, 10), (12, 22), GRID["rank"])
+        )
+        choices = [a for a in options if a not in tried]
+    check(choices, "Joint search exhausted")
+    train = np.array([r["context"] + features(r["action"]) for r in history])
+    y = np.array([[r["outcome"][k] for k in OUTPUTS] for r in history])
+    query = np.array([x + features(a) for a in choices])
+    # Center on a neutral prior so a single success/failure is already informative.
+    prior = np.array([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    mu, sigma = posterior(train, y, query, prior=prior)
+    risk = np.clip(mu[:, 4:], 0, 1).sum(axis=1)
+    acquisition = mu[:, 0] + 0.25 * sigma - 0.35 * risk
+    i = int(np.argmax(acquisition.round(8)))
+    return dict(
+        prefix,
+        action=choices[i],
+        predicted=dict(zip(OUTPUTS, np.round(mu[i], 7).tolist())),
+        uncertainty=round(float(sigma[i]), 7),
+    )
+
+
+def flags(r, reference):
+    fail = []
+    if r["correct"] < reference["correct"]:
+        fail.append("quality")
+    if r["preemptions"] > 0:
+        fail.append("preemption")
+    if r["ttft"] > 1.25 * reference["ttft"]:
+        fail.append("tail")
+    if r["goodput"] < reference["goodput"]:
+        fail.append("goodput")
+    if r["tok_s"] < reference["tok_s"]:
+        fail.append("throughput")
+    return fail
+
+
+def compact(r):
+    return {
+        k: r[k]
+        for k in (
+            "trace_hash",
+            "output_hash",
+            "seconds",
+            "tok_s",
+            "correct",
+            "total",
+            "achieved",
+            "goodput",
+            "ttft",
+            "tpot",
+            "preemptions",
+        )
+    }
+
+
+def outcome(r, ref):
+    check(r["trace_hash"] == ref["trace_hash"] and r["total"] == ref["total"], "Unpaired data")
+    throughput = r["tok_s"] / ref["tok_s"]
+    goodput = (1 + r["achieved"]) / (1 + ref["achieved"]) * ref["seconds"] / r["seconds"]
+    latency = r["ttft"] / ref["ttft"]
+    failures = flags(r, ref)
+    score = 0.0
+    if not {"quality", "preemption"}.intersection(failures):
+        score = round(sqrt(throughput * goodput) * min(1.0, 1.05 * ref["ttft"] / r["ttft"]), 8)
+    return dict(
+        score=score,
+        throughput=throughput,
+        goodput=goodput,
+        latency=latency,
+        preemption=int(r["preemptions"] > 0),
+        quality=int(r["correct"] < r["total"]),
+        mismatch=int(r["output_hash"] != ref["output_hash"]),
+        flags=failures,
+    )
+
+
+def update(bank, proposal, seed, result, reference, state):
+    check(proposal["history"] == digest(bank), "Stale training decision")
+    check(
+        training_seed(seed) and all(r["seed"] != seed for r in bank["records"]), "Invalid training seed"
+    )
+    check(
+        result["label"] in {f"{group}-{seed}" for group in ("train", "cold")}
+        and reference["label"] == f"ref-{seed}"
+        and result["seed"] == reference["seed"] == seed
+        and result["policy"] == asdict(engine_policy(proposal["action"])),
+        "Training split or policy",
+    )
+    trial, ref = compact(result), compact(reference)
+    row = dict(
+        split="train",
+        seed=seed,
+        context=proposal["context"],
+        action=proposal["action"],
+        trial=trial,
+        reference=ref,
+        outcome=outcome(trial, ref),
+        before=digest(bank["state"]),
+        after=digest(state),
+    )
+    return dict(bank, count=bank["count"] + 1, records=(bank["records"] + [row])[-WINDOW:], state=state)
+
+
+def lock(bank, rounds):
+    """Only select an observed, quality-preserving candidate from this campaign."""
+    check(rounds > 0 and rounds % 4 == 0, "Expected four arrival rates per action")
+    recent = bank["records"][-rounds:]
+    safe = [
+        r
+        for r in recent
+        if r["outcome"]["score"] > 0
+        and r["trial"]["correct"] >= r["reference"]["correct"]
+    ]
+    panels = [recent[i : i + 4] for i in range(0, rounds, 4)]
+    check(
+        len(recent) == rounds
+        and all(
+            len(p) == 4
+            and len({r["seed"] % 4 for r in p}) == 4
+            and all(r["action"] == p[0]["action"] for r in p)
+            for p in panels
+        ),
+        "Incomplete paired panel",
+    )
+    valid = [p for p in panels if all(r in safe for r in p)]
+    if not valid:
+        return None
+    return max(valid, key=lambda p: geometric_mean(r["outcome"]["score"] for r in p))[0]["action"]

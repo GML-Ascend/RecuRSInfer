@@ -1,0 +1,388 @@
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from dataclasses import asdict
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from recursinfer.decode import load_policy
+from recursinfer.experience import (
+    START,
+    context,
+    decision,
+    empty,
+    engine_policy,
+    load_decision,
+    lock,
+    outcome,
+    propose,
+    recover,
+    sealed,
+    update,
+)
+from recursinfer.experience_io import plan, trace
+from recursinfer.experience_show import against_native, inspect_memory, main, reproduce
+from recursinfer.experience_trial import campaign
+from recursinfer.experience_verify import compare, reassess
+from recursinfer.feedback import Feedback
+from recursinfer.records import read
+from recursinfer.replay import Policy, save
+
+
+class JointTests(unittest.TestCase):
+    def setUp(self):
+        self.base = load_policy(Path(__file__).resolve().parents[1] / "examples", "decode_graph")
+        self.initial = empty("graph", self.base)
+        self.seed = 1000040
+        self.batch = trace(self.seed)
+
+    def execute(self, label, seed, msg):
+        policy = Policy(planner="frozen")
+        state = None
+        if msg:
+            policy = engine_policy(msg["action"])
+            _, model = load_decision(msg, self.base, asdict(policy))
+            model.release(120, 19, 128)
+            state = model.snapshot()
+        seconds = 2 if not msg else 1.6
+        row = dict(
+            label=label,
+            seed=seed,
+            policy=asdict(policy),
+            seconds=seconds,
+            output_hash="a",
+            trace_hash=str(seed),
+            preemptions=0,
+            tok_s=100 / seconds,
+            correct=16,
+            total=16,
+            achieved=16,
+            goodput=16 / seconds,
+            ttft=200,
+            tpot=120,
+            native=False,
+            mean_ms=1400,
+        )
+        return row, state, {}
+
+    def pair(self):
+        p = propose(self.initial, self.batch, self.base, [])
+        obj = decision(p["action"], self.initial["state"], self.base, True)
+        r, state, _ = self.execute(f"train-{self.seed}", self.seed, obj)
+        ref, _, _ = self.execute(f"ref-{self.seed}", self.seed, None)
+        return p, r, ref, state
+
+    def test_native_accuracy_and_incumbent_performance_are_independent(self):
+        report = read(Path(__file__).resolve().parents[1] / "examples/benchmark.json")
+        self.assertEqual(reassess(report), report)
+        self.assertNotIn("correct", report["adoption_failed"])
+        self.assertIn("faster", report["adoption_failed"])
+        # Swapping the two strategies makes the faster one the challenger.
+        for section in ("results", "batches"):
+            data = report[section]
+            data["train"], data["incumbent"] = data["incumbent"], data["train"]
+        # Six wins out of twelve is still not a majority.
+        self.assertEqual(reassess(report)["adoption_failed"], ["majority"])
+        report["results"]["train"]["correct"] = 187
+        self.assertIn("correct", reassess(report)["adoption_failed"])
+        del report["split"]["incumbent"]
+        for section in ("results", "batches"):
+            del report[section]["incumbent"]
+        report["results"]["train"]["correct"] = 189
+        self.assertTrue(reassess(report)["passes"])
+
+    def test_bundled_run_replays_from_one_training_snapshot(self):
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        prior, report = read(examples / "experience.json"), read(examples / "benchmark.json")
+        incumbent = read(examples / "locked.json")["train"]
+        self.assertEqual(incumbent["digest"], report["split"]["incumbent"])
+        self.assertEqual(prior["bank"]["state"], incumbent["state"])
+        self.assertEqual(prior["bank"]["count"], 38)
+        recover(prior, prior["bank"]["environment"], self.base)
+        history = reproduce(report, prior)
+        self.assertEqual(len(history["train"]), 46)
+        self.assertEqual(len(history["cold"]), 8)
+        self.assertEqual(len(prior["bank"]["records"]), 38)
+        self.assertFalse(report["passes"])
+        for lane in ("train", "incumbent"):
+            stats = against_native(report, lane)
+            self.assertEqual((stats["batches"], stats["same"], stats["wins"]), (12, 11, 10))
+        self.assertEqual(round(100 * against_native(report, "train")["gain"], 2), 16.18)
+        report["batches"]["incumbent"][0]["trace_hash"] = "altered"
+        with self.assertRaisesRegex(ValueError, "Different requests"):
+            against_native(report, "incumbent")
+        report["results"]["train"]["tokens"] += 1
+        with self.assertRaisesRegex(ValueError, "Inconsistent"):
+            against_native(report, "train")
+
+    def test_replay_is_causal_and_rejects_damaged_inputs(self):
+        root = Path(__file__).resolve().parents[1] / "examples"
+        prior, report = read(root / "experience.json"), read(root / "benchmark.json")
+        del report["batches"], report["results"], report["comparisons"]
+        reproduce(report, prior)
+        with self.assertRaisesRegex(ValueError, "Matching prior"):
+            reproduce(report)
+        with self.assertRaisesRegex(ValueError, "Damaged prior"):
+            reproduce(report, dict(prior, digest="changed"))
+        report["trials"][0]["outcome"]["score"] += 2
+        with self.assertRaises(ValueError):
+            reproduce(report, prior)
+
+    def test_four_rate_panels_and_frozen_incumbent(self):
+        old = decision(START, self.initial["state"], self.base, False)
+        spec = plan(3, 8, incumbent=old["digest"], test_batches=8)
+        with self.assertRaises(ValueError):
+            plan(3, 6)
+        with self.assertRaises(ValueError):
+            plan(3, 8, test_batches=34)
+        checkpoint = {}
+        tests = []
+
+        def execute(label, seed, msg):
+            if label.startswith("test-"):
+                tests.append(label)
+                self.assertTrue(msg is None or msg["train"] is False)
+                if label.startswith("test-incumbent-"):
+                    self.assertEqual(old, msg)
+            return self.execute(label, seed, msg)
+
+        def save_checkpoint(name, obj):
+            checkpoint[name] = obj
+            return obj
+
+        campaign(spec, self.initial, self.base, execute, save_checkpoint, old)
+        bank = recover(checkpoint["next"], "graph", self.base)
+        self.assertEqual([r["seed"] for r in bank["records"]], spec["train"])
+        self.assertEqual(len(tests), 32)
+        self.assertEqual(len(set(tests)), 32)
+        rows = bank["records"]
+        a, b = rows[0]["action"], rows[4]["action"]
+        self.assertNotEqual(a, b)
+        self.assertEqual([r["action"] for r in rows], [a] * 4 + [b] * 4)
+        self.assertTrue(a["coalesce"] and b["coalesce"])
+        # One big win should not conceal slow or incorrect batches.
+        for row, score in zip(rows, [1.8, 0.6, 0.8, 0.9, 1.0, 1.0, 1.0, 1.0]):
+            row["outcome"]["score"] = score
+        self.assertEqual(lock(bank, 8), b)
+        rows[-1]["trial"]["correct"] = 15
+        self.assertEqual(lock(bank, 8), a)
+        rows[0]["trial"]["correct"] = 15
+        self.assertIsNone(lock(bank, 8))
+        with self.assertRaises(ValueError):
+            campaign(spec, self.initial, self.base, execute, save_checkpoint, dict(old, train=True))
+
+    def test_coalescing_guard_and_cost(self):
+        model = Feedback(self.base, False)
+        action = dict(START, coalesce=True)
+        snap = dict(
+            pending=[[90, 0, 128, 90, 0, 1], [80, 0, 128, 80, 0, 2]],
+            ages=[1, 1],
+            live=[[91, 90, 127, 90, 1, 0]],
+            protected=False,
+            cap=2,
+            sizes=[1024],
+            slots=16,
+            budget=4096,
+            guard=0,
+        )
+        out = model.decide(snap, [0], 0, action)
+        self.assertEqual(out["feedback"]["reason"], "kv_group")
+        self.assertEqual(out["plan"]["admit"], 0)
+        for override in (dict(ages=[13, 1]), dict(protected=True)):
+            result = model.decide(dict(snap, **override), [0], 0, action)
+            self.assertEqual(result["plan"]["admit"], 1)
+            self.assertEqual(result["order"][0], 0)
+        model.ticks["mixed"].extend([1] * 5)
+        self.assertEqual(model.decide(snap, [0], 0, action)["plan"]["admit"], 1)
+
+    def test_prefill_does_not_split_when_next_prompt_fits(self):
+        model = Feedback(self.base, False)
+        snap = dict(
+            pending=[[n, 0, 128, n, 0, i] for i, n in enumerate([2400, 1800, 500])],
+            ages=[1] * 3,
+            live=[],
+            protected=False,
+            cap=47,
+            sizes=[1152],
+            slots=16,
+            budget=4096,
+            guard=0,
+        )
+        action = dict(START, coalesce=True)
+        out = model.decide(snap, [], 0, action)
+        self.assertEqual(out["order"], [0, 2, 1])
+        self.assertEqual(out["plan"]["admit"], 2)
+        snap["budget"] = 2048
+        self.assertEqual(model.decide(snap, [], 0, action)["plan"]["admit"], 1)
+
+    def test_no_answers_or_future_labels(self):
+        state = self.initial["state"]
+        x = context(self.batch, state, self.base)
+        for row in self.batch:
+            row.update(answer="not observable", generated=4000)
+        self.assertEqual(context(self.batch, state, self.base), x)
+
+    def test_memory_inspection_is_read_only(self):
+        p, r, ref, state = self.pair()
+        state["ticks"].update(pure=[5.0, 9.0, 8.0], mixed=[])
+        bank = update(self.initial, p, self.seed, r, ref, state)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "experience.json"
+            save(path, sealed(bank))
+            original = path.read_bytes()
+            stream = StringIO()
+            with redirect_stdout(stream):
+                main(["--memory", str(path)])
+            status = json.loads(stream.getvalue())
+            self.assertEqual(status["bank.count"], 1)
+            self.assertEqual(status["last_trial"]["action"], p["action"])
+            self.assertEqual(status["bank.state.ticks.pure"]["median_ms"], 8.0)
+            self.assertIsNone(status["bank.state.ticks.mixed"]["median_ms"])
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                main(["--memory", str(path), "--output", str(path)])
+            self.assertEqual(original, path.read_bytes())
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            save(path, dict(sealed(bank), digest="changed"))
+            with self.assertRaises(ValueError):
+                inspect_memory(path)
+
+    def test_inspection_distinguishes_last_trial_and_locked_action(self):
+        p, r, ref, state = self.pair()
+        bank = sealed(update(self.initial, p, self.seed, r, ref, state))
+        with (
+            TemporaryDirectory() as tmp,
+            patch("recursinfer.graph.validate", return_value=()),
+            patch("recursinfer.experience.environment", return_value="graph"),
+        ):
+            run = Path(tmp)
+            root = run / "joint"
+            root.mkdir()
+            save(root / "runtime.json", {})
+            save(root / "decode.json", self.base)
+            save(root / "next.json", bank)
+            save(root / "locked.json", {"train": None})
+            save(
+                run / "verified.json", dict(locked={"train": None}, learned=1, initial=0, passes=False)
+            )
+            save(run / "experience.json", bank)
+            result = inspect_memory(run / "experience.json", run)
+            self.assertIsNone(result["matched_run"]["locked_action"])
+            self.assertEqual(result["last_trial"]["action"], START)
+            save(root / "next.json", sealed(self.initial))
+            with self.assertRaisesRegex(ValueError, "different snapshot"):
+                inspect_memory(run / "experience.json", run)
+
+    def test_joint_policy_validation(self):
+        for action in (
+            dict(START, watermark=0.9),
+            dict(START, pack=True),
+            dict(START, pack=10, seqs=8),
+            dict(START, rank="unknown"),
+        ):
+            with self.assertRaises(ValueError):
+                engine_policy(action)
+        msg = decision(START, self.initial["state"], self.base, True)
+        with self.assertRaises(ValueError):
+            load_decision(msg, self.base, asdict(Policy(planner="experience", seqs=8)))
+        msg["train"] = False
+        with self.assertRaises(ValueError):
+            load_decision(msg, self.base, asdict(engine_policy(START)))
+
+    def test_observed_failures_change_next_action(self):
+        p, r, ref, state = self.pair()
+        good = update(self.initial, p, self.seed, r, ref, state)
+        failed = update(self.initial, p, self.seed, dict(r, preemptions=1), ref, state)
+        self.assertEqual(failed["records"][0]["outcome"]["score"], 0)
+        with self.assertRaises(ValueError):
+            lock(failed, 1)
+        a = propose(good, self.batch, self.base, [START])
+        b = propose(failed, self.batch, self.base, [START])
+        self.assertEqual(a["action"], b["action"])  # Finish the assigned panel.
+        self.assertNotEqual(a["predicted"], b["predicted"])
+
+    def test_no_test_feedback_or_stale_append(self):
+        p, r, ref, state = self.pair()
+        for seed, trial in [(20000000, r), (self.seed, dict(r, label="test-train-20000000"))]:
+            with self.assertRaises(ValueError):
+                update(self.initial, p, seed, trial, ref, state)
+        bank = update(self.initial, p, self.seed, r, ref, state)
+        with self.assertRaises(ValueError):
+            update(bank, p, self.seed, r, ref, state)
+        with self.assertRaises(ValueError):
+            outcome(dict(r, trace_hash="other"), ref)
+
+    def test_load_and_reject_incompatible_or_corrupted_experience(self):
+        p, r, ref, state = self.pair()
+        obj = sealed(update(self.initial, p, self.seed, r, ref, state))
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "learned.json"
+            save(dest, obj)
+            self.assertEqual(recover(read(dest), "graph", self.base), obj["bank"])
+        with self.assertRaises(ValueError):
+            recover(obj, "another graph", self.base)
+        obj["bank"]["records"][0]["outcome"]["score"] = 9
+        for corrupt in [obj, sealed(obj["bank"])]:
+            with self.assertRaises(ValueError):
+                recover(corrupt, "graph", self.base)
+
+    def test_resume_cold_and_frozen_holdout(self):
+        saved = {}
+
+        def checkpoint(name, value):
+            saved[name] = deepcopy(value)
+            return saved[name]
+
+        spec = plan(1, 4)
+        locked, reports = campaign(spec, self.initial, self.base, self.execute, checkpoint)
+        self.assertEqual(saved["next"]["bank"]["count"], 4)
+        self.assertEqual([r["proposal"]["samples"] for r in reports], [0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertFalse(any(msg["train"] for msg in locked.values()))
+        resumed = recover(saved["next"], "graph", self.base)
+        _, other = campaign(plan(2, 4), resumed, self.base, self.execute, checkpoint)
+        self.assertEqual([r["proposal"]["samples"] for r in other], [4, 0, 1, 5, 6, 2, 3, 7])
+        self.assertTrue(all(row["seed"] not in spec["test"] for row in resumed["records"]))
+
+    def test_kv_and_timing_act_on_real_decision_path(self):
+        model = Feedback.restore(self.base, self.initial["state"], True)
+        snap = dict(
+            pending=[[95, 0, 128, 95, 0, 1]],
+            ages=[1],
+            live=[[91, 90, 127, 90, 1, 0]],
+            protected=False,
+            cap=47,
+            sizes=[64],
+            slots=16,
+            budget=4096,
+            guard=0,
+        )
+        before = model.decide(snap, [0], 0, START)
+        for _ in range(80):
+            model.release(95, 3, 128)
+        after = model.decide(snap, [0], 0, START)
+        self.assertLess(after["predictions"][1]["p90"], before["predictions"][1]["p90"])
+        self.assertEqual(model.decide(snap, [0], 0, START, 46)["plan"]["admit"], 0)
+        self.assertFalse(model.decide(snap, [0], 0, dict(START, wait=0))["feedback"]["hold"])
+        frozen = Feedback.restore(self.base, model.snapshot(), False)
+        frozen.release(100, 30, 128)
+        self.assertEqual(model.snapshot(), frozen.snapshot())
+
+    def test_equal_errors_are_admissible(self):
+        p, r, ref, state = self.pair()
+        partial = dict(correct=15, achieved=15)
+        bank = update(self.initial, p, self.seed, dict(r, **partial), dict(ref, **partial), state)
+        y = bank["records"][-1]["outcome"]
+        self.assertGreater(y["score"], 0)
+        self.assertEqual((y["quality"], y["mismatch"]), (1, 0))
+        rows = [dict(bank["records"][0], seed=self.seed + i) for i in range(4)]
+        self.assertIsNotNone(lock(dict(bank, records=rows), 4))
+
+    def test_only_accuracy_regression_or_fallback_blocks_quality(self):
+        _, r, ref, _ = self.pair()
+        self.assertTrue(compare([r], [ref], True)["passes"])
+        self.assertTrue(compare([dict(r, output_hash="b")], [ref], True)["passes"])
+        self.assertFalse(compare([dict(r, correct=15)], [ref], True)["passes"])
+        self.assertTrue(compare([dict(r, correct=15)], [dict(ref, correct=15)], True)["passes"])
+        self.assertFalse(compare([r], [ref], False)["passes"])
