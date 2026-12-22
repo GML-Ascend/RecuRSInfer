@@ -22,7 +22,7 @@
 
 | 编号 | 模块 | 负责人 | 文件范围 | 交付与边界 |
 |---|---|---|---|---|
-| L1-KV | [KV 布局与 PagedAttention](../recursinfer/level1/kv/) |  | `recursinfer/level1/kv/` `tests/test_l1_kv_*.py` | 已有块计数和容量覆盖校验。页大小、块表布局、注意力后端选型在这里扩展。 |
+| L1-KV | [KV 布局与 PagedAttention](../recursinfer/level1/kv/) | 卢恩同 | `recursinfer/level1/kv/` `tests/test_l1_kv_*.py` | 已有块计数和容量覆盖校验。页大小、块表布局、注意力后端选型在这里扩展。 |
 | L1-RT | [Runtime](../recursinfer/level1/runtime/) |  | `recursinfer/level1/runtime/` `recursinfer/runtime.py` `tests/test_runtime.py` `tests/test_l1_rt_*.py` | 已有进程启停和环境组装。负责初始化、服务就绪、退出与资源释放。 |
 | L1-GRAPH | [图执行与 GE](../recursinfer/level1/graph/) |  | `recursinfer/level1/graph/` `recursinfer/graph.py` `tests/test_l1_graph_*.py` | 已有解码图配置与回放证据校验。GE 编译、图切分和图复用待接入。 |
 | L1-QUANT | [量化](../recursinfer/level1/quantization/) |  | `recursinfer/level1/quantization/` `tests/test_l1_quant_*.py` | 预留。管理权重格式、精度配置、加载与回退，底层算子需求交给 L0。 |
@@ -34,7 +34,7 @@
 
 | 编号 | 模块 | 负责人 | 文件范围 | 交付与边界 |
 |---|---|---|---|---|
-| L2-KV | [在线 KV 管理](../recursinfer/level2/kv/) |  | `recursinfer/level2/kv/` `tests/test_l2_kv_*.py` | 已有剩余长度、释放时机和峰值估算。负责容量建议与保留策略，不改物理页格式。 |
+| L2-KV | [在线 KV 管理](../recursinfer/level2/kv/) | 卢恩同 | `recursinfer/level2/kv/` `tests/test_l2_kv_*.py` | 已有剩余长度、释放时机和峰值估算。负责容量建议与保留策略，不改物理页格式。 |
 | L2-SCHED | [请求处理与调度](../recursinfer/level2/scheduling/) |  | `recursinfer/level2/scheduling/` `recursinfer/feedback.py` `tests/test_feedback.py` `tests/test_l2_sched_*.py` | 已有排序、准入、合批和等待决策。向引擎适配层返回动作，不直接分配 KV 块。 |
 | L2-STREAM | [多流重叠](../recursinfer/level2/streams/) |  | `recursinfer/level2/streams/` `tests/test_l2_stream_*.py` | 预留。安排已有流之间的依赖、同步和重叠时机。 |
 | L2-COMM | [FlashComm](../recursinfer/level2/flashcomm/) |  | `recursinfer/level2/flashcomm/` `tests/test_l2_comm_*.py` | 预留。在已准备好的通信路径之间选择，保证各参与进程采用一致动作。 |
@@ -47,7 +47,7 @@
 
 | 编号 | 模块 | 负责人 | 文件范围 | 交付与边界 |
 |---|---|---|---|---|
-| L3-01 | 首个单点实验（题目待定） |  | `recursinfer/level3/slot01/` `tests/test_l3_01_*.py` | 预留。选题后用特性名替换目录名，下一项另开一行。 |
+| L3-01 | [块内细粒度前缀复用与 DP 前缀路由](../recursinfer/level3/prefix_reuse/) | 卢恩同 | `recursinfer/level3/prefix_reuse/` `tests/test_l3_01_*.py` | 已完成 910C 8-Die（GLM-5.3-Flash / Qwen4-35B-A3B）端到端验证，核心策略已分别移交 L1-KV / L2-KV。 |
 
 ## 公共接口与验收
 
