@@ -49,4 +49,4 @@ class KVPrefixControllerTests(TestCase):
         w_crit = ctrl.watermark_blocks(100, running_reqs=8)
         self.assertLess(w_norm, w_elev)
         self.assertLess(w_elev, w_crit)
-        self.assertLessEqual(w_crit, 35)
+        self.assertLessEqual(w_crit, 38)

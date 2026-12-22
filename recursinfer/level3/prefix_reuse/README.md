@@ -29,3 +29,6 @@
 | 排空后 4 DP KV 池占用 | `[0.0, 0.0, 0.0, 0.0]` | `[0.0, 0.0, 0.0, 0.0]` | **`[0.0, 0.0, 0.0, 0.0]`** | **零泄漏** |
 
 服务端遥测确认全过程触发 **169 次水位档位跃迁**（`normal ↔ elevated ↔ critical`），跨 4 DP 在 `critical` 高压期累计自动暂停 **53 次短检查点**，回落后自动恢复 `normal` 与 `low_hits=3`。
+
+- **Arm D（`closed_loop_wm_zero`，`decode_guard=3 + prefill_burst=4`, `wm=5/16/22~24`）补充实测**：整批 `62.09s`（`-11.1%`）、吞吐 `139.38 tok/s`（`+11.8%`）、**全局 TPOT P50/P95 降至 `58.25 / 111.12 ms`（`-13.4% / -28.4%`，四组最优）**、**Phase 2 热点 `2,304` 命中率 `20.72%` 且 TPOT P95 降至 `78.25 ms`（`-27.0%`，四组最优）**，抢占 `5` 次（排空后 4 DP 水位归零）。
+- **根因洞察（为何仅靠 vLLM `watermark_blocks` 无法在分块长 Prefill 下达到严格 0 抢占）**：vLLM `watermark_blocks` 仅在准入首块（4,096 token ≈ 4 块）时校验，而已进入 `running` 的 `14,336`-token 长请求后续 3 个 chunk 仍会继续申请 12 块。要达成严格 0 抢占，必须由 `L2-KV`（`shared_peak_blocks` + `KVTelemetryTracker`）将**全提示词 + P90 解码峰值**传给 `L2-SCHED`（`admission.py`）做全量前置准入。

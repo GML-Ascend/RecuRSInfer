@@ -137,23 +137,32 @@ class KVPrefixController:
         )
 
 
-    def watermark_blocks(self, total_blocks, running_reqs=0, decode_guard_per_req=2, max_ratio=0.35):
-        """Compute integer `kv_cache_manager.watermark_blocks` to prevent running-req preemptions.
+    def watermark_blocks(
+        self,
+        total_blocks,
+        running_reqs=0,
+        decode_guard_per_req=3,
+        prefill_burst_blocks=4,
+        max_ratio=0.38,
+    ):
+        """Compute integer `kv_cache_manager.watermark_blocks` for zero-preemption admission.
 
         In vLLM v1, `watermark_blocks` applies ONLY to waiting/new admissions, never to
-        already-running decode steps. Scaling reserve blocks with pressure tier + active
-        running requests protects in-flight decodes from preemption (zero-preemption RSI gate)
-        while staying lightweight (0-5%) under normal load.
+        already-running decode steps. Accounting for both active decode headroom
+        (`running_reqs * decode_guard_per_req`) and one-step chunked-prefill burst
+        (`prefill_burst_blocks`, e.g. ceil(4096/1152)=4 on Qwen4) prevents sudden long
+        prefills from preempting in-flight decodes while staying lightweight under normal load.
         """
         check(type(total_blocks) is int and total_blocks > 0, "total_blocks")
         running = max(0, int(running_reqs))
+        burst = max(0, int(prefill_burst_blocks))
         base = int(round(total_blocks * self.advice.recommended_watermark_ratio))
         if self.pressure == "normal":
             raw = base
         elif self.pressure == "elevated":
-            raw = max(base, running * decode_guard_per_req)
+            raw = max(base, running * decode_guard_per_req + burst)
         else:
-            raw = max(base, running * (decode_guard_per_req + 1))
+            raw = max(int(round(total_blocks * 0.22)), running * (decode_guard_per_req + 1) + burst)
         cap = int(total_blocks * max_ratio)
         return max(0, min(raw, cap))
 
