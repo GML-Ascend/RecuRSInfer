@@ -1,12 +1,14 @@
 """Record and verify the native and RSI graph execution settings."""
 
 import json
-import re
 from hashlib import sha256
 from importlib import metadata
 from pathlib import Path
 from urllib.request import urlopen
 
+from .level1.distributed.topology import TP
+from .level1.graph.execution import replay_proof, validate_execution
+from .level1.kv.layout import validate_override
 from .records import check, read
 from .replay import digest
 
@@ -83,30 +85,13 @@ def validate(obj, native, blocks=48):
             in ("recursinfer.scheduler.ReplayScheduler", "rsiloop.scheduler.ReplayScheduler"),
             "Unknown scheduler",
         )
-    cfg = json.loads(args[args.index("--compilation-config") + 1])
-    check(
-        cfg
-        == dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4, 8, 12, 16])
-        and obj["active"]
-        and obj["proof"]
-        and "--no-async-scheduling" in args
-        and "--no-enable-prefix-caching" in args,
-        "Graph configuration",
-    )
-    override = "--num-gpu-blocks-override"
-    check(
-        args.count(override) == int(blocks is not None)
-        and (
-            blocks is None
-            or (type(blocks) is int and blocks > 0 and args[args.index(override) + 1] == str(blocks))
-        ),
-        "KV override",
-    )
+    validate_execution(args, obj)
+    validate_override(args, blocks)
     for flag, val in [
         ("--max-model-len", 12288),
         ("--max-num-seqs", 16),
         ("--max-num-batched-tokens", 4096),
-        ("--tensor-parallel-size", 2),
+        ("--tensor-parallel-size", TP),
     ]:
         check(args[args.index(flag) + 1] == str(val), flag)
     return common(args), obj["model_config_sha256"], obj["versions"]
@@ -114,8 +99,7 @@ def validate(obj, native, blocks=48):
 
 def record(root, port, native, blocks=48):
     log = (root / "server.log").read_text(errors="replace")
-    proof = re.findall(r"Graph capturing finished in [0-9.]+ secs, took [0-9.]+ GiB", log)
-    check(proof and "ACL graph replay is active" in log, "Graph replay was not confirmed")
+    proof = replay_proof(log)
     check(native or engine(root, blocks) == "decode_graph", "Unexpected backend")
     versions = {k: metadata.version(k) for k in ("vllm", "vllm-ascend", "torch", "torch-npu")}
     obj = dict(**invocation(root, port, native), proof=proof, versions=versions, active=True)
@@ -135,6 +119,7 @@ def check_trial(base, native, trials, blocks=48):
         check(engine(base, blocks) == "decode_graph", "Graph backend required")
     done = read(base / "done.json")
     check(
-        done["test_digest"] == digest(trials) and done["start"] < done["end"], "Incomplete experiment"
+        done["test_digest"] == digest(trials) and done["start"] < done["end"],
+        "Incomplete experiment",
     )
     return validate(cfg, native, blocks), done, cfg["devices"]

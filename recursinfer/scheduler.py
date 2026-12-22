@@ -7,8 +7,8 @@ from time import perf_counter_ns, time_ns
 
 from vllm.v1.core.sched.scheduler import Scheduler
 
+from .level2.kv.capacity import capacity
 from .replay import Policy, scheduling_limits
-from .utility import blocks
 
 
 class ReplayScheduler(Scheduler):
@@ -42,7 +42,9 @@ class ReplayScheduler(Scheduler):
                 Policy(**p)
                 seqs, budget, reserve = p["seqs"], p["budget"], p["reserve"]
                 if not (
-                    1 <= seqs <= self.limit[0] and seqs <= budget <= self.limit[1] and 0 <= reserve < 1
+                    1 <= seqs <= self.limit[0]
+                    and seqs <= budget <= self.limit[1]
+                    and 0 <= reserve < 1
                 ):
                     raise ValueError("Policy outside the engine's launch envelope")
                 continuing = self.seq == data["wave"]
@@ -103,10 +105,10 @@ class ReplayScheduler(Scheduler):
         if not self.waiting:
             return None
         start = perf_counter_ns()
-        managers = self.kv_cache_manager.coordinator.single_type_managers
-        sizes = [m.block_size for m in managers]
         pending = list(self.waiting)
-        ages = self._rsi_age = {r.request_id: self._rsi_age.get(r.request_id, 0) + 1 for r in pending}
+        ages = self._rsi_age = {
+            r.request_id: self._rsi_age.get(r.request_id, 0) + 1 for r in pending
+        }
         pending.sort(key=lambda r: (-ages[r.request_id], r.arrival_time))
 
         def state(r):
@@ -121,18 +123,13 @@ class ReplayScheduler(Scheduler):
 
         live = [state(r) for r in self.running]
         waiting = [state(r) for r in pending[:20]]
-        physical = self.kv_cache_manager.block_pool.get_num_free_blocks()
-        usable = physical + sum(blocks(tuple(sizes), j[1]) for j in live)
-        cap = min(usable, self.kv_cache_config.num_blocks - 1)
         snapshot = dict(
             pending=waiting,
             live=live,
-            sizes=sizes,
-            cap=cap,
             budget=action["budget"],
             slots=action["seqs"],
             protected=ages[pending[0].request_id] >= 24,
-            guard=sum(type(m).__name__ == "AscendMambaManager" for m in managers),
+            **capacity(self.kv_cache_manager, self.kv_cache_config.num_blocks, live),
         )
         snapshot["ages"] = [ages[r.request_id] for r in pending[:20]]
         planner = self._rsi_policy["planner"]
@@ -180,7 +177,9 @@ class ReplayScheduler(Scheduler):
             before = dict(
                 K=int(self.kv_cache_manager.usage * 100), R=len(self.running), Q=len(self.waiting)
             )
-            action = scheduling_limits(self._rsi_policy, before["R"], self.kv_cache_config.num_blocks)
+            action = scheduling_limits(
+                self._rsi_policy, before["R"], self.kv_cache_config.num_blocks
+            )
             if self._rsi_policy.get("planner"):
                 lookahead = self._select(action)
             self.max_num_running_reqs = action["seqs"]
@@ -192,7 +191,9 @@ class ReplayScheduler(Scheduler):
             self.scheduler_reserve_full_isl = reserve_full
         if self.seq is not None and (self.requests or result.total_num_scheduled_tokens):
             if self._feedback is not None:
-                self._feedback.dispatched(self._decision_ns, list(result.num_scheduled_tokens.values()))
+                self._feedback.dispatched(
+                    self._decision_ns, list(result.num_scheduled_tokens.values())
+                )
             self.emit(
                 "step",
                 decision_ns=self._decision_ns,

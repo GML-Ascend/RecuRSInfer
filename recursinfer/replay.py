@@ -12,6 +12,8 @@ from math import ceil
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from .level2.scheduling.limits import scheduling_limits
+
 SLO = (6000, 700)
 CLOCK = time.perf_counter
 
@@ -36,16 +38,6 @@ class Policy:
             and isinstance(self.rule, str)
         ):
             raise ValueError("Invalid policy")
-
-
-def scheduling_limits(policy, running, capacity):
-    """Preserve live requests and apply the configured token and KV limits."""
-    return dict(
-        seqs=max(running, policy["seqs"]),
-        budget=policy["budget"],
-        watermark=int(capacity * policy["reserve"]),
-        triggered=False,
-    )
 
 
 def digest(obj):

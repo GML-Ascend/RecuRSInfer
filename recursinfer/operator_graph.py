@@ -4,10 +4,9 @@ import json
 from pathlib import Path
 
 from .graph import record, validate
+from .level1.graph.execution import MODE as MODE
 from .records import check, index
 from .replay import digest
-
-MODE = "decode_graph"
 
 
 def signature(evidence, *, profiling):
