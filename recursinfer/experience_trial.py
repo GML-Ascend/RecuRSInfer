@@ -22,7 +22,23 @@ from .records import check, read
 from .replay import Policy, read_events, save
 
 
-def replay_decisions(events, obj, base, row):
+def engine_layout(root):
+    import json
+
+    with (root / "engine.jsonl").open() as stream:
+        init = json.loads(stream.readline())
+    if "layout" not in init:
+        # Older Qwen3.6 receipts used a fixed layout.
+        return dict(guard=3, sizes=[1152, 12288, 12288, 12288])
+    layout = init["layout"]
+    check(init["event"] == "ready" and init["blocks"] == 48
+          and layout["sizes"] and all(x is None or (type(x) is int and x > 0) for x in layout["sizes"])
+          and 0 <= layout["guard"] <= len(layout["sizes"])
+          and 0 < layout["cap"] < init["blocks"], "Invalid engine KV layout")
+    return layout
+
+
+def replay_decisions(events, obj, base, row, layout):
     """Rebuild the online window, consuming each completion only when emitted."""
     if obj is None:
         a, model = None, Feedback(base, False)
@@ -62,9 +78,9 @@ def replay_decisions(events, obj, base, row):
                 check(
                     s["budget"] == row["policy"]["budget"]
                     and s["slots"] == row["policy"]["seqs"]
-                    and s["guard"] == 3
+                    and s["guard"] == layout["guard"]
                     and 0 <= s["cap"] <= 47
-                    and s["sizes"] == [1152, 12288, 12288, 12288]
+                    and s["sizes"] == layout["sizes"]
                     and len(s["live"]) == e["before"]["R"]
                     and len(s["pending"]) == min(20, e["before"]["Q"])
                     and all(0 <= r[5] < len(seen) for r in s["live"] + s["pending"]),
@@ -177,7 +193,7 @@ def learn(client, manifest):
         if msg is None:
             return row, None, None
         events = [e for e in read_events(client.engine, offset) if e["wave"] == row["wave"]]
-        state, stats, _ = replay_decisions(events, msg, base, row)
+        state, stats, _ = replay_decisions(events, msg, base, row, engine_layout(root))
         return row, state, stats
 
     checkpoint("initial", sealed(initial))

@@ -18,7 +18,13 @@ class MockScheduler:
         self.policy = "fcfs"
         self.max_num_running_reqs, self.max_num_scheduled_tokens = 16, 4096
         self.kv_cache_config = types.SimpleNamespace(num_blocks=48)
-        self.kv_cache_manager = types.SimpleNamespace(usage=0.8)
+        self.kv_cache_manager = types.SimpleNamespace(
+            usage=0.8,
+            coordinator=types.SimpleNamespace(
+                single_type_managers=[types.SimpleNamespace(block_size=1024)]
+            ),
+            block_pool=types.SimpleNamespace(get_num_free_blocks=lambda: 47),
+        )
         self.requests, self.running, self.waiting = {}, [], []
         self.block_size = 1024
 
@@ -121,6 +127,32 @@ class TestGraphPlanner(unittest.TestCase):
                 num_output_tokens=0,
             )
             engine.add_request(request)
+
+    def test_admission_034_keeps_runner_capacity(self):
+        self.engine.max_num_active_reqs = 16
+        self.start_wave("experience")
+        self.engine.schedule()
+        self.assertEqual(self.engine.max_num_running_reqs, 16)
+        self.assertEqual(self.engine.max_num_active_reqs, 2)
+
+    def test_qwen4_ring_stays_one_block(self):
+        from recursinfer.level1.kv.layout import blocks
+        from recursinfer.level2.kv.capacity import capacity, peak_blocks
+
+        ring = type("AscendCircularBufferManager", (), {"block_size": 4})
+        mamba = type("AscendMambaManager", (), {"block_size": 12288})
+        cache = self.engine.kv_cache_manager
+        cache.coordinator.single_type_managers = [
+            ring(), types.SimpleNamespace(block_size=1152), *[mamba() for _ in range(4)]
+        ]
+        layout = capacity(cache, 48, [])
+        sizes = tuple(layout["sizes"])
+        self.assertEqual(sizes, (None, 1152, 12288, 12288, 12288, 12288))
+        self.assertEqual((layout["cap"], layout["guard"]), (47, 4))
+        self.assertEqual(blocks(sizes, 0), 0)
+        self.assertEqual(blocks(sizes, 1152), 6)
+        self.assertEqual(blocks(sizes, 1153), 7)
+        self.assertEqual(peak_blocks([(1151, 3), (500, 4)], sizes), 13)
 
     def test_joint_applies_order_and_restores_engine_guard(self):
         self.start_wave("experience")

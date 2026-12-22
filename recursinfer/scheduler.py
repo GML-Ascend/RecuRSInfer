@@ -26,12 +26,20 @@ class ReplayScheduler(Scheduler):
             limit=self.limit,
             blocks=self.kv_cache_config.num_blocks,
             block_size=self.block_size,
+            layout=capacity(self.kv_cache_manager, self.kv_cache_config.num_blocks, []),
             execution=os.environ.get("RSI_EXEC", "decode_graph"),
         )
 
     def emit(self, event, **values):
         with (self.root / "engine.jsonl").open("a", encoding="utf8") as f:
             print(json.dumps(dict(event=event, wave=self.seq, time_ns=time_ns(), **values)), file=f)
+
+    def _set_admission_limit(self, count):
+        # vLLM 0.34 separates the admission counter from the runner slot count.
+        if hasattr(self, "max_num_active_reqs"):
+            self.max_num_active_reqs = count
+        else:
+            self.max_num_running_reqs = count
 
     def add_request(self, request):
         if not self.requests:
@@ -56,7 +64,7 @@ class ReplayScheduler(Scheduler):
                 if not continuing or p.get("planner") != "experience":
                     self._load_planner(p.get("planner"))
                 self._rsi_age = {}
-                self.max_num_running_reqs = seqs
+                self._set_admission_limit(seqs)
                 self.max_num_scheduled_tokens = budget
                 blocks = int(self.kv_cache_config.num_blocks * reserve)
                 self.kv_cache_manager.watermark_blocks = blocks
@@ -182,7 +190,7 @@ class ReplayScheduler(Scheduler):
             )
             if self._rsi_policy.get("planner"):
                 lookahead = self._select(action)
-            self.max_num_running_reqs = action["seqs"]
+            self._set_admission_limit(action["seqs"])
             self.max_num_scheduled_tokens = action["budget"]
             self.kv_cache_manager.watermark_blocks = action["watermark"]
         try:

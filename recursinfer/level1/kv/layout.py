@@ -28,4 +28,5 @@ def validate_override(args, blocks):
 
 @lru_cache(maxsize=8192)
 def blocks(sizes, n):
-    return sum((n + b - 1) // b for b in sizes)
+    # None marks a one-block ring, including for very long inputs.
+    return sum(int(n > 0) if b is None else (n + b - 1) // b for b in sizes)
