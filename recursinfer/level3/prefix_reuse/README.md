@@ -12,3 +12,19 @@
 | **复现** | 离线单测：`python -m unittest tests.test_l1_kv_prefix tests.test_l2_kv_prefix_gate tests.test_l3_01_prefix_reuse`<br>真机验证：在 910C 8-Die 环境中配置 `L1-KV` 推荐参数（见 `RECOMMENDED_910C_PROFILES`）并按固定种子 `20261029` / `20261217` 回放混合复用 Agent DP4 负载与 8 波满池压测（输出至 `runs/L3-01/prefix_reuse/`）。 |
 | **验收** | 1. **正确性与精度**：GLM-5.3-Flash 切换 `HCCL_OP_EXPANSION_MODE=HOST` 实现冷/热 0-ULP 比特一致；228 题真实精度（AIME 2025 全 30 题 + GPQA Diamond 全 198 题）GLM 在线 W4A8+J 零掉点（`66.67% / 65.66%`），`Qwen4-35B-A3B` 达 `60.00% / 75.76%` 且快 `2.09x`。<br>2. **端到端性能（Qwen4 DP4）**：混合复用多轮 Agent（144 reqs）较关闭门控耗时 **`-11.3%`**、吞吐 **`+13.4%`**（`180.8 → 205.0 tok/s`）、`low_512` 无效建点延迟 **`-35.2%`**、TTFT P95 **`-9.6%`**；原生大前缀 DP4 吞吐达 **`448.0 tok/s`（`+32.2%`）**；`sub-1k` 命中率由 `0%` 升至 `23.86%`、TPOT P95 **`-87.0%`**。<br>3. **满池淘汰与零泄漏**：`GMEM=0.36` 8 波 416 请求（`3.69M` token ≈ `1.90x` 4-DP KV 池）后 4 DP 水位精确归零 `[0.0, 0.0, 0.0, 0.0]`、0 抢占、前后 10 题确定性探针 `10/10` 零回归；服务端淘汰审计 `13/13` 物理块 `aliases_after=0`。 |
 | **去向** | **保留并移交**：静态配置与布局校验已移交 `L1-KV`（`level1/kv/prefix.py`）；自适应门控、选择性分段、全偏移分叉检测与 DP 前缀索引已移交 `L2-KV`（`level2/kv/prefix_gate.py`）。后续与 `CORE-ENGINE` 对齐 `serve.sh` / `scheduler.py` 开关及与 `L2-SCHED` 对齐多 DP 路由接入；`BalanceScheduler` CoW 修复补丁（`patch_balance_schedule_cow.patch`）独立提交上游 `vllm-ascend` 仓。CPU 卸载因片上池充裕且 `AscendOffloadingConnector` 不支持非连续 stride 暂缓。 |
+
+## 补充实机闭环验收：高水位滞回控制 A/B（2026-12-22，Qwen4-35B-A3B DP4/TP2）
+
+在 22006 8-Die 上将 `recursinfer.level2.kv.controller.KVPrefixController`（`elevated=0.75, critical=0.88, hysteresis=0.05`）直接挂载至 `Qwen4-35B-A3B`（`--num-gpu-blocks-override 100`, `MAX_MODEL_LEN=32768`），以 132 条三阶段混合负载（Phase 1 预热 8 组热点 `2,304` Agent → Phase 2 并发 28 叠加 `28 × 14,336` 长冷洪峰 + `20 × 2` 噪声 `768` 会话打满 98.99% KV 水位 → Phase 3 恢复）对比静态自适应门控：
+
+| 指标 | 静态门控（`static_gate`） | **`KVPrefixController` 闭环控制（`closed_loop`）** | 变化 |
+| --- | ---: | ---: | ---: |
+| 全量请求通过率 / 峰值 KV 水位 | `132/132` / `98.99%` | **`132/132` / `98.99%`** | 同口径极限高压 |
+| 整批墙钟耗时（s） | `69.83` | **`61.80`** | **`-11.5%`** |
+| 有效输出吞吐（tok/s） | `124.65` | **`140.16`** | **`+12.4%`** |
+| 全局 TTFT P50 / P95（ms） | `4,124.3 / 15,881.9` | **`3,867.6 / 15,497.3`** | **`-6.2% / -2.4%`** |
+| 全局 TPOT P95（ms） | `155.19` | **`129.55`** | **`-16.5%`** |
+| Phase 3 恢复期热点 `2,304` TTFT P50 / P95（ms） | `765.9 / 1,103.2`（命中 `94.74%`） | **`410.1 / 730.2`（命中 `94.74%`）** | **`-46.5% / -33.8%`** |
+| 排空后 4 DP KV 池占用 | `[0.0, 0.0, 0.0, 0.0]` | **`[0.0, 0.0, 0.0, 0.0]`** | **零泄漏** |
+
+服务端遥测确认全过程触发 **169 次水位档位跃迁**（`normal ↔ elevated ↔ critical`），跨 4 DP 在 `critical` 高压期累计自动暂停 **53 次短检查点**，回落后自动恢复 `normal` 与 `low_hits=3`。
