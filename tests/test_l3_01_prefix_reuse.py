@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest import TestCase
 
+from recursinfer.level3.prefix_reuse.simulate import run_pressure_wave_simulation
 from recursinfer.level3.prefix_reuse.hooks import (
     build_dp_index_from_env,
     build_gate_from_env,
@@ -40,3 +41,12 @@ class PrefixReuseL3Tests(TestCase):
         self.assertIsNone(build_gate_from_env({"Q4_ADAPTIVE_GATE": "0"}))
         idx = build_dp_index_from_env({"RSI_DP_ROUTE_STRIDE": "128", "RSI_DP_ROUTE_MIN_PREFIX": "256"})
         self.assertEqual(idx.min_chunks, 2)
+
+    def test_pressure_wave_simulation(self):
+        res = run_pressure_wave_simulation(total_blocks=1000)
+        self.assertGreater(res["overcount_reduction_x"], 30.0)
+        self.assertEqual(
+            res["pressure_tiers"],
+            ["normal", "normal", "elevated", "elevated", "elevated", "critical", "critical", "elevated", "normal"],
+        )
+        self.assertEqual(res["paused_under_critical"], 2)
