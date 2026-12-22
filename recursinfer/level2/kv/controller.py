@@ -136,6 +136,27 @@ class KVPrefixController:
             now=now,
         )
 
+
+    def watermark_blocks(self, total_blocks, running_reqs=0, decode_guard_per_req=2, max_ratio=0.35):
+        """Compute integer `kv_cache_manager.watermark_blocks` to prevent running-req preemptions.
+
+        In vLLM v1, `watermark_blocks` applies ONLY to waiting/new admissions, never to
+        already-running decode steps. Scaling reserve blocks with pressure tier + active
+        running requests protects in-flight decodes from preemption (zero-preemption RSI gate)
+        while staying lightweight (0-5%) under normal load.
+        """
+        check(type(total_blocks) is int and total_blocks > 0, "total_blocks")
+        running = max(0, int(running_reqs))
+        base = int(round(total_blocks * self.advice.recommended_watermark_ratio))
+        if self.pressure == "normal":
+            raw = base
+        elif self.pressure == "elevated":
+            raw = max(base, running * decode_guard_per_req)
+        else:
+            raw = max(base, running * (decode_guard_per_req + 1))
+        cap = int(total_blocks * max_ratio)
+        return max(0, min(raw, cap))
+
     def snapshot(self):
         """Return structured L2-KV telemetry suitable for engine.jsonl or RSI context features."""
         return {

@@ -38,3 +38,15 @@ class KVPrefixControllerTests(TestCase):
         dp0, _ = ctrl.select_dp(shared + [1], loads=[0, 0, 0, 0], now=1.0)
         dp1, depth = ctrl.select_dp(shared + [2], loads=[1, 0, 0, 0], now=2.0)
         self.assertEqual((dp0, dp1, depth), (0, 0, 768))
+
+    def test_dynamic_watermark_blocks_scales_with_pressure(self):
+        ctrl = KVPrefixController(elevated=0.75, critical=0.88, hysteresis=0.05)
+        ctrl.on_step(600, 1000)  # normal (40%)
+        w_norm = ctrl.watermark_blocks(100, running_reqs=8)
+        ctrl.on_step(200, 1000)  # elevated (80%)
+        w_elev = ctrl.watermark_blocks(100, running_reqs=8)
+        ctrl.on_step(100, 1000)  # critical (90%)
+        w_crit = ctrl.watermark_blocks(100, running_reqs=8)
+        self.assertLess(w_norm, w_elev)
+        self.assertLess(w_elev, w_crit)
+        self.assertLessEqual(w_crit, 35)
