@@ -37,4 +37,4 @@ class CapacityTests(TestCase):
             block_pool=SimpleNamespace(get_num_free_blocks=lambda: 10),
         )
         # 2304 computed tokens = 1 fixed circular block + 2 full-attention blocks = 3 (not 290).
-        self.assertEqual(capacity(manager, 100, [[2400, 2304]]), dict(sizes=[8, 1152], cap=13, guard=0))
+        self.assertEqual(capacity(manager, 100, [[2400, 2304]]), dict(sizes=[None, 1152], cap=13, guard=0))

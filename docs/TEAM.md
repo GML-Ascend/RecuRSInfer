@@ -55,7 +55,7 @@
 
 | 编号 | 模块 | 负责人 | 文件范围 | 交付与边界 |
 |---|---|---|---|---|
-| CORE-ENGINE | 引擎接入 |  | `serve.sh` `recursinfer/scheduler.py` `recursinfer/utility.py` `tests/test_scheduler.py` `tests/test_utility.py` | 组装启动参数，读取引擎状态，把策略动作写回 vLLM，维护兼容入口。 |
+| CORE-ENGINE | 引擎接入 |  | `serve.sh` `recursinfer/stage_qwen4.py` `recursinfer/scheduler.py` `recursinfer/utility.py` `tests/test_scheduler.py` `tests/test_utility.py` | 组装启动参数，读取引擎状态，把策略动作写回 vLLM，维护兼容入口。 |
 | CORE-LEARN | [经验学习](EXPERIENCE.md) |  | `recursinfer/experience.py` `recursinfer/experience_*.py` `recursinfer/optimize.py` `recursinfer/decode.py` `tests/test_experience.py` `docs/EXPERIENCE.md` `examples/experience.json` `examples/locked.json` `examples/decode.json` | 管理候选空间、实验编排、历史经验、策略冻结和独立验收。 |
 | CORE-REPLAY | [回放与度量](RUNNING.md) |  | `recursinfer/replay.py` `recursinfer/probe.py` `recursinfer/records.py` `recursinfer/observations.py` `recursinfer/warmup.py` `tests/test_warmup.py` `docs/RUNNING.md` `examples/benchmark.json` | 统一请求、时间戳、指标和回执格式，维护原生对照。 |
 | CORE-REPO | 仓库与报告 |  | `README.md` `LICENSE` `.gitignore` `.gitattributes` `requirements.txt` `docs/TEAM.md` `docs/figures/` `recursinfer/__*.py` `recursinfer/level*/__init__.py` `recursinfer/level3/README.md` `recursinfer/render.py` `recursinfer/templates/` `tests/test_repository.py` `tests/test_scope.py` `tools/scope.py` | 维护目录分工、测试入口、依赖和报告。 |

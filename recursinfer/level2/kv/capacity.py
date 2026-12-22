@@ -1,14 +1,16 @@
 """Read live block availability and project occupancy at release boundaries."""
 
-from ...level1.kv.layout import blocks, inspect_group_specs
+from ...level1.kv.layout import blocks
 
 
 def capacity(manager, total, live):
     managers = manager.coordinator.single_type_managers
-    sizes = [m.block_size for m in managers]
-    specs = inspect_group_specs(managers)
+    # A ring owns one block throughout a request. Its storage width does
+    # not describe how many tokens a page of the growing attention cache holds.
+    rings = {"CircularBufferManager", "AscendCircularBufferManager", "RawTailManager"}
+    sizes = [None if type(m).__name__ in rings else m.block_size for m in managers]
     physical = manager.block_pool.get_num_free_blocks()
-    usable = physical + sum(blocks(specs, row[1]) for row in live)
+    usable = physical + sum(blocks(tuple(sizes), row[1]) for row in live)
     guard = sum(type(m).__name__ == "AscendMambaManager" for m in managers)
     return dict(sizes=sizes, cap=min(usable, total - 1), guard=guard)
 
@@ -16,7 +18,7 @@ def capacity(manager, total, live):
 def peak_blocks(active, sizes):
     """Check all release boundaries, including the final occupied step.
     Within a fixed active set the occupied block count only grows.
-    `sizes` accepts either tuple[int, ...] or tuple[GroupSpec, ...].
+    `sizes` accepts tuples of None (1-block ring), int, or GroupSpec.
     """
     return max(
         (

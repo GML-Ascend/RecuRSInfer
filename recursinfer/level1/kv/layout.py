@@ -5,7 +5,9 @@ from functools import lru_cache
 
 from ...records import check
 
-_FIXED_RING_MANAGERS = frozenset({"CircularBufferManager", "RawTailManager"})
+_FIXED_RING_MANAGERS = frozenset(
+    {"CircularBufferManager", "AscendCircularBufferManager", "RawTailManager"}
+)
 _SUPPORTED_KV_DTYPES = frozenset({"auto", "bfloat16", "float16", "int8", "fp8"})
 
 
@@ -55,13 +57,7 @@ def validate_kv_dtype(dtype):
 
 
 def inspect_group_specs(managers):
-    """Build GroupSpec tuple from live vLLM single_type_managers.
-
-    CircularBufferManager (Qwen4 gid=0, block_size=8) and RawTailManager
-    (GLM-5.3-Flash gid=1, block_size=4) hold a bounded ring/tail rather than
-    growing linearly with sequence length; accounting them as fixed_blocks=1
-    avoids 280x-540x overestimation in admission peak_blocks checks.
-    """
+    """Build GroupSpec tuple from live vLLM single_type_managers."""
     specs = []
     for mgr in managers:
         name = type(mgr).__name__
@@ -84,12 +80,14 @@ def inspect_group_specs(managers):
 
 @lru_cache(maxsize=8192)
 def blocks(sizes, n):
-    """Count total KV blocks for `n` tokens across integer block sizes or GroupSpec entries."""
+    """Count total KV blocks for `n` tokens across None (1-block ring), int, or GroupSpec entries."""
     if n <= 0:
         return 0
     total = 0
     for item in sizes:
-        if isinstance(item, GroupSpec):
+        if item is None:
+            total += 1
+        elif isinstance(item, GroupSpec):
             total += item.blocks_for(n)
         else:
             total += (n + item - 1) // item

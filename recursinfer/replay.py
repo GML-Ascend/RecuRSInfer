@@ -50,6 +50,13 @@ def save(path, obj):
     os.replace(tmp, path)
 
 
+def format_prompt(text):
+    if os.environ.get("RSI_QWEN4") != "1":
+        return text
+    prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+    return prefix + text.removesuffix("<think>\n\n</think>\n\n") + "<think></think>"
+
+
 def workload(seed, count, digits=8, gap_ms=4, long_repeats=150):
     """Digit copy yields a checkable answer without a downloaded dataset."""
     rng = random.Random(seed)
@@ -69,7 +76,7 @@ def workload(seed, count, digits=8, gap_ms=4, long_repeats=150):
             + code
             + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-        trace.append(dict(id=i, at_ms=gap_ms * i, prompt=text, answer=code, max_tokens=digits))
+        trace.append(dict(id=i, at_ms=gap_ms * i, prompt=format_prompt(text), answer=code, max_tokens=digits))
     return trace
 
 
@@ -89,7 +96,7 @@ def variable(seed, limit, lengths):
             + answer
             + "\n</data><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-        cohort.append(dict(id=i, at_ms=8 * i, prompt=prompt, answer=answer, max_tokens=limit))
+        cohort.append(dict(id=i, at_ms=8 * i, prompt=format_prompt(prompt), answer=answer, max_tokens=limit))
     return cohort
 
 
