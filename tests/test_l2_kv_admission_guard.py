@@ -6,13 +6,8 @@ from recursinfer.level2.kv.admission_guard import FullPromptAdmissionGuard
 class FullPromptAdmissionGuardTests(TestCase):
     def test_defers_excess_long_chunked_prefills_but_admits_hot_short_turns(self):
         guard = FullPromptAdmissionGuard(block_size=1152, decode_reserve_per_req=2, min_free_reserve=4)
-        # 2 running 14336-token requests on chunk 1 (4096 computed): each still needs 13-4 = 9 blocks (18 total).
         running = [(14336, 4096), (14336, 4096)]
-        # Waiting: [0] another 14336 cold (needs 13 blocks), [1] hot 2432 turn with 2304 cached (needs 1 block).
         waiting = [(14336, 0), (2432, 2304)]
-        # Free blocks = 30:
-        #   - cold 14336 needs 18 + 13 + (3*2 + 4) = 41 > 30 -> deferred!
-        #   - hot 2432 needs 18 + 1 + (3*2 + 4) = 29 <= 30 -> admitted!
         admit, defer = guard.select_admissions(free_blocks=30, running=running, waiting=waiting)
         self.assertEqual(admit, [1])
         self.assertEqual(defer, [0])
@@ -22,3 +17,15 @@ class FullPromptAdmissionGuardTests(TestCase):
         admit, defer = guard.select_admissions(free_blocks=5, running=[], waiting=[(14336, 0), (14336, 0)])
         self.assertEqual(admit, [0])
         self.assertEqual(defer, [1])
+
+    def test_forecast_mode_avoids_over_reserving_large_blocks(self):
+        # On Qwen4 (block_size=1152), 4 decoding requests at 2432 tokens with p90=128 stay within
+        # ceil(2560/1152)=3 blocks (0 extra blocks!), whereas static reserve=3 would hold 12 blocks.
+        static_g = FullPromptAdmissionGuard(block_size=1152, decode_reserve_per_req=3, min_free_reserve=4)
+        forecast_g = FullPromptAdmissionGuard(block_size=1152, min_free_reserve=4, p90_decode_tokens=128)
+        running = [(2432, 2432)] * 4
+        waiting = [(14336, 0)]  # needs 13 blocks
+        # With 20 free blocks: static needs 0 + 13 + (5*3+4)=32 > 20 (deferred);
+        # forecast needs 0 + 13 + 4 = 17 <= 20 (admitted safely!).
+        self.assertEqual(static_g.select_admissions(20, running, waiting), ([], [0]))
+        self.assertEqual(forecast_g.select_admissions(20, running, waiting), ([0], []))
