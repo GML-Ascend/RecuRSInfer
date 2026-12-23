@@ -173,7 +173,25 @@ vLLM 0.30.0（editable，带 `vllm/qwen4_exp`）、vllm-ascend 0.30.0、CANN 9.2
   每层多出一轮 all-to-all 开销，吞吐与时延双输。
 - 两次独立运行方向一致：无预热 +47.69%（sweep036）、带预热 +107.97%（sweep037）；`verdict.improved=true`，
   `plan.choose(2)` 推荐 `dp2-ep2`、`RSI_PLAN=auto` 自动落到该方案。
-## 8. 论文依据（方法 → 本模块落点）
+## 8. Qwen4-35B-A3B 验证状态（2026-12-23，同机 A3 1 卡 = 2 davinci，CANN 9.2.1 / driver 26.1.1）
+
+结论：本机目前起不来 Qwen4-35B-A3B 的前向，阻塞在 Ascend 后端 / CANN 版本，不在本模块代码。两条栈都实测过：
+
+| 栈 | 结果 | 根因 |
+|---|---|---|
+| vllm 0.30.0 + vllm-ascend 0.30.0（sweep036/037 用的系统环境） | EngineCore 初始化失败 | `NotImplementedError: Qwen4Exp QSA requires FlashAttention`：0.30 的 `vllm/models/qwen4_exp` 只有 amd/nvidia 的 QSA 实现，vllm-ascend 0.30 不含 Qwen4 QSA 后端 |
+| vllm 0.35.0 + vllm-ascend 0.35.0rc1（自建 venv `/workspace/venv035`） | 过了 EngineCore、权重加载（22.4 s）、KV cache 规划，warmup 前向时报 CANN 算子错 | `aclnnGenericBlockSparseAttentionMetadata ... headDim currently only supports 128, but got 256`；vllm-ascend 0.35.0rc1 文档要求 CANN 9.3.0_20261203200000 + NNAL 9.3.0，本机是 9.2.1，且 OBS 上 9.3.0 安装包本机 403 不可达 |
+
+0.35 栈一路修过的环境问题（只改 venv，不动仓库代码）：
+
+1. PyPI 的 vllm 0.35.0 wheel 是 CUDA 构建，`vllm/cumem_allocator.abi3.so` 链接 `libcuda.so.1` → 改名 `.disabled`，让 `vllm.device_allocator.cumem` 走源码自带的 `except ModuleNotFoundError` 回退（`cumem_available=False`）；
+2. 缺 `torchvision`（qwen2_vl image processor 导入链）与 `fla_npu`（`vllm_ascend.attention.gdn` 导入链）→ 装 `torchvision 0.28.0+cpu` 与 `flash-linear-attention-npu-a3 26.11.0.dev20261210`；
+3. CANN 9.2.1 的 `cann_ops_nn` 没有 `union_sparse_gen` → 在 venv 的 `vllm_ascend/models/qwen4_exp/qsa.py` 把 bf16 prefill 从 Union 路径回退到 stock GBSA（`if has_prefill and quantized and self.uses_prefill_union():`）；
+4. 之后撞到上面的 headDim=256 算子限制。
+
+后续：平台给到 CANN 9.3.0（或一台已装 9.3.0 的 A2/A3 机器）后，`migrate.py` / `bench.py` / `rsi_bench.py` 的命令行不用改即可直接跑 Qwen4；另外 vllm-ascend 0.35 文档给 0.35.0rc1 配套的是 W4A8C8 量化权重（`Eco-Tech/Qwen4-35B-A3B-w4a8c8`，A3 系列），本机现有的是 BF16 106 GB 权重，届时需换权重再验。
+
+## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
 |---|---|---|
