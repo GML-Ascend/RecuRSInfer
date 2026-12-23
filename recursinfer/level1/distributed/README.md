@@ -157,3 +157,30 @@ vLLM 0.30.0（editable，带 `vllm/qwen4_exp`）、vllm-ascend 0.30.0、CANN 9.2
 - `dp2-ep2` 的 w0 是冷启动批（68.4 tok/s，TTFT 1687 ms，其余 w1–w5 为 143–205 tok/s、TTFT 460–663 ms），
   拉高了其 TTFT p95；因此 `bench.py` 已加 1 批预热（`--warmup`，不计分），复测结果见 7.2。
 - 对应改动：`RSI_PLAN=auto` → `dp2-ep2`（`plan.choose`）；`bench.py` 默认预热 1 批；`sweep036/report.json` 中 `verdict.improved=true`。
+
+### 7.2 Qwen3.6-35B-A3B，带 1 批预热的复测（`/workspace/runs/sweep037`，6 批 × 16 条 + 1 批预热不计分，seed 20261223）
+
+| 计划 | tok/s | 相对 tp2 | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 输出一致 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `tp2` | 95.82 | — | 11.98 | 1284.5 | 125.8 | 96/96 | 基线 |
+| `tp2-ep` | 68.14 | −28.89% | 8.52 | 1800.4 | 176.8 | 96/96 | 一致 |
+| `dp2-ep2` | 199.28 | **+107.97%** | 24.91 | 498.3 | 60.8 | 96/96 | 一致 |
+
+- 预热批把冷启动（图捕获 / 编译 / JIT kernel / 显存分配器初始化）从计分批次中剔除后，`dp2-ep2` 相对 `tp2`
+  的输出吞吐 **199.28 vs 95.82 tok/s（≈2.08×，+107.97%）**，goodput 24.91 vs 11.98 req/s（≈2.08×），
+  TTFT p95 498.3 vs 1284.5 ms（−61.2%），TPOT p95 60.8 vs 125.8 ms（−51.7%），96/96 逐 token 一致。
+- `tp2-ep` 仍为负（−28.89%），机制不变：256 专家按 EP=2 切分的同时仍保留 TP 的逐层 all-reduce，
+  每层多出一轮 all-to-all 开销，吞吐与时延双输。
+- 两次独立运行方向一致：无预热 +47.69%（sweep036）、带预热 +107.97%（sweep037）；`verdict.improved=true`，
+  `plan.choose(2)` 推荐 `dp2-ep2`、`RSI_PLAN=auto` 自动落到该方案。
+## 8. 论文依据（方法 → 本模块落点）
+
+| 论文 / 系统 | 核心方法 | 本模块落点 |
+|---|---|---|
+| Orca (OSDI'22) | iteration-level scheduling / continuous batching | 以 `replay.workload` 批级负载在同一调度器下只变并行布局做对照；基线 `tp2` 即原生 vLLM 连续批处理 |
+| Sarathi-Serve (OSDI'24) | chunked prefill + stall-free batching | `serve.sh` 的 `--enable-chunked-prefill --max-num-batched-tokens 4096 --max-num-seqs 16`；dp2-ep2 下长 prefill 被打散后 TTFT p95 从 1284.5 降到 498.3 ms |
+| DistServe (OSDI'24) | 以 SLO 下的 goodput 而非裸吞吐评估并行资源配比 | `replay.SLO=(6000 ms, 700 ms)` 的 goodput（同时满足 TTFT/TPOT 的请求/s）；`bench.verdict` 要求 tok/s ≥ +5% 且输出逐 token 一致 |
+| Tutel (MLSys'23) | 自适应并行：TF/DP 混用由运行时按负载与资源切换 | `plan.py` 的候选 `tp2 / tp2-ep / dp2-ep2`、`plan.choose(device_count)` 推荐、`RSI_PLAN=auto` 自动落到实测最优方案 |
+| DeepSpeed-MoE / PR-MoE (ICML'22)、DeepSeek-V3 (arXiv:2412.19437) | 专家并行（EP）替代张量并行（TP）削减每卡参数与通信；EP 通信开销主导的分析 | `tp2-ep`（−25.9% / −28.9%）与 `dp2-ep2`（+47.7% / +108.0%）的量化对照：TP 逐层 all-reduce 叠加 EP all-to-all 是负收益；结论是把注意力层留为 DP、只把 256 个 MoE 专家按 EP=2 切分 |
+| vLLM / PagedAttention (SOSP'23) | 分页 KV cache 与前缀缓存复用 | `serve.sh` 显式关闭前缀缓存（0.30 用 `--no-enable-prefix-caching`，0.35 自适应为 `--disable-prefix-caching`）、`KV_BLOCKS → --num-gpu-blocks-override`，避免跨批前缀命中污染性能对照 |
+| Llumnix (OSDI'24) | 运行期动态重调度与负载迁移 | 范围边界：L1-DIST 只在启动期确定并行度/分片/通信域（`plan.validate` 做拓扑检查）；运行期动态重调度属上层 RSI 实验（EWSJF、Chunked-Prefill Aging+APC、P-PAS、VelServe），不在本模块 |
