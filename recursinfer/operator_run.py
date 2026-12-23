@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from .level1.distributed.topology import check_devices
 from .operator_graph import inspect_service
 from .records import check
 from .runtime import graph_env, service
@@ -21,7 +22,9 @@ def ready(root, model, devices, port, profile):
     env["PROFILE"] = "1" if profile else "0"
     args = ["--root", str(root), "--port", str(port)]
     with service(["bash", "serve.sh"], env, root / "server.log"):
-        subprocess.run([sys.executable, "-B", "-m", "recursinfer.probe", *args], env=env, check=True)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "recursinfer.probe", *args], env=env, check=True
+        )
         inspect_service(root, port, profiling=profile)
         print("GRAPH_READY", root, "profiler", profile, flush=True)
         yield args, env
@@ -29,12 +32,7 @@ def ready(root, model, devices, port, profile):
 
 def run(action, root, model, devices, port, source, queue, peer_devices=None):
     check(peer_devices is None or action == "check", "A peer is only used for a dry run")
-    cards = set()
-    for group in [devices] + ([peer_devices] if peer_devices is not None else []):
-        ids = group.split(",")
-        check(len(ids) == 2 and all(c.isdecimal() for c in ids), "Supply two device IDs")
-        cards.update(map(int, ids))
-    check(len(cards) == (4 if peer_devices else 2), "Supply distinct devices")
+    check_devices(devices, peer_devices)
     check(
         (model / "config.json").is_file() and 1024 <= port <= 65535 - bool(peer_devices),
         "Invalid model or port",

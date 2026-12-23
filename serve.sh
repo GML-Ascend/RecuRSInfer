@@ -26,6 +26,10 @@ fi
 if [[ "${NATIVE:-0}" != 1 ]]; then
   scheduler=(--scheduler-cls recursinfer.scheduler.ReplayScheduler)
 fi
+model_args=()
+if [[ "${RSI_QWEN4:-0}" == 1 ]]; then
+  model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch)
+fi
 echo "$$" > "$RSI_RUN/server.pid"
 exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
   --served-model-name replay --tensor-parallel-size "${TP:-2}" \
@@ -33,4 +37,4 @@ exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
   --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
   --enable-chunked-prefill --no-enable-prefix-caching --no-async-scheduling \
   "${scheduler[@]}" "${cache[@]}" "${profiler[@]}" "${execution[@]}" \
-  --generation-config vllm "$@"
+  --generation-config vllm "${model_args[@]}" "$@"

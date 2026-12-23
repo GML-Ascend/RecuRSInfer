@@ -44,6 +44,7 @@ single_card/
 │   ├── 05_SINGLE_CARD_DERIVED.md      # 单卡场景下派生出的软准入/反向 aging 释放等
 │   └── 06_ENV_VARS.md
 ├── results/
+│   ├── results_week1_summary.csv      # 第1周 baseline / srf_cap 汇总（25 行）
 │   ├── results_week2_r1_r66.csv       # R1–R66 累计原始结果（1891 行）
 │   ├── results_r67_r69_all.csv        # R67–R69 综合复核结果（112 行）
 │   ├── R67_R69_summary.md             # R67–R69 量化摘要
@@ -100,6 +101,8 @@ vllm serve /path/to/Qwen3-4B \
 ## 5. 单卡版本的关键量化结果
 
 ### 5.1 第 1 周：`srf_cap`（SRF 队列 + 动态 prefill cap）
+
+数据源：`results/results_week1_summary.csv` 中的 `baseline_rerun` 与 `srf_cap` 行。
 
 | 负载 | 吞吐 tok/s（baseline → srf_cap） | 总 TTFT mean/P95（ms） | 短 TTFT mean/P95（ms） | waiting_max |
 |---|---:|---:|---:|---:|

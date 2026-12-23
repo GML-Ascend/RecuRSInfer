@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections import deque
 
-from .common import env_bool, env_float, env_int
+from .common import env_bool, env_float, env_int, env_optional_int
 
 
 class VelServeStrategy:
@@ -51,7 +51,7 @@ class VelServeStrategy:
             calib_every=env_int("RSI_VELSERVE_CALIB_EVERY", 32),
             shrink=env_int("RSI_VELSERVE_SHRINK", 128),
             grow=env_int("RSI_VELSERVE_GROW", 64),
-            init_budget=env_int("RSI_VELSERVE_INIT_BUDGET", 2048),
+            init_budget=env_optional_int("RSI_VELSERVE_INIT_BUDGET"),
         )
 
     @staticmethod
@@ -66,7 +66,7 @@ class VelServeStrategy:
             return
         self.latencies.append(float(elapsed_ms))
         self.observations += 1
-        if len(self.latencies) < 16 or self.observations % self.calib_every != 0:
+        if len(self.latencies) < min(16, self.window) or self.observations % self.calib_every != 0:
             return
         values = sorted(self.latencies)
         self.tail_ms = values[max(0, math.ceil(len(values) * 0.95) - 1)]

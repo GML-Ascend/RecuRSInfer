@@ -1,6 +1,6 @@
 # RecuRSInfer 如何接入外部算子 RSI
 
-[项目首页](../README.md#系统架构) · [真机环境](RUNNING.md#真机环境) · [采样代码](../recursinfer/operator_run.py) · [队列实现](../recursinfer/exchange.py)
+[项目首页](../README.md#系统架构) · [真机环境](RUNNING.md#真机环境) · [采样代码](../recursinfer/operator_run.py) · [队列实现](../recursinfer/level0/bridge/queue.py)
 
 算子优化要回答两个问题。哪种输入形状的算子最值得优化？替换它以后，用户能不能更快拿到结果？
 

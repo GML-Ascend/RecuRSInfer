@@ -121,3 +121,19 @@ python -m recursinfer.experience_run \
 **为什么提示 `Choose a fresh episode number`？** 经验库里已经有这组训练请求。换一个未使用的 `--episode`，并给 `--runs` 指定新目录。
 
 **怎样检查本地安装？** 运行 `python -m unittest discover -s tests`。依赖 Linux 文件事件的测试在其他平台会跳过。
+
+## Qwen4-35B-A3B
+
+在支持 Qwen4Exp 的 Ascend 环境中使用以下命令准备模型目录。脚本只生成兼容配置，权重和分词器通过符号链接访问。目标目录须为新目录。
+
+~~~bash
+python -m recursinfer.stage_qwen4 /path/to/Qwen4-35B-A3B runs/qwen4-model
+export RSI_QWEN4=1
+python -m recursinfer.experience_run --model runs/qwen4-model --devices 0,1 \
+  --runs runs/qwen4-01 --memory runs/qwen4-experience.json --episode 1
+python -m recursinfer.experience_verify --runs runs/qwen4-01
+~~~
+
+训练和离线复核都需要设置 `RSI_QWEN4=1`。切回默认模型前执行 `unset RSI_QWEN4`。不同模型使用独立的经验文件。
+
+真机验证使用 CANN 9.3.0、vLLM 0.34.0 和 vLLM-Ascend 0.34.0rc1，后端还使用了本地 HC 补零、GDN 和 QSA 兼容处理。请先确认后端能够正确生成文本。两轮配对测试均通过输出一致性检查，主策略吞吐分别比原生低 8.18% 和 3.66%。

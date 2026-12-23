@@ -19,6 +19,13 @@ def env_int(name: str, default: int) -> int:
     return int(value)
 
 
+def env_optional_int(name: str) -> int | None:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return None
+    return int(value)
+
+
 def env_float(name: str, default: float) -> float:
     value = os.environ.get(name)
     if value is None or not value.strip():

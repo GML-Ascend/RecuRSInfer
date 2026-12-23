@@ -6,6 +6,7 @@ from statistics import mean
 from time import time_ns
 
 from .graph import counter, record
+from .level1.distributed.topology import check_devices
 from .records import check, read
 from .replay import SLO, Policy, Replay, digest, save, variable
 from .runtime import graph_env, service
@@ -63,14 +64,22 @@ def run_graph(out, model, devices, port, native):
     """Launch exactly one graph service. The two arms may run on separate idle pairs."""
     root = out / ("native" if native else "joint")
     manifest = read(out / "plan.json")
-    cards = devices.split(",")
-    check(len(set(cards)) == len(cards) == 2 and all(c.isdecimal() for c in cards), "Device pair")
+    check_devices(devices)
     check(1024 <= port < 65536 and (model / "config.json").is_file(), "Port or model")
     root.mkdir()
     (root / "devices").write_text(devices + "\n")
     env = graph_env(root, model, devices, port, native, blocks=48, memory_fraction="0.78")
     with service(["bash", "serve.sh"], env, root / "server.log"):
-        args = [sys.executable, "-B", "-m", "recursinfer.probe", "--root", str(root), "--port", str(port)]
+        args = [
+            sys.executable,
+            "-B",
+            "-m",
+            "recursinfer.probe",
+            "--root",
+            str(root),
+            "--port",
+            str(port),
+        ]
         subprocess.run(args + (["--native"] if native else []), env=env, check=True)
         save(root / "runtime.json", record(root, port, native))
         client = Replay(root, port, SLO, native=native)

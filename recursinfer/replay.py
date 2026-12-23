@@ -12,6 +12,8 @@ from math import ceil
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from .level2.scheduling.limits import scheduling_limits
+
 SLO = (6000, 700)
 CLOCK = time.perf_counter
 
@@ -38,16 +40,6 @@ class Policy:
             raise ValueError("Invalid policy")
 
 
-def scheduling_limits(policy, running, capacity):
-    """Preserve live requests and apply the configured token and KV limits."""
-    return dict(
-        seqs=max(running, policy["seqs"]),
-        budget=policy["budget"],
-        watermark=int(capacity * policy["reserve"]),
-        triggered=False,
-    )
-
-
 def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
@@ -56,6 +48,13 @@ def save(path, obj):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
     os.replace(tmp, path)
+
+
+def format_prompt(text):
+    if os.environ.get("RSI_QWEN4") != "1":
+        return text
+    prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+    return prefix + text.removesuffix("<think>\n\n</think>\n\n") + "<think></think>"
 
 
 def workload(seed, count, digits=8, gap_ms=4, long_repeats=150):
@@ -77,7 +76,7 @@ def workload(seed, count, digits=8, gap_ms=4, long_repeats=150):
             + code
             + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-        trace.append(dict(id=i, at_ms=gap_ms * i, prompt=text, answer=code, max_tokens=digits))
+        trace.append(dict(id=i, at_ms=gap_ms * i, prompt=format_prompt(text), answer=code, max_tokens=digits))
     return trace
 
 
@@ -97,7 +96,7 @@ def variable(seed, limit, lengths):
             + answer
             + "\n</data><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
-        cohort.append(dict(id=i, at_ms=8 * i, prompt=prompt, answer=answer, max_tokens=limit))
+        cohort.append(dict(id=i, at_ms=8 * i, prompt=format_prompt(prompt), answer=answer, max_tokens=limit))
     return cohort
 
 

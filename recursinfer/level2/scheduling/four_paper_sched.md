@@ -15,7 +15,7 @@
 
 ## 1. EWSJF（arXiv:2601.21758）
 
-实现文件：`recursinfer/strategies/ewsjf.py`。
+实现文件：`recursinfer/level2/scheduling/strategies/ewsjf.py`。
 
 启用后，在 `planner` 为空（原生 FCFS 等待队列路径）时，每步调度前按以下分数从大到小重排等待队列：
 
@@ -42,7 +42,7 @@ score      = q_f * (w_base + w_urgency * C_s + w_fairness * log1p(cost_units))
 
 ## 2. Aging+APC（arXiv:2606.09061）
 
-实现文件：`recursinfer/strategies/aging.py`。
+实现文件：`recursinfer/level2/scheduling/strategies/aging.py`。
 
 启用后，等待队列按连续 aging 优先级从大到小排序：
 
@@ -64,7 +64,7 @@ K_i = alpha * wait_seconds - beta * remaining_prompt_tokens
 
 ## 3. P-PAS / P-PAS+（arXiv:2608.15171）
 
-实现文件：`recursinfer/strategies/ppas.py`。
+实现文件：`recursinfer/level2/scheduling/strategies/ppas.py`。
 
 启用后，每步在 `scheduling_limits()` 得到 policy 上界后，根据当前 running / waiting 状态选择本步实际 token budget。该实现**只收紧、不超过当前 policy budget**，因此不改变 `Policy` 字段与 engine receipt 校验规则。
 
@@ -92,13 +92,13 @@ pressure -> Bcap；否则 -> Bmax
 | `RSI_PPAS_RELIEF_BMAX` | 4096 | long-relief 候选预算 |
 | `RSI_PPAS_SHORT_THRESHOLD` | 1024 | long-relief 判定短请求的 prompt token 阈值 |
 
-说明：当 `planner` 为 `experience` / `frozen` 时，`Feedback.decide` 仍按原 policy 的 `action["budget"]` 做准入预测；P-PAS+ 仅收紧实际 `max_num_scheduled_tokens`。若需完全一致的联合规划，可在 `single_card/` 的独立 overlay 中参考更完整的单卡版本。
+说明：当 `planner` 为 `experience` / `frozen` 时，`Feedback.decide` 仍按原 policy 的 `action["budget"]` 做准入预测；P-PAS+ 仅收紧实际 `max_num_scheduled_tokens`。`step` 事件的 `action` 保留原 policy 动作，新增 `effective_budget` 记录实际生效预算，便于审计与规划对照。若需完全一致的联合规划，可在 `single_card/` 的独立 overlay 中参考更完整的单卡版本。
 
 单卡实验结论（详见 `single_card/docs/03_PPAS.md`）：`ppas_bcap1024_srf` 相对 `srf_cap_tb2048` 在 mixed c32 上吞吐 +2.07%~+3.26%、TPOT mean -9.1%~-10.2%，但总 TTFT P95 +10.1%~+11.1%，判为 B 级吞吐/TPOT 优先候选，默认不启用。
 
 ## 4. VelServe（arXiv:2611.18392）
 
-实现文件：`recursinfer/strategies/velserve.py`。
+实现文件：`recursinfer/level2/scheduling/strategies/velserve.py`。
 
 启用后，`ReplayScheduler` 记录每个含 decode running 请求的调度步耗时，维护最近 `WINDOW` 步延迟窗口；每 `CALIB_EVERY` 个观测计算窗口 P95（`tail_ms`）：
 
@@ -118,14 +118,14 @@ pressure -> Bcap；否则 -> Bmax
 | `RSI_VELSERVE_CALIB_EVERY` | 32 | 每多少个观测校准一次 |
 | `RSI_VELSERVE_SHRINK` | 128 | 超目标时预算收缩步长 |
 | `RSI_VELSERVE_GROW` | 64 | 低于 0.85 目标时预算增长步长 |
-| `RSI_VELSERVE_INIT_BUDGET` | 2048 | 初始预算（限制在上下界内） |
+| `RSI_VELSERVE_INIT_BUDGET` | 未设置时取 `MAX_BUDGET`（默认 2048） | 初始预算（限制在上下界内） |
 | `RSI_PPAS_VELSERVE_COMBO` | 0 | 与 P-PAS+ 组合时允许 VelServe 驱动压力态预算 |
 
 单卡实验结论（详见 `single_card/docs/04_VelServe.md`）：R20 `velserve_tail120_min1536` 在混合负载降低 TPOT 均值约 1.8%~2.7%，但 mixed c32 短 TTFT P95 +21.0%；R22 与 P-PAS+ 组合未超过单独 P-PAS+，均判 C 级组件候选，默认不启用。
 
 ## 组合与默认行为
 
-- 所有 `RSI_*_ENABLE` 开关默认关闭；默认情况下 `ReplayScheduler` 行为与上游完全一致。
+- 所有 `RSI_*_ENABLE` 开关默认关闭；默认情况下 `ReplayScheduler` 调度行为与上游一致（`step` 日志额外记录 `effective_budget` 便于审计）。
 - 队列排序策略与预算策略可同时开启；但 EWSJF 与 Aging 同时开启时仅 EWSJF 生效（见 `order_strategy_from_env()`）。
 - 所有预算类策略只能把 `max_num_scheduled_tokens` 从当前 policy 上界向下收紧，不会突破 `Policy` 校验与 `replay.receipt()` 检查。
 - 更完整的单卡 910B + Qwen3-4B 版本（含 aged-release、两阶段释放、软准入等后续迭代、历史 CSV 与复现脚本）位于 `single_card/`，仅作独立参考与复现，不参与上游代码合并。
