@@ -67,31 +67,38 @@ def markdown(report):
         "模型: `%s`  设备: `%s`  工作负载: %d 批 × 16 条请求（replay.workload），SLO TTFT %d ms / TPOT %d ms"
         % (report["model"], report["devices"], report["waves"], SLO[0], SLO[1]),
         "",
-        "| 计划 | tok/s | 相对基线 | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 输出一致 |",
-        "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
-    baseline = report["plans"][0]
-    for item in report["plans"]:
-        gain = (item["tok_s"] / baseline["tok_s"] - 1.0) * 100.0 if baseline["tok_s"] else 0.0
-        lines.append(
-            "| %s | %.2f | %+.2f%% | %.3f | %.1f | %.1f | %d/%d | %s |"
-            % (
-                item["plan"],
-                item["tok_s"],
-                gain if item is not baseline else 0.0,
-                item["goodput"],
-                item["ttft_ms"],
-                item["tpot_ms"],
-                item["correct"],
-                item["total"],
-                "基线" if item is baseline else ("一致" if item["output_hash"] == baseline["output_hash"] else "不同"),
+    if not report["plans"]:
+        lines.append("没有成功运行的方案。")
+    else:
+        lines += [
+            "| 计划 | tok/s | 相对基线 | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 输出一致 |",
+            "|---|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        baseline = report["plans"][0]
+        for item in report["plans"]:
+            gain = (item["tok_s"] / baseline["tok_s"] - 1.0) * 100.0 if baseline["tok_s"] else 0.0
+            lines.append(
+                "| %s | %.2f | %+.2f%% | %.3f | %.1f | %.1f | %d/%d | %s |"
+                % (
+                    item["plan"],
+                    item["tok_s"],
+                    gain if item is not baseline else 0.0,
+                    item["goodput"],
+                    item["ttft_ms"],
+                    item["tpot_ms"],
+                    item["correct"],
+                    item["total"],
+                    "基线" if item is baseline else ("一致" if item["output_hash"] == baseline["output_hash"] else "不同"),
+                )
             )
-        )
-    lines += [
-        "",
-        "判定：最优方案相对基线 tok/s 提升 ≥ %.0f%% 且输出逐 token 一致才算通过。improved=%s"
-        % ((SPEEDUP_FLOOR - 1.0) * 100.0, report["verdict"]["improved"]),
-    ]
+        lines += [
+            "",
+            "判定：最优方案相对基线 tok/s 提升 ≥ %.0f%% 且输出逐 token 一致才算通过。improved=%s"
+            % ((SPEEDUP_FLOOR - 1.0) * 100.0, report["verdict"]["improved"]),
+        ]
+    for failure in report.get("failures", []):
+        lines += ["", "启动失败: `%s` — %s" % (failure["plan"], failure["error"])]
     return "\n".join(lines) + "\n"
 
 
@@ -115,11 +122,17 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
         raise ValueError(f"Choose a fresh output directory: {out}")
     out.mkdir(parents=True)
     wave_traces = traces(seed, waves)
-    summary = []
+    summary, failures = [], []
     for index, spec in enumerate(plans):
         sub = out / ("plan-" + spec)
         sub.mkdir(parents=True, exist_ok=True)
-        plan_obj, rows = run_plan(sub, model, devices, spec, port + 2 * index, wave_traces, timeout)
+        try:
+            plan_obj, rows = run_plan(sub, model, devices, spec, port + 2 * index, wave_traces, timeout)
+        except Exception as error:  # noqa: BLE001 - a plan that cannot start must not hide the others
+            failure = dict(plan=spec, error=str(error)[:500])
+            (sub / "error.json").write_text(json.dumps(failure, indent=2, ensure_ascii=False) + "\n")
+            failures.append(failure)
+            continue
         stats = aggregate(rows)
         stats["plan"] = spec
         stats["degrees"] = dict(tp=plan_obj.tp, dp=plan_obj.dp, ep=plan_obj.ep)
@@ -133,7 +146,8 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
         waves=waves,
         seed=seed,
         plans=summary,
-        verdict=verdict(summary),
+        failures=failures,
+        verdict=verdict(summary) if summary else dict(baseline=None, plans=[], improved=False),
     )
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     (out / "report.md").write_text(markdown(report))

@@ -83,6 +83,23 @@ class BenchSweepTests(TestCase):
             self.assertTrue(report["verdict"]["improved"])
             self.assertEqual(saved["plans"][1]["degrees"], dict(tp=2, dp=1, ep=2))
 
+    def test_sweep_survives_a_plan_that_cannot_start(self):
+        def fake_run(root, model, devices, spec, port, wave_traces, timeout):
+            if spec == "dp2-ep2":
+                raise RuntimeError("Server failed to start. See server.log")
+            return make_plan(spec, devices), [wave(tok_s=100.0)]
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "run_plan", fake_run), mock.patch("builtins.print"):
+            out = Path(tmp) / "sweep"
+            report = bench.sweep(out, "model", plans=("tp2", "dp2-ep2", "tp2-ep"), waves=1, timeout=5)
+            saved = json.loads((out / "report.json").read_text())
+            self.assertEqual([p["plan"] for p in saved["plans"]], ["tp2", "tp2-ep"])
+            self.assertEqual([f["plan"] for f in saved["failures"]], ["dp2-ep2"])
+            self.assertTrue((out / "plan-dp2-ep2" / "error.json").is_file())
+            self.assertFalse(saved["verdict"]["improved"])
+            self.assertIn("启动失败", (out / "report.md").read_text())
+            self.assertEqual(report["verdict"]["baseline"], "tp2")
+
     def test_sweep_refuses_existing_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
