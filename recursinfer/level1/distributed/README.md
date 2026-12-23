@@ -44,6 +44,8 @@
 `candidates(device_count)` → `plan(spec, devices)` → `validate(plan)` → `to_env(plan)` → `to_args(plan)` →
 `describe(plan)`（落盘 `$RSI_RUN/parallel_plan.json`）→ `from_env(environ)`（兼容：读不到即 `tp2`）。
 
+`RSI_PLAN=auto` → `choose(device_count)`：按 §7 实测把 2 设备映射到 `dp2-ep2`；其余取值与缺省行为不变。
+
 ## 3. 自动迁移工具（精度验收口径）
 
 命令：`python -m recursinfer.level1.distributed.migrate --model /workspace/models/Qwen4-35B-A3B --work runs/migrate-01 --devices 0,1 [--plan tp2]`
@@ -95,7 +97,8 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 
 命令：`python -m recursinfer.level1.distributed.bench --model <model> --out runs/dist/sweep-01 --plans tp2,tp2-ep,dp2-ep2 --devices 0,1`
 
-对每个 `ParallelPlan` 用 `serve.sh` 起服务（`NATIVE=1`，只有并行布局不同），跑同一组 `replay.workload` 批次（默认 6 批 × 16 条），
+对每个 `ParallelPlan` 用 `serve.sh` 起服务（`NATIVE=1`，只有并行布局不同），先跑 `--warmup` 批预热（默认 1 批，不计分；首批含图捕获/编译/显存分配器冷启动），
+再跑同一组 `replay.workload` 批次（默认 6 批 × 16 条），
 汇总吞吐 tok/s、goodput、TTFT/TPOT p95、正确数与输出哈希，写 `report.json` / `report.md`。
 判定：非基线方案相对基线 tok/s 提升 ≥ 5% 且 6 批输出逐 token 一致（哈希相同）才算通过，全部通过/单方案 exit 0，否则 exit 2。
 
@@ -137,3 +140,20 @@ vLLM 0.30.0（editable，带 `vllm/qwen4_exp`）、vllm-ascend 0.30.0、CANN 9.2
 模型正在从 hf-mirror 下载到 `/workspace/models/Qwen4-35B-A3B`（`Qwen/Qwen4-35B-A3B`，55 文件，105.9GB）；
 仓库已在 `/workspace/RecuRSInfer`。风险：vLLM 0.30.0 对 Qwen4 的支持完整度、EP/DP 后端支持度待实测；
 不支持时先按 `tp2` 出结果，再评估升级到文档所述 0.34 组合。
+
+## 7. 实测结果：并行方案扫测（910C 1 卡 = 2 davinci，`bench.py`）
+
+### 7.1 Qwen3.6-35B-A3B，首次扫测（`/workspace/runs/sweep036`，6 批 × 16 条，无预热）
+
+| 计划 | tok/s | 相对 tp2 | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 输出一致 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `tp2` | 96.51 | — | 12.06 | 1345.9 | 115.6 | 96/96 | 基线 |
+| `tp2-ep` | 71.51 | −25.91% | 8.94 | 1875.6 | 158.2 | 96/96 | 一致 |
+| `dp2-ep2` | 142.54 | **+47.69%** | 17.82 | 1687.0 | 89.4 | 96/96 | 一致 |
+
+- `tp2-ep` 更慢（−25.9%）：专家已切给两个 rank，TP 的逐层 all-reduce 还在，等于给 MoE 又叠了一层 all-to-all。
+- `dp2-ep2` 最快（+47.7% tok/s，goodput 17.82 vs 12.06，TPOT p95 89.4 vs 115.6 ms，96/96 逐 token 一致）：
+  注意力层不做 TP（没有逐层 all-reduce），两张卡各自是一个 DP 引擎，仅把 256 个 MoE 专家按 EP=2 切分，每层一次 all-to-all。
+- `dp2-ep2` 的 w0 是冷启动批（68.4 tok/s，TTFT 1687 ms，其余 w1–w5 为 143–205 tok/s、TTFT 460–663 ms），
+  拉高了其 TTFT p95；因此 `bench.py` 已加 1 批预热（`--warmup`，不计分），复测结果见 7.2。
+- 对应改动：`RSI_PLAN=auto` → `dp2-ep2`（`plan.choose`）；`bench.py` 默认预热 1 批；`sweep036/report.json` 中 `verdict.improved=true`。
