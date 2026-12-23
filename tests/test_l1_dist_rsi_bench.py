@@ -49,3 +49,18 @@ class PlanGuardTests(TestCase):
             with self.assertRaises(ValueError):
                 rsi_bench.bench(out, model="m", plans=("dp2-ep2",))
             self.assertFalse(out.exists())
+
+class GraphFlagTests(TestCase):
+    def test_accepts_either_prefix_caching_flag_spelling(self):
+        import json
+        from recursinfer.level1.graph.execution import validate_execution
+
+        cfg = json.dumps(
+            dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4, 8, 12, 16])
+        )
+        base = ["--compilation-config", cfg, "--no-async-scheduling"]
+        obj = dict(active=True, proof=["proof"])
+        validate_execution(base + ["--no-enable-prefix-caching"], obj)
+        validate_execution(base + ["--disable-prefix-caching"], obj)
+        with self.assertRaises(ValueError):
+            validate_execution(base, obj)

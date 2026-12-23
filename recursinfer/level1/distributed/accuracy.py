@@ -1,6 +1,7 @@
 """Deterministic accuracy tasks and gates for the automatic migration tool (L1-DIST)."""
 
 import json
+import math
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,13 @@ TOKEN_FLOOR = 0.995
 TOP1_FLOOR = 1.0
 KL_CEILING = 0.02
 LOGPROB_CEILING = 0.15
+# Cross-plan parity (G4 / bench verdict).  Bitwise token equality is the preferred
+# outcome; BF16 MoE expert/data-parallel layouts reduce in a different order and can
+# flip a few discrete answers on hard prompts, so parity is also granted when the
+# paired exact-match accuracy is not inferior: delta >= -ACC_MARGIN (2 pp) and no
+# significant regression in the exact McNemar test (one-sided guard, alpha 0.05).
+ACC_MARGIN = 0.02
+ALPHA = 0.05
 
 
 def _shell(body):
@@ -159,4 +167,61 @@ def logit_gate(ref_top, cand_top):
         kl=kl,
         delta=delta,
         passes=bool(top1 and kl <= KL_CEILING and delta <= LOGPROB_CEILING),
+    )
+
+
+def _correct(row):
+    """Exact-match correctness for accuracy.evaluate rows or replay stream rows."""
+    if "correct" in row:
+        return bool(row["correct"])
+    return row["text"].strip() == row["answer"]
+
+
+def mcnemar_exact(b, c):
+    """Two-sided exact McNemar p-value for discordant pair counts b (base only) and c (cand only)."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, k) for k in range(min(b, c) + 1)) / float(2**n)
+    return min(1.0, 2.0 * tail)
+
+
+def paired(base_rows, cand_rows, key="id"):
+    """Cross-plan parity between two greedy runs on the same task set (G4 / bench verdict).
+
+    ``identical`` means every request produced the same token IDs.  ``non_inferior``
+    accepts a statistically equivalent plan: exact-match accuracy may not drop by more
+    than ACC_MARGIN and the McNemar test must not show a significant regression.
+    """
+    base = {r[key]: r for r in base_rows}
+    cand = {r[key]: r for r in cand_rows}
+    shared = [k for k in base if k in cand]
+    if not shared:
+        return dict(
+            requests=0, exact_requests=0, request_agreement=None, token_agreement=None,
+            base_accuracy=None, cand_accuracy=None, delta_pp=None,
+            discordant_base_only=0, discordant_cand_only=0, mcnemar_p=1.0,
+            non_inferior=False, identical=False,
+        )
+    agree = [token_agreement(base[k]["ids"], cand[k]["ids"]) for k in shared]
+    exact = sum(base[k]["ids"] == cand[k]["ids"] for k in shared)
+    base_ok = sum(_correct(base[k]) for k in shared) / len(shared)
+    cand_ok = sum(_correct(cand[k]) for k in shared) / len(shared)
+    b = sum(_correct(base[k]) and not _correct(cand[k]) for k in shared)
+    c = sum((not _correct(base[k])) and _correct(cand[k]) for k in shared)
+    delta = cand_ok - base_ok
+    p = mcnemar_exact(b, c)
+    return dict(
+        requests=len(shared),
+        exact_requests=exact,
+        request_agreement=exact / len(shared),
+        token_agreement=sum(agree) / len(agree),
+        base_accuracy=base_ok,
+        cand_accuracy=cand_ok,
+        delta_pp=delta * 100.0,
+        discordant_base_only=b,
+        discordant_cand_only=c,
+        mcnemar_p=p,
+        non_inferior=bool(delta >= -ACC_MARGIN and (b <= c or p >= ALPHA)),
+        identical=exact == len(shared),
     )

@@ -61,6 +61,68 @@ class BenchSweepTests(TestCase):
         report["plans"][1]["output_hash"] = "other"
         self.assertIn("不同", bench.markdown(report))
 
+    def test_verdict_accepts_non_inferior_parity(self):
+        base = dict(plan="tp2", tok_s=100.0, output_hash="h")
+        cand = dict(
+            plan="dp2-ep2", tok_s=110.0, output_hash="other",
+            parity=dict(requests=96, exact_requests=90, delta_pp=0.4, mcnemar_p=0.75, non_inferior=True),
+        )
+        result = bench.verdict([base, cand])
+        self.assertTrue(result["improved"])
+        self.assertFalse(result["plans"][1]["identical"])
+        self.assertTrue(result["plans"][1]["parity"])
+        degraded = dict(
+            cand, parity=dict(requests=96, exact_requests=80, delta_pp=-6.0, mcnemar_p=0.01, non_inferior=False)
+        )
+        self.assertFalse(bench.verdict([base, degraded])["improved"])
+
+    def test_markdown_shows_parity_detail(self):
+        report = dict(
+            model="m", devices="0,1", waves=6,
+            plans=[dict(plan="tp2", tok_s=100.0, goodput=2.0, ttft_ms=100.0, tpot_ms=10.0, correct=87, total=96, output_hash="h"),
+                   dict(plan="dp2-ep2", tok_s=110.0, goodput=2.4, ttft_ms=90.0, tpot_ms=9.5, correct=88, total=96, output_hash="o",
+                        parity=dict(requests=96, exact_requests=85, delta_pp=1.04, mcnemar_p=1.0, non_inferior=True))],
+            verdict=dict(baseline="tp2", improved=True, plans=[]),
+        )
+        text = bench.markdown(report)
+        self.assertIn("非劣", text)
+        self.assertIn("Δacc +1.04pp", text)
+
+    def test_sweep_computes_parity_from_wave_receipts(self):
+        def fake_run(root, model, devices, spec, port, wave_traces, timeout, warm_traces=()):
+            (root / "waves").mkdir(parents=True, exist_ok=True)
+            rows = []
+            for index, trace in enumerate(wave_traces):
+                h = digest(trace)
+                reqs = []
+                for row in trace:
+                    wrong = spec == "dp2-ep2" and index == 0 and row["id"] == 0
+                    ids = [9, 9] if wrong else [row["id"], row["id"]]
+                    reqs.append(dict(id=row["id"], ids=ids, correct=not wrong))
+                (root / "waves" / (h[:12] + ".json")).write_text(json.dumps(dict(trace_hash=h, rows=reqs)))
+                rows.append(
+                    wave(
+                        seconds=10.0, tok_s=100.0 if spec == "tp2" else 110.0, achieved=20,
+                        correct=16 - (1 if spec == "dp2-ep2" and index == 0 else 0),
+                        ttft=100.0, tpot=10.0, key=f"{spec}-{index}",
+                    )
+                )
+            return make_plan(spec, devices), rows
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "run_plan", fake_run), mock.patch("builtins.print"):
+            out = Path(tmp) / "sweep"
+            report = bench.sweep(out, "model", plans=("tp2", "dp2-ep2"), waves=6, warmup=0, timeout=5)
+            markdown_text = (out / "report.md").read_text()
+        cand = report["plans"][1]
+        self.assertEqual(cand["parity"]["requests"], 96)
+        self.assertEqual(cand["parity"]["exact_requests"], 95)
+        self.assertAlmostEqual(cand["parity"]["delta_pp"], -100.0 / 96.0)
+        self.assertTrue(cand["parity"]["non_inferior"])
+        self.assertTrue(report["verdict"]["improved"])
+        self.assertFalse(report["verdict"]["plans"][1]["identical"])
+        self.assertTrue(report["verdict"]["plans"][1]["parity"])
+        self.assertIn("非劣", markdown_text)
+
     def test_sweep_writes_report_with_mocked_run(self):
         calls = []
 

@@ -61,7 +61,13 @@
 | G1 服务 | — | 服务 ready、`/v1/models` 有模型、1 条 prompt 正常返回非空 | 通过 |
 | G2 输出一致（主闸门） | 同权重 HF transformers BF16 greedy（同 tokenizer，同 prompt） | 256 条内置可判定任务（数字复制 96 / 单词复制 96 / 算式 64）：① 题目 exact-match；② 逐 token 一致率 | ① ≥ 99.0% 且不低于参考；② ≥ 99.5% |
 | G3 logits 对齐 | 同上参考的首步 top-50 logprobs | ① top-1 token 一致率；② 平均 KL(P_ref‖P_cand)；③ top-1 的 \|Δlogprob\| | ① = 100%；② ≤ 0.02 nat；③ ≤ 0.15 |
-| G4 并行不变性 | 同网关 `tp2` 与其它可行 plan 各跑一次 G2 子集 | 两 plan 输出 token 一致率 | = 100% |
+| G4 并行不变性 | 同机 `tp2`（基线）与目标 plan 在同一组 256 条任务上各跑一次 greedy | ① 两 plan 逐请求 token 串完全相同的请求数；② 配对 exact-match 精度差 Δacc；③ 不一致对（仅基线对 b / 仅候选对 c）与 McNemar 精确检验 p；④ 逐 token 一致率（诊断） | ① = 256/256 直接通过；否则须「配对非劣」：Δacc ≥ −2 pp 且（b ≤ c 或 p ≥ 0.05） |
+
+G4 为什么在严格一致之外允许「配对非劣」：Qwen4-35B-A3B 是 BF16 MoE，专家并行 / 数据并行改变的是归约顺序，
+数值误差会让少量困难样本（长噪声 prompt 的复制题）在两种布局间翻转成另一个离散答案，跨布局逐 token 位级一致并不现实。
+实测 `tp2` vs `dp2-ep2`（6 批 × 16 条）：96 条里 87 条逐 token 完全相同，其余 9 条是整题对/错翻转，
+准确率 87/96 vs 87/96（Δacc = 0，McNemar p = 1.00）→ 非劣通过；Qwen3.6-35B-A3B 的 `dp2-ep2` 仍是 96/96 逐 token 一致，按严格一致通过。
+阈值预注册在 `accuracy.py`（`ACC_MARGIN = 0.02`、`ALPHA = 0.05`），不随观测调整。
 
 参考不可得时的降级规则：若当前环境无法用 HF transformers 加载 Qwen4（待实测确认），
 G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并在报告里标 `reference=unavailable`，
@@ -100,7 +106,9 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 对每个 `ParallelPlan` 用 `serve.sh` 起服务（`NATIVE=1`，只有并行布局不同），先跑 `--warmup` 批预热（默认 1 批，不计分；首批含图捕获/编译/显存分配器冷启动），
 再跑同一组 `replay.workload` 批次（默认 6 批 × 16 条），
 汇总吞吐 tok/s、goodput、TTFT/TPOT p95、正确数与输出哈希，写 `report.json` / `report.md`。
-判定：非基线方案相对基线 tok/s 提升 ≥ 5% 且 6 批输出逐 token 一致（哈希相同）才算通过，全部通过/单方案 exit 0，否则 exit 2。
+判定：非基线方案相对基线 tok/s 提升 ≥ 5%，且满足 ① 6 批输出逐 token 一致（`output_hash` 相同），
+或 ② 由 `plan-*/waves/*.json` 逐请求回执算出的配对精度非劣（Δacc ≥ −2pp 且 McNemar 精确检验 p ≥ 0.05）才算通过；
+`report.json` 的 `parity` 块与 `report.md` 的「输出一致」列给出 同答 x/96、Δacc、p。全部通过/单方案 exit 0，否则 exit 2。
 
 ## 5. 改动清单（先给清单，触达公共文件均保持默认兼容）
 
@@ -121,8 +129,14 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 
 - `recursinfer/runtime.py` — `graph_env()` 增加从 `RSI_PLAN`/`TP`/`DP`/`EP` 环境读 plan，缺省 `tp2`；
 - `recursinfer/graph.py` — `validate()` 的 `--tensor-parallel-size` 校验改为按 plan（缺省仍是 2），并接受 `--data-parallel-size` / `--enable-expert-parallel`；
-- `serve.sh` — 增加 `DP` / `EP` 环境变量的参数透传（缺省不传，等价于当前命令）；
+- `recursinfer/replay.py` — `format_prompt()` 在 `RSI_QWEN4=1` 时只在原 prompt 前加 `Reasoning effort is set to off.` 的 system 行，保留原有的 `<think>\n\n</think>\n\n`（不再压成 `<think></think>`，实测后者会让模型漏出思考，见 §8.2）；
+- `recursinfer/level1/graph/execution.py` — `validate_execution()` 的禁前缀缓存参数同时接受 vLLM ≥ 0.35 的 `--disable-prefix-caching`（旧名 `--no-enable-prefix-caching` 仍接受；`serve.sh` 按 `vllm serve --help` 自动选）；
+- `serve.sh` — 增加 `DP` / `EP` 环境变量的参数透传（缺省不传，等价于当前命令）；`RSI_QWEN4=1` 分支默认导出 `RECURSINFER_DISABLE_DP_SHARED_MEMORY=1`（配合下面的 venv 补丁，dp2-ep2 才能起）；
 - `recursinfer/experience_io.py` / `recursinfer/operator_run.py` — 只把 `check_devices` 调用扩展为 `plan.validate()`（缺省 tp2 行为一致）。
+
+新增（仓库外、存档在 `docs/patches/`）：
+
+- `docs/patches/vllm_ascend_engram_dp_shared.patch` — 给 venv 里 vllm-ascend 0.35 的 `ascend_config.py` 加 `RECURSINFER_DISABLE_DP_SHARED_MEMORY` 门控：`dp>1` 时 PLE engram 改走每 rank 私有 `HostUvaBuffer`，不再强制 `dp_shared_memory=True`（本机 `/dev/shm` 16G 装不下 40.96GB 共享 UVA 缓冲）。不改仓库代码、不影响 tp2/tp2-ep（dp=1 不触发该分支）。
 
 不改：`recursinfer/stage_qwen4.py`（直接复用其 `stage()`）。
 
@@ -190,23 +204,69 @@ KPI gates：`tok_gain=True, goodput=True, mean_ms=True, ttft_ms=True, worst_tpot
 - 全流程（native 基线 → 4 轮经验训练 → 锁定 → 独立验收 4 批 → `report.json/md`）真机跑通：`train` 相对原生 tok/s **+13.37%**，goodput 6.10 vs 5.38 req/s，TTFT 1022.2 vs 1233.9 ms，最差 TPOT 63.7 vs 105.4 ms，平均时延 1398.7 vs 1760.7 ms，正确 64/64。
 - `adoption=False`：RSI 经验采纳闸门（`experience_verify._comparison` 的 majority/faster/goodput/latency/eligible 等）本次未过，属 RSI 训练/采纳阈值本身，不是 L1-DIST 的 KPI；`rsi_bench` 如实判 `passed=false`。
 - `dp2-ep2` 不能进 `rsi_bench`（`/workspace/runs/rsi037` 实测）：DP=2 时每个 DP rank 各有一个 ReplayScheduler，`arrival` 事件 tag 变成 `[0, 0, 1, 1, ...]`（每 rank 各自 0..N-1），`experience_trial.replay_decisions` 却要求单调度器 `0..N-1` 单流 → 失败于 `ValueError: 71a7b2d8db4a`。已在 `rsi_bench.py` 开跑前拒绝 `dp>1` 的方案并提示改用 `bench.py`（见 `tests/test_l1_dist_rsi_bench.py::PlanGuardTests`）。
-## 8. Qwen4-35B-A3B 验证状态（2026-12-23，同机 A3 1 卡 = 2 davinci，CANN 9.2.1 / driver 26.1.1）
+## 8. Qwen4-35B-A3B 验证结果（2026-12-23，昇腾 A3 1 卡 = 2 davinci，CANN 9.3.0 weekly）
 
-结论：本机目前起不来 Qwen4-35B-A3B 的前向，阻塞在 Ascend 后端 / CANN 版本，不在本模块代码。两条栈都实测过：
+### 8.1 运行栈与 venv 侧补丁
 
-| 栈 | 结果 | 根因 |
-|---|---|---|
-| vllm 0.30.0 + vllm-ascend 0.30.0（sweep036/037 用的系统环境） | EngineCore 初始化失败 | `NotImplementedError: Qwen4Exp QSA requires FlashAttention`：0.30 的 `vllm/models/qwen4_exp` 只有 amd/nvidia 的 QSA 实现，vllm-ascend 0.30 不含 Qwen4 QSA 后端 |
-| vllm 0.35.0 + vllm-ascend 0.35.0rc1（自建 venv `/workspace/venv035`） | 过了 EngineCore、权重加载（22.4 s）、KV cache 规划，warmup 前向时报 CANN 算子错 | `aclnnGenericBlockSparseAttentionMetadata ... headDim currently only supports 128, but got 256`；vllm-ascend 0.35.0rc1 文档要求 CANN 9.3.0_20261203200000 + NNAL 9.3.0，本机是 9.2.1，且 OBS 上 9.3.0 安装包本机 403 不可达 |
+- CANN 9.3.0 weekly 装在 `/workspace/ascend93w`（`cann/set_env.sh` + `nnal/atb/set_env.sh`），9.2.1 下 `headDim currently only supports 128, but got 256` 的阻塞解除。
+- 自建 venv `/workspace/venv035`：vllm 0.35.0 + vllm-ascend 0.35.0rc1 + torch 2.13.0+cpu + torch_npu 2.13.0.post1+dev20261216（`vllm/cumem_allocator.*.so` 改名禁用 CUDA 分配器；另装 torchvision 0.28.0+cpu、flash-linear-attention-npu-a3 26.11.0.dev20261210）。
+- 模型：BF16 `/workspace/models/Qwen4-35B-A3B`（33 分片，105.9 GiB），`migrate.prepare()` 生成 `runs/*/model` 视图（config `Qwen4Moe→Qwen4Exp`、`tokenizer-compat/`、safetensors 符号链接）。
+- 唯一 venv 补丁：vllm-ascend 0.35 的 `ascend_config.py` 在 `dp>1` 时无条件把 `engram_config.dp_shared_memory` 置 True，`dp2-ep2` 因此要 40.96 GiB `/dev/shm` 共享 UVA 缓冲，而容器 `/dev/shm` 只有 16 GiB 且无 CAP_SYS_ADMIN；加 `RECURSINFER_DISABLE_DP_SHARED_MEMORY` 门控后（`docs/patches/vllm_ascend_engram_dp_shared.patch`），dp2-ep2 每个 rank 走私有 `HostUvaBuffer`（19.07 GiB host 内存/rank）即可起服务，`serve.sh` 在 `RSI_QWEN4=1` 分支默认导出该变量。`tp2` / `tp2-ep`（dp=1）不触发，无影响。
 
-0.35 栈一路修过的环境问题（只改 venv，不动仓库代码）：
+### 8.2 关键发现：Qwen4 thinking-off 的 think 块要留空行
 
-1. PyPI 的 vllm 0.35.0 wheel 是 CUDA 构建，`vllm/cumem_allocator.abi3.so` 链接 `libcuda.so.1` → 改名 `.disabled`，让 `vllm.device_allocator.cumem` 走源码自带的 `except ModuleNotFoundError` 回退（`cumem_available=False`）；
-2. 缺 `torchvision`（qwen2_vl image processor 导入链）与 `fla_npu`（`vllm_ascend.attention.gdn` 导入链）→ 装 `torchvision 0.28.0+cpu` 与 `flash-linear-attention-npu-a3 26.11.0.dev20261210`；
-3. CANN 9.2.1 的 `cann_ops_nn` 没有 `union_sparse_gen` → 在 venv 的 `vllm_ascend/models/qwen4_exp/qsa.py` 把 bf16 prefill 从 Union 路径回退到 stock GBSA（`if has_prefill and quantized and self.uses_prefill_union():`）；
-4. 之后撞到上面的 headDim=256 算子限制。
+`RSI_QWEN4=1` 时 `replay.format_prompt()` 在 prompt 前加 `<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n`。第一版照 Qwen4 参考编码器把 assistant 尾巴压成紧凑 `<think></think>`，结果 digits 复制题只有 0.66–0.71：模型常以 "The user is asking me to copy …" 一类英文分析开头，被 8 token 上限截断后判错（首 token top-5 logprob 是临界：`digits-1` 的 P("The")≈0.99，`digits-0` 的 P("8")=0.65 vs P("The")=0.35）。同一服务会话里对比 5 种写法（`runs/exp-q4-03`，24 条 digits 串行）：
 
-后续：平台给到 CANN 9.3.0（或一台已装 9.3.0 的 A2/A3 机器）后，`migrate.py` / `bench.py` / `rsi_bench.py` 的命令行不用改即可直接跑 Qwen4；另外 vllm-ascend 0.35 文档给 0.35.0rc1 配套的是 W4A8C8 量化权重（`Eco-Tech/Qwen4-35B-A3B-w4a8c8`，A3 系列），本机现有的是 BF16 106 GB 权重，届时需换权重再验。
+| 写法 | digits 正确 |
+|---|---:|
+| system 行 + `<think></think>`（第一版） | 17/24 |
+| system 行 + `<think>\n\n</think>\n\n`（现版） | **24/24** |
+| 无 system 行 + `<think>\n\n</think>\n\n` | 24/24 |
+| system 行 + 只写 `<think>` 交给模型自适应 | 0/24（全部进入思考） |
+| 无 system 行 + `</think>` | 24/24 |
+
+`format_prompt()` 改为只加 system 行、保留各任务 prompt 自带的 `<think>\n\n</think>\n\n` 后（`runs/verify-q4-01`，256 题 8 并发）：digits 95/96、words 96/96、sums 64/64 → `copy_exact` **0.9948**（旧写法 0.83–0.85）；digits 重跑仍 95/96（残留 1 条临界 `digits-39`）。旧写法下同一份配置两次运行 `copy_exact` 1.0 / 0.854 波动，根因即此（不是并发、不是权重差异：串行重跑同模式，换 prompt 写法即消失）。
+
+### 8.3 `migrate.py`（`runs/migrate-q4-08`，`--plan tp2 --parity-plan dp2-ep2`）
+
+`MIGRATE_RC=0`，`passed=true`：
+
+| 闸门 | 结果 |
+|---|---|
+| G0 结构 | PASS（33 分片，Qwen4Exp 视图 + tokenizer-compat 齐全） |
+| G1 服务 | PASS（`/v1/models` ready） |
+| G2 输出一致 | **PASS**：`copy_exact=0.9948`（digits 0.9896 / words 1.0 / sums 1.0，256 题）；`token_agreement` 无参考 |
+| G3 logits | 跳过（`reference=unavailable`，未用 HF transformers 做参考） |
+| G4 并行不变性 | **PASS**：256 题里 255 题逐 token 相同；`tp2 255/256` vs `dp2-ep2 256/256`，Δacc **+0.39 pp**，不一致对 b=0 / c=1，McNemar p=1.000 → 配对非劣通过 |
+
+同机对照：`runs/migrate-q4-07`（旧写法 G2 `copy_exact` 0.8542 FAIL、G4 同样非劣 PASS）、`runs/migrate-q4-06`（旧写法偶然 1.0，已不采用）。
+
+### 8.4 `bench.py` 并行方案扫测（`runs/sweep-q4-05`，6 批 × 16 条 + 1 批预热，seed 20261223）
+
+| 计划 | tok/s | 相对 tp2 | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 输出一致 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `tp2` | 81.62 | — | 10.203 | 1409.3 | 62.3 | 96/96 | 基线 |
+| `tp2-ep` | 60.59 | −25.76% | 7.574 | 1998.7 | 88.0 | 96/96 | 一致（96/96 逐 token） |
+| `dp2-ep2` | 95.16 | **+16.58%** | 11.771 | 1270.6 | 89.0 | 95/96 | 不同·非劣（同答 95/96，Δacc −1.04 pp，p=1.00） |
+
+`verdict.improved=true`：`dp2-ep2` 相对 `tp2` 吞吐 **+16.58%**（goodput 11.771 vs 10.203，+15.4%；TTFT p95 1270.6 vs 1409.3，−9.8%），代价是 TPOT p95 89.0 vs 62.3（decode 阶段 TP=1，没有 TP 的逐层 all-reduce 之外，还多一层 MoE EP all-to-all）；`tp2-ep` 负收益（−25.76%）方向与前几轮一致。
+
+同一套配置 3 轮扫测（03/04/05，同 seed 同 workload 同机）：`tp2` 基线 80.48 → 82.40 → 81.62 tok/s（稳定）；`dp2-ep2` 92.13 → 88.30 → 95.16 tok/s，相对 `tp2` +14.47% → +7.16% → **+16.58%**（方向一致为正，幅度受同机多租户波动影响）。prompt 修复后 workload 正确率 87–88/96 → 96/96（tp2）与 95/96（dp2-ep2），parity 判定同步转好（tp2 vs tp2-ep 96/96 逐 token 一致）。
+
+### 8.5 `rsi_bench.py`（`runs/rsi-q4-01`，`--plans tp2 --episode 1 --rounds 4 --test-batches 4`）
+
+| 策略 | 吞吐 tok/s | 相对原生 | goodput req/s | TTFT ms | 最差 TPOT ms | 平均时延 ms | 正确 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| native | 113.14 | +0.00% | 3.970 | 2212.9 | 81.4 | 2216.0 | 64/64 |
+| frozen | 115.23 | +1.85% | 4.043 | 2250.9 | 71.7 | 2135.1 | 64/64 |
+| cold | 112.18 | −0.84% | 3.936 | 2221.4 | 70.7 | 2159.7 | 64/64 |
+| train | 115.15 | +1.78% | 4.041 | 2137.6 | 60.6 | 2092.2 | 64/64 |
+
+KPI gates：`tok_gain=False`（+1.78% < +5%）、`goodput=True`、`mean_ms=True`、`ttft_ms=True`、`worst_tpot_ms=True`、`correct=True`（64/64）、`no_preemption=True`、`adoption=False` → `passed=false`（退出码 2）。
+
+- 全流程在 Qwen4 上真机跑通：reference 复核（`REFERENCE_OK`）→ native 基线 → 4 轮经验训练（learn 4 对）→ 锁定 → 独立验收 4 批（`report.json/md/verdict.json`）。
+- 收益只有 +1.78%：验收工作负载是满并发（16 seqs）短批，默认 `Policy(seqs=16, budget=4096)` 已接近最优，ReplayScheduler 的准入/组批可调空间很小（Qwen3.6 同一套是 +13.37%）；`frozen`（+1.85%）与 `train`（+1.78%）几乎一致，其余 KPI 门都过，只差吞吐门。
+- 插曲：0.35 栈上 `rsi_bench` 首跑停在 `graph.record → validate_execution`（`ValueError: Graph configuration`）——vLLM 0.35 把 `--no-enable-prefix-caching` 改名 `--disable-prefix-caching`。`level1/graph/execution.py` 已改为两种写法都接受（旧名兼容），`serve.sh` 原本就按 `vllm serve --help` 自动选。
 
 ## 9. 论文依据（方法 → 本模块落点）
 

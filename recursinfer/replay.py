@@ -50,11 +50,20 @@ def save(path, obj):
     os.replace(tmp, path)
 
 
+QWEN4_SYSTEM = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+
+
 def format_prompt(text):
+    """Qwen4 thinking-off shell: effort system line plus the caller's blank-line think block.
+
+    The tail ``<think>\\n\\n</think>\\n\\n`` that every task/workload prompt already carries is
+    kept verbatim.  Pre-filling the tight ``<think></think>`` instead (what the reference
+    encoder does) measured 17/24 digit copies on Qwen4-35B-A3B (the model then leaks
+    analysis text), while this form measured 24/24 in the same server session.
+    """
     if os.environ.get("RSI_QWEN4") != "1":
         return text
-    prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
-    return prefix + text.removesuffix("<think>\n\n</think>\n\n") + "<think></think>"
+    return QWEN4_SYSTEM + text
 
 
 def workload(seed, count, digits=8, gap_ms=4, long_repeats=150):

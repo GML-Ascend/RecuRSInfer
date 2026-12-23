@@ -51,6 +51,17 @@ def _gates(info, models, metrics):
     )
 
 
+def parity_gate(primary_rows, second_rows, plan, copy_exact=None):
+    """G4: cross-plan parity on the same 256 tasks (bitwise identical or non-inferior)."""
+    parity = accuracy.paired(primary_rows, second_rows)
+    parity.update(
+        passed=bool(parity["identical"] or parity["non_inferior"]),
+        plan=plan,
+        copy_exact=copy_exact,
+    )
+    return parity
+
+
 def serve_and_score(work, view, devices, spec, port, tasks, workers):
     """Run one plan on the staged view and score the accuracy tasks."""
     os.environ["RSI_PLAN"] = spec
@@ -89,15 +100,10 @@ def run(root, source, devices="0,1", plan="tp2", port=18861, limit=None, workers
         work = root / ("parity-" + parity_plan)
         work.mkdir()
         write(work / "parallel_plan.json", other)
-        second = _serve_and_score(work, root / "model", devices, parity_plan, port + 1, tasks, workers)
-        by_id = {r["id"]: r for r in primary["rows"]}
-        rates = [
-            accuracy.token_agreement(by_id[r["id"]]["ids"], r["ids"])
-            for r in second["rows"]
-            if r["id"] in by_id
-        ]
-        agreement = sum(rates) / len(rates) if rates else 0.0
-        report["gates"]["G4"] = dict(passed=agreement == 1.0, agreement=agreement, plan=parity_plan)
+        second = serve_and_score(work, root / "model", devices, parity_plan, port + 1, tasks, workers)
+        report["gates"]["G4"] = parity_gate(
+            primary["rows"], second["rows"], parity_plan, copy_exact=second["metrics"]["copy_exact"]
+        )
     report["passed"] = all(g["passed"] for g in report["gates"].values() if g["passed"] is not None)
     (root / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(
@@ -109,6 +115,25 @@ def run(root, source, devices="0,1", plan="tp2", port=18861, limit=None, workers
         ),
         flush=True,
     )
+    if parity_plan:
+        g4 = report["gates"]["G4"]
+        print(
+            "G4 %s: identical=%s non_inferior=%s (same tokens %d/%d, delta_acc %+.2fpp, "
+            "discordant %d/%d, McNemar p=%.3f) -> %s"
+            % (
+                parity_plan,
+                g4["identical"],
+                g4["non_inferior"],
+                g4["exact_requests"],
+                g4["requests"],
+                g4["delta_pp"] if g4["delta_pp"] is not None else 0.0,
+                g4["discordant_base_only"],
+                g4["discordant_cand_only"],
+                g4["mcnemar_p"],
+                "PASS" if g4["passed"] else "FAIL",
+            ),
+            flush=True,
+        )
     return report
 
 

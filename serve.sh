@@ -35,8 +35,12 @@ if [[ "${NATIVE:-0}" != 1 ]]; then
 fi
 model_args=()
 if [[ "${RSI_QWEN4:-0}" == 1 ]]; then
-  # Qwen4's PLE host table is ~38 GiB per DP replica; the default dp_shared_memory path
-  # pins it in /dev/shm (16 GiB in this container) and fails with aclrtHostRegisterV2 rc=107017.
+  # Qwen4's PLE host table is ~19 GiB per rank; vllm-ascend forces dp_shared_memory=True once
+  # DP/PCP > 1, which pins one 38 GiB shared segment in /dev/shm (16 GiB in this container) and
+  # fails with aclrtHostRegisterV2 rc=107017.  The env-gated venv patch
+  # (docs/patches/vllm_ascend_engram_dp_shared.patch) keeps dp_shared_memory=False, so every
+  # rank pins a private HostUvaBuffer exactly like the working TP path.
+  export RECURSINFER_DISABLE_DP_SHARED_MEMORY="${RECURSINFER_DISABLE_DP_SHARED_MEMORY:-1}"
   model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch --engram-config '{"dp_shared_memory":false}')
 fi
 # vLLM >= 0.35 renamed the negative prefix-caching flag to --disable-prefix-caching (older builds: --no-enable-prefix-caching)

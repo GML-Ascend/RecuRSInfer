@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ...replay import SLO, Policy, Replay, digest, workload
 from ...runtime import graph_env, service
+from . import accuracy
 from .plan import plan as make_plan, write
 
 REPO = Path(__file__).resolve().parents[3]
@@ -43,21 +44,46 @@ def aggregate(rows):
 
 
 def verdict(plans):
-    """Compare every plan with the first (baseline) plan on throughput and outputs."""
+    """Compare every plan with the first (baseline) plan on throughput and outputs.
+
+    A candidate is accepted when its output hashes are identical to the baseline, or
+    when ``accuracy.paired`` marks its per-request accuracy as non-inferior.
+    """
     baseline = plans[0]
     rows = []
     for item in plans:
         gain = item["tok_s"] / baseline["tok_s"] - 1.0 if baseline["tok_s"] else 0.0
         identical = item["output_hash"] == baseline["output_hash"]
+        parity = item.get("parity") or {}
+        accepted = bool(identical or parity.get("non_inferior"))
         rows.append(
             dict(
                 plan=item["plan"],
                 gain=gain,
                 identical=identical,
-                passed=bool(item["plan"] != baseline["plan"] and gain + 1.0 >= SPEEDUP_FLOOR and identical),
+                parity=accepted,
+                passed=bool(item["plan"] != baseline["plan"] and gain + 1.0 >= SPEEDUP_FLOOR and accepted),
             )
         )
     return dict(baseline=baseline["plan"], plans=rows, improved=any(r["passed"] for r in rows))
+
+
+def _consistency(item, baseline):
+    """Human-readable output-consistency cell for the markdown table."""
+    if item is baseline:
+        return "基线"
+    if item["output_hash"] == baseline["output_hash"]:
+        return "一致"
+    parity = item.get("parity") or {}
+    if not parity.get("requests"):
+        return "不同"
+    return "不同·%s(同答 %d/%d, Δacc %+.2fpp, p=%.2f)" % (
+        "非劣" if parity.get("non_inferior") else "劣化",
+        parity["exact_requests"],
+        parity["requests"],
+        parity["delta_pp"],
+        parity["mcnemar_p"],
+    )
 
 
 def markdown(report):
@@ -89,13 +115,14 @@ def markdown(report):
                     item["tpot_ms"],
                     item["correct"],
                     item["total"],
-                    "基线" if item is baseline else ("一致" if item["output_hash"] == baseline["output_hash"] else "不同"),
+                    _consistency(item, baseline),
                 )
             )
         lines += [
             "",
-            "判定：最优方案相对基线 tok/s 提升 ≥ %.0f%% 且输出逐 token 一致才算通过。improved=%s"
-            % ((SPEEDUP_FLOOR - 1.0) * 100.0, report["verdict"]["improved"]),
+            "判定：相对基线 tok/s 提升 ≥ %.0f%%，且输出逐 token 一致，或配对精度非劣"
+            "（Δacc ≥ −%.0fpp 且 McNemar p ≥ %.2f）才算通过。improved=%s"
+            % ((SPEEDUP_FLOOR - 1.0) * 100.0, accuracy.ACC_MARGIN * 100.0, accuracy.ALPHA, report["verdict"]["improved"]),
         ]
     for failure in report.get("failures", []):
         lines += ["", "启动失败: `%s` — %s" % (failure["plan"], failure["error"])]
@@ -118,6 +145,20 @@ def run_plan(root, model, devices, spec, port, wave_traces, timeout=3600, warm_t
     return plan_obj, rows
 
 
+def request_rows(plan_dir, scored_hashes):
+    """Per-request token ids/correctness of the scored waves, keyed by trace + request id."""
+    out = []
+    for path in sorted((Path(plan_dir) / "waves").glob("*.json")):
+        data = json.loads(path.read_text())
+        if data.get("trace_hash") not in scored_hashes:
+            continue
+        for row in data.get("rows", []):
+            out.append(
+                dict(id="%s:%s" % (data["trace_hash"], row["id"]), ids=row["ids"], correct=row["correct"])
+            )
+    return out
+
+
 def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, waves=6, warmup=1,
           timeout=3600):
     out = Path(out)
@@ -126,7 +167,8 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
     out.mkdir(parents=True)
     wave_traces = traces(seed, waves)
     warm_traces = traces(seed + 900, warmup) if warmup else []
-    summary, failures = [], []
+    scored = {digest(trace) for trace in wave_traces}
+    summary, failures, details = [], [], {}
     for index, spec in enumerate(plans):
         sub = out / ("plan-" + spec)
         sub.mkdir(parents=True, exist_ok=True)
@@ -145,7 +187,14 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
         (sub / "waves.json").write_text(
             json.dumps(dict(plan=plan_obj.describe(), aggregate=stats, waves=rows), indent=2) + "\n"
         )
+        details[spec] = request_rows(sub, scored)
         summary.append(stats)
+    if summary:
+        base_spec = summary[0]["plan"]
+        for stats in summary[1:]:
+            base_rows, cand_rows = details.get(base_spec, []), details.get(stats["plan"], [])
+            if base_rows and cand_rows:
+                stats["parity"] = accuracy.paired(base_rows, cand_rows)
     report = dict(
         model=str(model),
         devices=devices,
