@@ -38,3 +38,14 @@ class BenchTests(TestCase):
         self.assertIn("| train |", text)
         self.assertIn("+10.00%", text)
         self.assertIn("KPI gates:", text)
+
+class PlanGuardTests(TestCase):
+    def test_rejects_multi_scheduler_plan_before_any_work(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "rsi"
+            with self.assertRaises(ValueError):
+                rsi_bench.bench(out, model="m", plans=("dp2-ep2",))
+            self.assertFalse(out.exists())
