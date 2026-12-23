@@ -91,6 +91,14 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 
 退出码：0 = 达标，2 = 任一 KPI 不达标。
 
+### 4.1 并行方案扫测（`bench.py`）
+
+命令：`python -m recursinfer.level1.distributed.bench --model <model> --out runs/dist/sweep-01 --plans tp2,tp2-ep,dp2-ep2 --devices 0,1`
+
+对每个 `ParallelPlan` 用 `serve.sh` 起服务（`NATIVE=1`，只有并行布局不同），跑同一组 `replay.workload` 批次（默认 6 批 × 16 条），
+汇总吞吐 tok/s、goodput、TTFT/TPOT p95、正确数与输出哈希，写 `report.json` / `report.md`。
+判定：非基线方案相对基线 tok/s 提升 ≥ 5% 且 6 批输出逐 token 一致（哈希相同）才算通过，全部通过/单方案 exit 0，否则 exit 2。
+
 ## 5. 改动清单（先给清单，触达公共文件均保持默认兼容）
 
 新增（本目录）：
@@ -99,11 +107,12 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 - `recursinfer/level1/distributed/accuracy.py` — 精度任务集与闸门实现（G0–G4）；
 - `recursinfer/level1/distributed/migrate.py` — 自动迁移工具 CLI；
 - `recursinfer/level1/distributed/rsi_bench.py` — RSI 性能自动化 CLI 与报告；
+- `recursinfer/level1/distributed/bench.py` — 并行方案扫测 CLI 与报告；
 - `recursinfer/level1/distributed/README.md` — 本文件。
 
 新增测试（集中测试命名）：
 
-- `tests/test_l1_dist_plan.py`、`tests/test_l1_dist_migrate.py`、`tests/test_l1_dist_rsi_bench.py`。
+- `tests/test_l1_dist_plan.py`、`tests/test_l1_dist_migrate.py`、`tests/test_l1_dist_rsi_bench.py`、`tests/test_l1_dist_bench.py`。
 
 修改（公共接口，全部缺省行为不变、向后兼容，PR 时与主责一起评审）：
 

@@ -1,0 +1,89 @@
+import json
+import tempfile
+from pathlib import Path
+from unittest import TestCase, mock
+
+from recursinfer.level1.distributed import bench
+from recursinfer.level1.distributed.plan import plan as make_plan
+from recursinfer.replay import digest
+
+
+def wave(seconds=10.0, tok_s=100.0, achieved=20, correct=15, ttft=100.0, tpot=10.0, key="a"):
+    return dict(
+        seconds=seconds, tok_s=tok_s, achieved=achieved, correct=correct, total=16,
+        ttft=ttft, tpot=tpot, output_hash=digest(key),
+    )
+
+
+class BenchSweepTests(TestCase):
+    def test_traces_are_shared_and_stable(self):
+        first = bench.traces(7, waves=2)
+        second = bench.traces(7, waves=2)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)
+        for trace in first:
+            self.assertEqual(len(trace), 16)
+        self.assertNotEqual(first[0], first[1])
+
+    def test_aggregate_joins_waves(self):
+        stats = bench.aggregate([wave(), wave(seconds=30.0, tok_s=50.0, achieved=10, correct=16, ttft=150.0, tpot=12.0, key="b")])
+        self.assertAlmostEqual(stats["seconds"], 40.0)
+        self.assertAlmostEqual(stats["tok_s"], (100.0 * 10.0 + 50.0 * 30.0) / 40.0)
+        self.assertAlmostEqual(stats["goodput"], 30 / 40.0)
+        self.assertEqual((stats["correct"], stats["total"]), (31, 32))
+        self.assertEqual((stats["ttft_ms"], stats["tpot_ms"]), (150.0, 12.0))
+        self.assertEqual(stats["output_hash"], digest([digest("a"), digest("b")]))
+
+    def test_verdict_requires_gain_and_identical_outputs(self):
+        base = dict(plan="tp2", tok_s=100.0, output_hash="h")
+        better = dict(plan="tp2-ep", tok_s=106.0, output_hash="h")
+        result = bench.verdict([base, better])
+        self.assertTrue(result["improved"])
+        self.assertTrue(result["plans"][1]["passed"])
+        self.assertAlmostEqual(result["plans"][1]["gain"], 0.06)
+        same = bench.verdict([base, dict(better, output_hash="other")])
+        self.assertFalse(same["improved"])
+        small = bench.verdict([base, dict(better, tok_s=102.0)])
+        self.assertFalse(small["improved"])
+        alone = bench.verdict([base])
+        self.assertFalse(alone["improved"])
+
+    def test_markdown_reports_gain_and_identity(self):
+        report = dict(
+            model="m", devices="0,1", waves=6, plans=[dict(plan="tp2", tok_s=100.0, goodput=2.0, ttft_ms=100.0, tpot_ms=10.0, correct=96, total=96, output_hash="h"),
+                                                       dict(plan="tp2-ep", tok_s=106.0, goodput=2.1, ttft_ms=90.0, tpot_ms=9.5, correct=96, total=96, output_hash="h")],
+            verdict=dict(baseline="tp2", improved=True, plans=[]),
+        )
+        text = bench.markdown(report)
+        self.assertIn("| tp2 |", text)
+        self.assertIn("+6.00%", text)
+        self.assertIn("一致", text)
+        report["plans"][1]["output_hash"] = "other"
+        self.assertIn("不同", bench.markdown(report))
+
+    def test_sweep_writes_report_with_mocked_run(self):
+        calls = []
+
+        def fake_run(root, model, devices, spec, port, wave_traces, timeout):
+            calls.append((spec, port, len(wave_traces)))
+            rows = [dict(wave(seconds=10.0, tok_s=100.0 + 10.0 * len(calls)), label=f"{spec}-w0")]
+            return make_plan(spec, devices), rows
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bench, "run_plan", fake_run):
+            out = Path(tmp) / "sweep"
+            with mock.patch("builtins.print"):
+                report = bench.sweep(out, "model", plans=("tp2", "tp2-ep"), waves=3, timeout=5)
+            self.assertTrue((out / "report.json").is_file())
+            self.assertTrue((out / "report.md").is_file())
+            self.assertTrue((out / "plan-tp2" / "waves.json").is_file())
+            saved = json.loads((out / "report.json").read_text())
+            self.assertEqual([p["plan"] for p in saved["plans"]], ["tp2", "tp2-ep"])
+            self.assertEqual([c[1] for c in calls], [18861, 18863])
+            self.assertEqual(report["verdict"]["baseline"], "tp2")
+            self.assertTrue(report["verdict"]["improved"])
+            self.assertEqual(saved["plans"][1]["degrees"], dict(tp=2, dp=1, ep=2))
+
+    def test_sweep_refuses_existing_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                bench.sweep(Path(tmp), "model")

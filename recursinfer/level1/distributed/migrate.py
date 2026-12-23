@@ -45,7 +45,7 @@ def _serve_and_score(work, view, devices, spec, port, tasks, workers):
     os.environ["RSI_PLAN"] = spec
     env = graph_env(work, view, devices, port, True, blocks=48, memory_fraction="0.78")
     env["RSI_QWEN4"] = "1"
-    with service(["bash", str(REPO / "serve.sh")], env, work / "server.log"):
+    with service(["bash", str(REPO / "serve.sh")], env, work / "server.log", timeout=3600):
         base = f"http://127.0.0.1:{port}/v1"
         served = models(base)
         rows = accuracy.evaluate(base + "/completions", tasks, workers=workers)
