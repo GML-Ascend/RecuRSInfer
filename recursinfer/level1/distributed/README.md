@@ -1,0 +1,130 @@
+# L1-DIST 分布式策略：启动期并行方案与自动化工具
+
+负责人：李泽泓。本目录范围：`recursinfer/level1/distributed/`、`tests/test_l1_dist_*.py`。
+
+## 1. 现状与目标
+
+现状只有 `topology.py` 里的 `TP = 2` 常量和 `check_devices(devices, peer_devices=None)` 双卡设备检查。
+`runtime.graph_env()` 把 `TP` 写进环境变量，`graph.validate()` 校验 `--tensor-parallel-size`，
+`experience_io.run_graph()` 与 `operator_run.py` 在启动前调用 `check_devices()`。
+
+目标：把「并行度、分片、通信域」收敛成一个**启动期确定的 `ParallelPlan`**，由 L1-DIST 生成、
+校验并落盘，`serve.sh` / `runtime` / `graph` 只消费其中的字段（缺省仍是 TP=2，保持兼容）。
+在此之上沉淀两款自动化工具：
+
+1. **自动迁移工具**（`migrate.py`）：HF 模型路径 → 兼容 staging → 起服务 → 精度比对 → 达标放行 / 不达标判失败；
+2. **RSI 性能自动化工具**（`rsi_bench.py`）：原生 vLLM 基线 → RSI 经验训练 → 锁定策略 → 独立验收 → 输出吞吐 / 时延对比报告；
+   可选地自动比较多个 `ParallelPlan`，锁定最优者。
+
+## 2. ParallelPlan（启动期并行方案）
+
+硬件：HiDevLab 单卡 A3（昇腾 910C 级）＝ 2 个 davinci 设备（Phy-ID 2、3），拓扑 `SIO`，
+每设备 HBM 64 GiB，`ASCEND_RT_VISIBLE_DEVICES=0,1` 映射到这两个设备。
+
+字段（`plan.py`，纯标准库、可离线单测）：
+
+| 字段 | 含义 |
+|---|---|
+| `spec` | 方案短名，如 `tp2`、`tp2-ep`、`dp2-ep2` |
+| `tp` / `dp` / `ep` | 张量并行 / 数据并行 / 专家并行度（`ep=0` 表示不启用专家并行） |
+| `devices` | 每组的设备 ID（tuple of tuples），按 `check_devices` 约束校验 |
+| `domains` | 通信域描述：`[{"name": "tp"|"dp"|"ep", "ranks": [...]}, ...]`，以及 HCCL 环境变量 |
+| `vllm_args` / `env` | 由 plan 派生出的启动参数与 `TP`/`DP`/`EP` 环境变量 |
+
+候选（2 设备）：
+
+| spec | 启动参数 | 分片语义 | 备注 |
+|---|---|---|---|
+| `tp2` | `--tensor-parallel-size 2` | 权重/专家按 TP 切两半，每层 all-reduce | 基线，与现有行为一致 |
+| `tp2-ep` | `--tensor-parallel-size 2 --enable-expert-parallel` | 专家整块分给 rank，all-to-all 取代专家部分 all-reduce | 后端支持时可选 |
+| `dp2-ep2` | `--data-parallel-size 2 --tensor-parallel-size 1 --enable-expert-parallel` | 注意力权重两卡复制，专家 EP=2 | 后端支持时可选 |
+| `tp1` | —（单设备 64 GiB 装不下 BF16 权重） | 拒绝 | 内存窗口检查直接判不可行 |
+
+`plan.py` 接口（草案）：
+`candidates(device_count)` → `plan(spec, devices)` → `validate(plan)` → `to_env(plan)` → `to_args(plan)` →
+`describe(plan)`（落盘 `$RSI_RUN/parallel_plan.json`）→ `from_env(environ)`（兼容：读不到即 `tp2`）。
+
+## 3. 自动迁移工具（精度验收口径）
+
+命令：`python -m recursinfer.level1.distributed.migrate --model /workspace/models/Qwen4-35B-A3B --work runs/migrate-01 --devices 0,1 [--plan tp2]`
+
+流程：`stage_qwen4.stage()` 生成 Qwen4Exp 视图（config 改写 + 符号链接）→ 校验 config/shard/tokenizer-compat →
+按 plan 起服务（`serve.sh` 同源参数，`RSI_QWEN4=1`）→ 等待 `/v1/models` → 跑精度闸门 → 写 `report.json`，达标 exit 0，不达标 exit 2。
+
+精度比对基准与阈值（**固定，不自适应**）：
+
+| 闸门 | 跟谁比 | 比什么 | 通过阈值 |
+|---|---|---|---|
+| G0 结构 | HF 原始 `config.json` / 索引 / tokenizer | `architectures[0]=="Qwen4ExpForConditionalGeneration"`、分片齐全、`tokenizer-compat/tokenizer.json` 存在 | 全部满足 |
+| G1 服务 | — | 服务 ready、`/v1/models` 有模型、1 条 prompt 正常返回非空 | 通过 |
+| G2 输出一致（主闸门） | 同权重 HF transformers BF16 greedy（同 tokenizer，同 prompt） | 256 条内置可判定任务（数字复制 96 / 单词复制 96 / 算式 64）：① 题目 exact-match；② 逐 token 一致率 | ① ≥ 99.0% 且不低于参考；② ≥ 99.5% |
+| G3 logits 对齐 | 同上参考的首步 top-50 logprobs | ① top-1 token 一致率；② 平均 KL(P_ref‖P_cand)；③ top-1 的 \|Δlogprob\| | ① = 100%；② ≤ 0.02 nat；③ ≤ 0.15 |
+| G4 并行不变性 | 同网关 `tp2` 与其它可行 plan 各跑一次 G2 子集 | 两 plan 输出 token 一致率 | = 100% |
+
+参考不可得时的降级规则：若当前环境无法用 HF transformers 加载 Qwen4（待实测确认），
+G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并在报告里标 `reference=unavailable`，
+退出码仍由 G1+G2 决定；G3 一旦有参考就必须通过。
+
+## 4. RSI 性能自动化工具
+
+命令：`python -m recursinfer.level1.distributed.rsi_bench --model <staged model> --devices 0,1 --out runs/dist/bench-01 --episode 1 [--plans tp2,dp2ep2] [--rounds 8] [--test-batches 12]`
+
+一条命令串起既有 RSI 流水线并补齐「并行方案维度」与报告：
+
+1. 环境核验（设备、版本、模型视图、plan 可行性）；
+2. 原生 vLLM 基线（`experience_run` 内建 native arm：同请求、同解码图、FCFS）；
+3. RSI 经验训练（`experience_run`：联合选参 → 锁定）；
+4. 独立验收（`experience_verify`：`verified.json`，已有 gates：correct / no_preemption / majority / faster / goodput / latency）；
+5. 报告：`report.json` + `report.md`（吞吐 tok/s、goodput、TTFT、TPOT、平均时延、相对原生提升%、preemptions、正确数），
+   并对每个 `--plans` 方案重复 2–5，按吞吐优先选最优方案标注 `locked_plan`。
+
+达标 KPI（相对同机原生 vLLM，预注册）：
+
+| 指标 | 阈值 |
+|---|---|
+| 输出吞吐 tok/s | ≥ +5% 为达标，目标 ≥ +10% |
+| goodput（达标请求/s） | > 原生 |
+| 平均时延 / TTFT | ≤ 原生 |
+| 最差 TPOT | ≤ 700 ms（既有 SLO） |
+| 正确数 | ≥ 原生，且无 preemption |
+| 单次运行时长 | 软约束 ≤ 60 min / plan（1 卡时配额，可配 `--max-hours`） |
+
+退出码：0 = 达标，2 = 任一 KPI 不达标。
+
+## 5. 改动清单（先给清单，触达公共文件均保持默认兼容）
+
+新增（本目录）：
+
+- `recursinfer/level1/distributed/plan.py` — ParallelPlan 定义、候选、校验、env/args 派生；
+- `recursinfer/level1/distributed/accuracy.py` — 精度任务集与闸门实现（G0–G4）；
+- `recursinfer/level1/distributed/migrate.py` — 自动迁移工具 CLI；
+- `recursinfer/level1/distributed/rsi_bench.py` — RSI 性能自动化 CLI 与报告；
+- `recursinfer/level1/distributed/README.md` — 本文件。
+
+新增测试（集中测试命名）：
+
+- `tests/test_l1_dist_plan.py`、`tests/test_l1_dist_migrate.py`、`tests/test_l1_dist_rsi_bench.py`。
+
+修改（公共接口，全部缺省行为不变、向后兼容，PR 时与主责一起评审）：
+
+- `recursinfer/runtime.py` — `graph_env()` 增加从 `RSI_PLAN`/`TP`/`DP`/`EP` 环境读 plan，缺省 `tp2`；
+- `recursinfer/graph.py` — `validate()` 的 `--tensor-parallel-size` 校验改为按 plan（缺省仍是 2），并接受 `--data-parallel-size` / `--enable-expert-parallel`；
+- `serve.sh` — 增加 `DP` / `EP` 环境变量的参数透传（缺省不传，等价于当前命令）；
+- `recursinfer/experience_io.py` / `recursinfer/operator_run.py` — 只把 `check_devices` 调用扩展为 `plan.validate()`（缺省 tp2 行为一致）。
+
+不改：`recursinfer/stage_qwen4.py`（直接复用其 `stage()`）。
+
+## 6. 910C 真机实验计划（Qwen4-35B-A3B）
+
+| 步骤 | 内容 | 量化产出 |
+|---|---|---|
+| M0 | 迁移工具跑通 Qwen4-35B-A3B：stage → serve → G0–G4 | 精度闸门报告（是否达标） |
+| M1 | `tp2` 下 RSI 性能自动化：native → 训练 → 锁定 → 独立验收 | 吞吐 / 时延对比表，相对原生 % |
+| M2 | 多 plan 对比（`tp2` vs `tp2-ep` vs `dp2-ep2`，以后端支持为准） | 每 plan 的 tok/s、TTFT、TPOT、goodput |
+| M3 | 锁定最优 plan + policy，独立验收留档 | `report.json/md`、`verified.json` |
+
+环境事实（2026-12-23）：HiDevLab 环境 Qwen4L1Dist（昇腾 A3 1 卡 = 2 davinci 设备，128G 内存 / 32 核 / 300G `/workspace`），
+vLLM 0.30.0（editable，带 `vllm/qwen4_exp`）、vllm-ascend 0.30.0、CANN 9.2.1、Python 3.12.16；
+模型正在从 hf-mirror 下载到 `/workspace/models/Qwen4-35B-A3B`（`Qwen/Qwen4-35B-A3B`，55 文件，105.9GB）；
+仓库已在 `/workspace/RecuRSInfer`。风险：vLLM 0.30.0 对 Qwen4 的支持完整度、EP/DP 后端支持度待实测；
+不支持时先按 `tp2` 出结果，再评估升级到文档所述 0.34 组合。
