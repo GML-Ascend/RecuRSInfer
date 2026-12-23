@@ -35,7 +35,9 @@ if [[ "${NATIVE:-0}" != 1 ]]; then
 fi
 model_args=()
 if [[ "${RSI_QWEN4:-0}" == 1 ]]; then
-  model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch)
+  # Qwen4's PLE host table is ~38 GiB per DP replica; the default dp_shared_memory path
+  # pins it in /dev/shm (16 GiB in this container) and fails with aclrtHostRegisterV2 rc=107017.
+  model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch --engram-config '{"dp_shared_memory":false}')
 fi
 # vLLM >= 0.35 renamed the negative prefix-caching flag to --disable-prefix-caching (older builds: --no-enable-prefix-caching)
 if vllm serve --help=all 2>/dev/null | grep -q -- '--disable-prefix-caching'; then
