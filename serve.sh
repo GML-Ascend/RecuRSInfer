@@ -37,11 +37,17 @@ model_args=()
 if [[ "${RSI_QWEN4:-0}" == 1 ]]; then
   model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch)
 fi
+# vLLM >= 0.35 renamed the negative prefix-caching flag to --disable-prefix-caching (older builds: --no-enable-prefix-caching)
+if vllm serve --help=all 2>/dev/null | grep -q -- '--disable-prefix-caching'; then
+  no_prefix=(--disable-prefix-caching)
+else
+  no_prefix=(--no-enable-prefix-caching)
+fi
 echo "$$" > "$RSI_RUN/server.pid"
 exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
   --served-model-name replay --tensor-parallel-size "${TP:-2}" "${parallel[@]}" \
   --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens 4096 \
   --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
-  --enable-chunked-prefill --no-enable-prefix-caching --no-async-scheduling \
+  --enable-chunked-prefill "${no_prefix[@]}" --no-async-scheduling \
   "${scheduler[@]}" "${cache[@]}" "${profiler[@]}" "${execution[@]}" \
   --generation-config vllm "${model_args[@]}" "$@"
