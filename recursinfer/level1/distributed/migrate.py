@@ -40,7 +40,18 @@ def models(url):
         return json.loads(resp.read().decode())
 
 
-def _serve_and_score(work, view, devices, spec, port, tasks, workers):
+def _gates(info, models, metrics):
+    """Assemble the gate block from the staged view, served models and scores."""
+    g2 = accuracy.gates(metrics)
+    return dict(
+        G0=dict(passed=True, **info),
+        G1=dict(passed=True, models=models),
+        G2=dict(passed=all(v for v in g2.values() if v is not None), **metrics, checks=g2),
+        G3=dict(passed=None, reference="unavailable"),
+    )
+
+
+def serve_and_score(work, view, devices, spec, port, tasks, workers):
     """Run one plan on the staged view and score the accuracy tasks."""
     os.environ["RSI_PLAN"] = spec
     env = graph_env(work, view, devices, port, True, blocks=48, memory_fraction="0.78")
@@ -62,15 +73,9 @@ def run(root, source, devices="0,1", plan="tp2", port=18861, limit=None, workers
     tasks = accuracy.tasks()
     if limit:
         tasks = tasks[:limit]
-    primary = _serve_and_score(root, root / "model", devices, plan, port, tasks, workers)
+    primary = serve_and_score(root, root / "model", devices, plan, port, tasks, workers)
     metrics = primary["metrics"]
-    g2 = accuracy.gates(metrics)
-    gates = dict(
-        G0=dict(passed=True, **info),
-        G1=dict(passed=True, models=primary["models"]),
-        G2=dict(passed=all(v for v in g2.values() if v is not None), **g2, **metrics),
-        G3=dict(passed=None, reference="unavailable"),
-    )
+    gates = _gates(info, primary["models"], metrics)
     report = dict(
         model=info,
         plan=plan_obj.describe(),

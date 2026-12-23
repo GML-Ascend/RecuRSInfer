@@ -75,6 +75,25 @@ def fake_stage(source, target):
     (target / "tokenizer-compat" / "tokenizer.json").write_text("{}")
 
 
+class GateTests(TestCase):
+    def test_gates_merge_metrics_without_duplicate_keys(self):
+        rows = [dict(r, text=r["answer"], ids=[1, 2, 3]) for r in accuracy.tasks()[:6]]
+        metrics = accuracy.score(rows)
+        gates = migrate._gates(dict(view="v", shards=2), ["served"], metrics)
+        self.assertEqual(gates["G0"], dict(passed=True, view="v", shards=2))
+        self.assertEqual(gates["G1"], dict(passed=True, models=["served"]))
+        self.assertTrue(gates["G2"]["passed"])
+        self.assertEqual(gates["G2"]["copy_exact"], 1.0)
+        self.assertEqual(gates["G2"]["checks"], dict(copy_exact=True, token_agreement=None))
+        self.assertIsNone(gates["G3"]["passed"])
+
+    def test_gates_fail_when_copy_exact_below_floor(self):
+        rows = [dict(r, text=("wrong" if i < 2 else r["answer"]), ids=[1]) for i, r in enumerate(accuracy.tasks()[:100])]
+        gates = migrate._gates(dict(view="v", shards=1), ["served"], accuracy.score(rows))
+        self.assertFalse(gates["G2"]["passed"])
+        self.assertFalse(gates["G2"]["checks"]["copy_exact"])
+
+
 class PrepareTests(TestCase):
     def test_prepare_checks_view_structure(self):
         with TemporaryDirectory() as tmp:
