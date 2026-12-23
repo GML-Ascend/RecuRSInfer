@@ -64,8 +64,8 @@ class BenchSweepTests(TestCase):
     def test_sweep_writes_report_with_mocked_run(self):
         calls = []
 
-        def fake_run(root, model, devices, spec, port, wave_traces, timeout):
-            calls.append((spec, port, len(wave_traces)))
+        def fake_run(root, model, devices, spec, port, wave_traces, timeout, warm_traces=()):
+            calls.append((spec, port, len(wave_traces), len(warm_traces)))
             rows = [dict(wave(seconds=10.0, tok_s=100.0 + 10.0 * len(calls)), label=f"{spec}-w0")]
             return make_plan(spec, devices), rows
 
@@ -79,12 +79,14 @@ class BenchSweepTests(TestCase):
             saved = json.loads((out / "report.json").read_text())
             self.assertEqual([p["plan"] for p in saved["plans"]], ["tp2", "tp2-ep"])
             self.assertEqual([c[1] for c in calls], [18861, 18863])
+            self.assertEqual([c[3] for c in calls], [1, 1])  # one shared warm-up wave per plan, not counted
+            self.assertEqual(saved["warmup"], 1)
             self.assertEqual(report["verdict"]["baseline"], "tp2")
             self.assertTrue(report["verdict"]["improved"])
             self.assertEqual(saved["plans"][1]["degrees"], dict(tp=2, dp=1, ep=2))
 
     def test_sweep_survives_a_plan_that_cannot_start(self):
-        def fake_run(root, model, devices, spec, port, wave_traces, timeout):
+        def fake_run(root, model, devices, spec, port, wave_traces, timeout, warm_traces=()):
             if spec == "dp2-ep2":
                 raise RuntimeError("Server failed to start. See server.log")
             return make_plan(spec, devices), [wave(tok_s=100.0)]

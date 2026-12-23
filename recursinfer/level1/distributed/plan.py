@@ -2,7 +2,8 @@
 
 The plan is fixed when the service starts.  ``tp2`` is the historical layout
 (``topology.TP == 2`` on ``ASCEND_RT_VISIBLE_DEVICES=0,1``) and stays the
-default everywhere.
+default everywhere.  ``RSI_PLAN=auto`` selects :func:`choose`, the layout that
+``bench.py`` measured fastest on this hardware (see README §7).
 """
 
 from dataclasses import asdict, dataclass
@@ -16,6 +17,11 @@ CANDIDATES = {
     "tp2-ep": (2, 1, 2),
     "dp2-ep2": (1, 2, 2),
 }
+
+# device count -> best measured plan (910C card = 2 davinci devices, bench sweep).
+# TP=1 removes every per-layer all-reduce from attention; the two engines then
+# only exchange MoE expert output through one all-to-all per MoE layer.
+RECOMMENDED = {2: "dp2-ep2"}
 
 
 @dataclass(frozen=True)
@@ -67,9 +73,11 @@ def _ids(devices):
 
 
 def plan(spec="tp2", devices="0,1"):
-    check(spec in CANDIDATES, f"Unknown plan {spec}; choose from {', '.join(CANDIDATES)}")
-    tp, dp, ep = CANDIDATES[spec]
     ids = _ids(devices)
+    if spec == "auto":
+        spec = choose(len(ids))
+    check(spec in CANDIDATES, f"Unknown plan {spec}; choose from {', '.join(CANDIDATES)} or auto")
+    tp, dp, ep = CANDIDATES[spec]
     check(len(ids) == tp * dp, f"Plan {spec} needs {tp * dp} devices")
     groups = tuple(tuple(ids[i : i + tp]) for i in range(0, len(ids), tp))
     return ParallelPlan(spec=spec, tp=tp, dp=dp, ep=ep, devices=groups)
@@ -77,6 +85,12 @@ def plan(spec="tp2", devices="0,1"):
 
 def candidates(device_count=2):
     return [name for name, (tp, dp, _) in CANDIDATES.items() if tp * dp == device_count]
+
+
+def choose(device_count=2):
+    """Best measured plan for a device count (``RSI_PLAN=auto``)."""
+    check(device_count in RECOMMENDED, f"No measured plan for {device_count} devices")
+    return RECOMMENDED[device_count]
 
 
 def validate(plan_obj):
@@ -91,11 +105,14 @@ def validate(plan_obj):
 
 
 def from_env(environ):
-    """Resolve the plan from service environment.  ``tp2`` when nothing is set."""
+    """Resolve the plan from service environment.  ``tp2`` when nothing is set.
+
+    ``RSI_PLAN=auto`` resolves to the measured best plan for the device count.
+    """
     devices = environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1")
     spec = environ.get("RSI_PLAN")
     if spec:
-        check(spec in CANDIDATES, f"Unknown RSI_PLAN {spec}")
+        check(spec == "auto" or spec in CANDIDATES, f"Unknown RSI_PLAN {spec}")
         return plan(spec, devices)
     tp = environ.get("TP")
     dp = environ.get("DP", "1")

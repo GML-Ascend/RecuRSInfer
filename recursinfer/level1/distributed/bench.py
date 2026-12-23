@@ -64,8 +64,8 @@ def markdown(report):
     lines = [
         "# L1-DIST 并行计划对比报告",
         "",
-        "模型: `%s`  设备: `%s`  工作负载: %d 批 × 16 条请求（replay.workload），SLO TTFT %d ms / TPOT %d ms"
-        % (report["model"], report["devices"], report["waves"], SLO[0], SLO[1]),
+        "模型: `%s`  设备: `%s`  工作负载: %d 批 × 16 条请求（replay.workload，另含 %d 批预热不计入），SLO TTFT %d ms / TPOT %d ms"
+        % (report["model"], report["devices"], report["waves"], report.get("warmup", 0), SLO[0], SLO[1]),
         "",
     ]
     if not report["plans"]:
@@ -102,7 +102,7 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
-def run_plan(root, model, devices, spec, port, wave_traces, timeout=3600):
+def run_plan(root, model, devices, spec, port, wave_traces, timeout=3600, warm_traces=()):
     """Start one plan with the stock scheduler and replay every wave against it."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -112,22 +112,28 @@ def run_plan(root, model, devices, spec, port, wave_traces, timeout=3600):
     env = graph_env(root, Path(model), devices, port, True, blocks=48, memory_fraction="0.78")
     with service(["bash", str(REPO / "serve.sh")], env, root / "server.log", timeout=timeout):
         replay = Replay(root, port, SLO, native=True)
+        for index, trace in enumerate(warm_traces):
+            replay.run(Policy(), trace, f"{spec}-warm{index}")
         rows = [replay.run(Policy(), trace, f"{spec}-w{index}") for index, trace in enumerate(wave_traces)]
     return plan_obj, rows
 
 
-def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, waves=6, timeout=3600):
+def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, waves=6, warmup=1,
+          timeout=3600):
     out = Path(out)
     if out.exists():
         raise ValueError(f"Choose a fresh output directory: {out}")
     out.mkdir(parents=True)
     wave_traces = traces(seed, waves)
+    warm_traces = traces(seed + 900, warmup) if warmup else []
     summary, failures = [], []
     for index, spec in enumerate(plans):
         sub = out / ("plan-" + spec)
         sub.mkdir(parents=True, exist_ok=True)
         try:
-            plan_obj, rows = run_plan(sub, model, devices, spec, port + 2 * index, wave_traces, timeout)
+            plan_obj, rows = run_plan(
+                sub, model, devices, spec, port + 2 * index, wave_traces, timeout, warm_traces
+            )
         except Exception as error:  # noqa: BLE001 - a plan that cannot start must not hide the others
             failure = dict(plan=spec, error=str(error)[:500])
             (sub / "error.json").write_text(json.dumps(failure, indent=2, ensure_ascii=False) + "\n")
@@ -144,6 +150,7 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
         model=str(model),
         devices=devices,
         waves=waves,
+        warmup=warmup,
         seed=seed,
         plans=summary,
         failures=failures,
@@ -164,6 +171,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=18861)
     parser.add_argument("--seed", type=int, default=20261223)
     parser.add_argument("--waves", type=int, default=6)
+    parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=3600)
     args = parser.parse_args(argv)
     report = sweep(
@@ -174,6 +182,7 @@ def main(argv=None):
         port=args.port,
         seed=args.seed,
         waves=args.waves,
+        warmup=args.warmup,
         timeout=args.timeout,
     )
     single = len(report["plans"]) == 1

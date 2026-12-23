@@ -6,6 +6,7 @@ from unittest import TestCase
 from recursinfer.level1.distributed.plan import (
     ParallelPlan,
     candidates,
+    choose,
     from_argv,
     from_env,
     plan,
@@ -60,6 +61,14 @@ class PlanTests(TestCase):
             from_env({"TP": "8"})
         with self.assertRaises(ValueError):
             from_env({"RSI_PLAN": "tp4"})
+
+    def test_auto_selects_measured_best_plan(self):
+        self.assertEqual(choose(2), "dp2-ep2")
+        self.assertEqual(from_env({"RSI_PLAN": "auto", "ASCEND_RT_VISIBLE_DEVICES": "0,1"}).spec, "dp2-ep2")
+        self.assertEqual(plan("auto", "2,3").devices, (("2",), ("3",)))
+        self.assertEqual(plan("auto", "2,3").ep, 2)
+        with self.assertRaises(ValueError):
+            from_env({"RSI_PLAN": "auto", "ASCEND_RT_VISIBLE_DEVICES": "0"})
 
     def test_from_argv(self):
         self.assertEqual(from_argv(["--tensor-parallel-size", "2", "--max-num-seqs", "16"]), "tp2")
