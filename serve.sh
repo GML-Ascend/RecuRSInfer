@@ -23,6 +23,13 @@ cache=()
 if [[ -n "${KV_BLOCKS:-}" ]]; then
   cache=(--num-gpu-blocks-override "$KV_BLOCKS")
 fi
+parallel=()
+if [[ -n "${DP:-}" && "${DP}" != 1 ]]; then
+  parallel+=(--data-parallel-size "$DP")
+fi
+if [[ -n "${EP:-}" && "${EP}" != 0 ]]; then
+  parallel+=(--enable-expert-parallel)
+fi
 if [[ "${NATIVE:-0}" != 1 ]]; then
   scheduler=(--scheduler-cls recursinfer.scheduler.ReplayScheduler)
 fi
@@ -32,7 +39,7 @@ if [[ "${RSI_QWEN4:-0}" == 1 ]]; then
 fi
 echo "$$" > "$RSI_RUN/server.pid"
 exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
-  --served-model-name replay --tensor-parallel-size "${TP:-2}" \
+  --served-model-name replay --tensor-parallel-size "${TP:-2}" "${parallel[@]}" \
   --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens 4096 \
   --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
   --enable-chunked-prefill --no-enable-prefix-caching --no-async-scheduling \

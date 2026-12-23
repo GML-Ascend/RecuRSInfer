@@ -6,7 +6,7 @@ from importlib import metadata
 from pathlib import Path
 from urllib.request import urlopen
 
-from .level1.distributed.topology import TP
+from .level1.distributed.plan import from_argv as parallel_spec
 from .level1.graph.execution import replay_proof, validate_execution
 from .level1.kv.layout import validate_override
 from .records import check, read
@@ -87,11 +87,11 @@ def validate(obj, native, blocks=48):
         )
     validate_execution(args, obj)
     validate_override(args, blocks)
+    parallel_spec(args)
     for flag, val in [
         ("--max-model-len", 12288),
         ("--max-num-seqs", 16),
         ("--max-num-batched-tokens", 4096),
-        ("--tensor-parallel-size", TP),
     ]:
         check(args[args.index(flag) + 1] == str(val), flag)
     return common(args), obj["model_config_sha256"], obj["versions"]
