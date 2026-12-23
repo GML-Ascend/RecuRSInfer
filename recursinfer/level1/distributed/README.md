@@ -91,7 +91,7 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 | 正确数 | ≥ 原生，且无 preemption |
 | 单次运行时长 | 软约束 ≤ 60 min / plan（1 卡时配额，可配 `--max-hours`） |
 
-退出码：0 = 达标，2 = 任一 KPI 不达标。
+退出码：0 = 达标，2 = 任一 KPI 不达标。`rsi_bench` 的在线回放校验（`experience_trial.replay_decisions`）要求单调度器（`dp=1`，即 `tp2` / `tp2-ep`）；`dp2-ep2` 等 DP 方案用 §4.1 的 `bench.py` 对比（脚本会对 `dp>1` 直接报错提示）。
 
 ### 4.1 并行方案扫测（`bench.py`）
 
@@ -173,6 +173,23 @@ vLLM 0.30.0（editable，带 `vllm/qwen4_exp`）、vllm-ascend 0.30.0、CANN 9.2
   每层多出一轮 all-to-all 开销，吞吐与时延双输。
 - 两次独立运行方向一致：无预热 +47.69%（sweep036）、带预热 +107.97%（sweep037）；`verdict.improved=true`，
   `plan.choose(2)` 推荐 `dp2-ep2`、`RSI_PLAN=auto` 自动落到该方案。
+
+### 7.3 `rsi_bench.py` 真机冒烟（Qwen3.6-35B-A3B，`--rounds 4 --test-batches 4`）
+
+命令：`python -m recursinfer.level1.distributed.rsi_bench --model /workspace/shared_assets/models/Qwen/Qwen3.6-35B-A3B --out /workspace/runs/rsi038 --plans tp2 --episode 1 --rounds 4 --test-batches 4 --port 18866`
+
+| 策略 | tok/s | 相对原生 | goodput req/s | TTFT ms | 最差 TPOT ms | 平均时延 ms | 正确 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| native | 153.33 | +0.00% | 5.380 | 1233.9 | 105.4 | 1760.7 | 64/64 |
+| frozen | 175.24 | +14.29% | 6.149 | 1118.5 | 53.1 | 1318.1 | 64/64 |
+| cold | 177.21 | +15.57% | 6.141 | 990.9 | 65.8 | 1383.7 | 63/64 |
+| train | 173.84 | +13.37% | 6.100 | 1022.2 | 63.7 | 1398.7 | 64/64 |
+
+KPI gates：`tok_gain=True, goodput=True, mean_ms=True, ttft_ms=True, worst_tpot_ms=True, correct=True, no_preemption=True, adoption=False` → `passed=false`（退出码 2）。
+
+- 全流程（native 基线 → 4 轮经验训练 → 锁定 → 独立验收 4 批 → `report.json/md`）真机跑通：`train` 相对原生 tok/s **+13.37%**，goodput 6.10 vs 5.38 req/s，TTFT 1022.2 vs 1233.9 ms，最差 TPOT 63.7 vs 105.4 ms，平均时延 1398.7 vs 1760.7 ms，正确 64/64。
+- `adoption=False`：RSI 经验采纳闸门（`experience_verify._comparison` 的 majority/faster/goodput/latency/eligible 等）本次未过，属 RSI 训练/采纳阈值本身，不是 L1-DIST 的 KPI；`rsi_bench` 如实判 `passed=false`。
+- `dp2-ep2` 不能进 `rsi_bench`（`/workspace/runs/rsi037` 实测）：DP=2 时每个 DP rank 各有一个 ReplayScheduler，`arrival` 事件 tag 变成 `[0, 0, 1, 1, ...]`（每 rank 各自 0..N-1），`experience_trial.replay_decisions` 却要求单调度器 `0..N-1` 单流 → 失败于 `ValueError: 71a7b2d8db4a`。已在 `rsi_bench.py` 开跑前拒绝 `dp>1` 的方案并提示改用 `bench.py`（见 `tests/test_l1_dist_rsi_bench.py::PlanGuardTests`）。
 ## 8. Qwen4-35B-A3B 验证状态（2026-12-23，同机 A3 1 卡 = 2 davinci，CANN 9.2.1 / driver 26.1.1）
 
 结论：本机目前起不来 Qwen4-35B-A3B 的前向，阻塞在 Ascend 后端 / CANN 版本，不在本模块代码。两条栈都实测过：
