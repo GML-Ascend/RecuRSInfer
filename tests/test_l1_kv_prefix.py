@@ -5,6 +5,7 @@ from recursinfer.level1.kv.prefix import (
     RECOMMENDED_910C_PROFILES,
     detect_full_attention_group,
     prefix_match_args,
+    should_enable_prefix_mode,
     validate_match_alignment,
 )
 
@@ -55,3 +56,10 @@ class PrefixLayoutTests(TestCase):
                 self.assertEqual(cfg["block_size"] % cfg["match_unit"], 0)
                 self.assertLessEqual(cfg["low_min"], cfg["instant_min"])
                 self.assertFalse(cfg["cpu_offload"])
+
+    def test_should_enable_prefix_mode_boundary(self):
+        # RecuRSInfer short digit-copy workload (avg 377 tok, 9.55% hit) -> stay native
+        self.assertFalse(should_enable_prefix_mode(377, 0.0955))
+        # Multi-turn Agent workload (avg 1024 tok or 23% hit) -> enable prefix mode
+        self.assertTrue(should_enable_prefix_mode(1024, 0.0))
+        self.assertTrue(should_enable_prefix_mode(400, 0.23))

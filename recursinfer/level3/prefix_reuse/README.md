@@ -34,3 +34,15 @@
 - **根因洞察（为何仅靠 vLLM `watermark_blocks` 无法在分块长 Prefill 下达到严格 0 抢占）**：vLLM `watermark_blocks` 仅在准入首块（4,096 token ≈ 4 块）时校验，而已进入 `running` 的 `14,336`-token 长请求后续 3 个 chunk 仍会继续申请 12 块。要达成严格 0 抢占，必须由 `L2-KV`（`shared_peak_blocks` + `KVTelemetryTracker`）将**全提示词 + P90 解码峰值**传给 `L2-SCHED`（`admission.py`）做全量前置准入。
 - **Arm E（`closed_loop_full_guard`，`FullPromptAdmissionGuard` 全提示词峰值块前置准入）实测达成严格 `0` 抢占**：在同口径 `100` 块池 132 请求 `98.99%` 极限高压洪峰下，**`preemptions = 0`（从 `7 → 2 → 0`，满足 `RecuRSInfer` 严格零抢占 RSI 门禁）**，Phase 2 热点 `2,304` TTFT P50 降至 **`3,064.4 ms`（五组最优）**，排空后 4 DP 水位 `[0.0, 0.0, 0.0, 0.0]`；因主动延后超额 `14,336` 长冷请求保障零抢占，整批 `wall_s = 73.25s`（与 Arm B 吞吐优先 `140.2 tok/s`、Arm C/D 均衡档 `137.8–139.4 tok/s` 形成完整帕累托前沿）。
 - **Arm F（`closed_loop_forecast_guard`，`P90=128` 预测边界驱动前置准入）补充实测**：将静态 `decode_reserve=3` 替换为 `P90` 边界精确预留后，较 Arm E 吞吐回升 **`+11.1%`（`118.0 → 131.12 tok/s`，超基线 `+5.2%`）**、全局 TPOT P50 降 **`-25.5%`（`80.8 → 60.16 ms`）**、Phase 2 热点命中升至 **`20.72%`**、抢占维持 `2` 次（`-71.4%`），排空后 4 DP 水位归零 `[0.0, 0.0, 0.0, 0.0]`。
+
+## 适用边界反例验收：`RecuRSInfer` 原生 192 请求短数字复制回放（2026-12-23，Qwen4-35B-A3B TP=2）
+
+在 22006 NPU 1（2 Die，TP=2，与上游 `docs/RUNNING.md` 一致）上使用 `recursinfer.replay.workload()` 生成 12 批 × 16 = 192 条数字复制任务（均值 prompt 仅 `377` token、2/3 请求约 50 token、输出约 8 token）：
+
+| 指标 | Arm 1：`native`（`--no-enable-prefix-caching`） | Arm 2：`l1_l2_kv`（`prefix-match-unit 128` + `KVPrefixController`） | 结论 |
+| --- | ---: | ---: | --- |
+| 正确率 / 达标数 | `191/192` / `191` | **`192/192` / `192`（100%）** | 零抢占、零泄漏、100% 精确 |
+| 缓存命中率 | `0.0%` | `9.55%`（`6,912 / 72,414`） | 2/3 为 `< 512` 短请求 |
+| 输出吞吐 / Goodput | **`82.03 tok/s`** / **`10.201 req/s`** | `76.94 tok/s`（`-6.2%`） / `9.618 req/s` | 短单轮负载不宜强开 `align` 前缀模式 |
+
+该反例与多轮 Agent 正收益共同界定了 `L1-KV` 启动门控 `should_enable_prefix_mode(avg_prompt >= 640 or hit_ratio >= 0.15)`：短单轮任务保持原生模式，多轮 Agent / 长共享前缀任务开启 128-token 块内复用与闭环控制。
