@@ -82,6 +82,7 @@ class KVRSILoop:
         dp_size=1,
         has_speculative=True,
         max_accuracy_drop=0,
+        cache_root_base=None,
     ):
         check(type(block_size) is int and block_size > 0, "block_size")
         check(type(match_unit) is int and match_unit > 0 and block_size % match_unit == 0, "match_unit")
@@ -93,6 +94,7 @@ class KVRSILoop:
         self.dp_size = dp_size
         self.has_speculative = bool(has_speculative)
         self.max_accuracy_drop = int(max_accuracy_drop)
+        self.cache_root_base = cache_root_base
 
     def prepare_candidates(self, token_sequences, baseline_utilization=0.35):
         """Calibrate workload, filter by hardware prereqs, and build the 6-dim RSI context."""
@@ -150,6 +152,7 @@ class KVRSILoop:
                 block_size=self.block_size,
                 match_unit=self.match_unit,
                 has_speculative=self.has_speculative,
+                cache_root_base=self.cache_root_base,
             )
             cand_metrics = evaluate_fn(policy, launch_cfg)
             rec = self.bank.add_trial(
