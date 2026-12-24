@@ -132,6 +132,28 @@ class ChunkSweepTests(TestCase):
         self.assertEqual(gap["ttft_p50"], 100.0)
         self.assertEqual(gap["ttft_p95"], 120.0)
 
+    def test_wave_rows_skips_warmup_waves(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from recursinfer.level1.distributed import chunk_sweep
+
+        with tempfile.TemporaryDirectory() as tmp:
+            waves = Path(tmp) / "waves"
+            waves.mkdir()
+            (waves / "a.json").write_text(json.dumps(dict(label="dp2-ep2-warm0", rows=[dict(id=0)])))
+            (waves / "b.json").write_text(json.dumps(dict(label="dp2-ep2-w0", rows=[dict(id=1), dict(id=2)])))
+            self.assertEqual([r["id"] for r in chunk_sweep.wave_rows(tmp)], [1, 2])
+            self.assertEqual(
+                chunk_sweep.summarise(
+                    [dict(seconds=1.0, tok_s=10.0, achieved=1, correct=1, total=1, ttft=90.0, tpot=20.0,
+                          output_hash="h")],
+                    [dict(ttft=100.0, times_ms=[100.0, 122.0, 144.0])],
+                )["gaps"]["pure_median"],
+                22.0,
+            )
+
     def test_markdown_lists_each_budget(self):
         from recursinfer.level1.distributed import chunk_sweep
 

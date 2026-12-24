@@ -48,10 +48,20 @@ def decompose(rows, gap=GAP_MS):
     )
 
 
-def summarise(rows):
+def wave_rows(plan_dir):
+    """Per-request rows of the scored waves (warm-up waves stay excluded)."""
+    pooled = []
+    for path in sorted((Path(plan_dir) / "waves").glob("*.json")):
+        data = json.loads(path.read_text())
+        if "-warm" in data.get("label", ""):
+            continue
+        pooled.extend(data["rows"])
+    return pooled
+
+
+def summarise(rows, pooled):
     """Plan-level aggregate plus pooled per-token gap decomposition over all scored waves."""
     stats = bench.aggregate(rows)
-    pooled = [r for wave in rows for r in wave["rows"]]
     stats["gaps"] = decompose(pooled)
     stats["ttft_ms"] = max(stats["ttft_ms"], stats["gaps"]["ttft_p95"])
     return stats
@@ -80,7 +90,7 @@ def sweep(out, model, devices="0,1", spec="dp2-ep2", budgets=(4096, 2048, 1024, 
             (sub / "error.json").write_text(json.dumps(failure, indent=2, ensure_ascii=False) + "\n")
             failures.append(failure)
             continue
-        stats = summarise(rows)
+        stats = summarise(rows, wave_rows(sub))
         stats["budget"] = budget
         (sub / "waves.json").write_text(
             json.dumps(dict(plan=plan_obj.describe(), budget=budget, aggregate=stats, waves=rows), indent=2) + "\n"
