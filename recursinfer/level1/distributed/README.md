@@ -383,6 +383,48 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 - **EPLB**：vllm_ascend 0.35 有 `EplbConfig(load_collection_phase='all', mode='dynamic')`、`--enable-eplb`、`PlacementExporter`（`min_peak_to_mean_ratio`）与 `expert_load_pass/window` 统计；但 `load_collection_phase != 'all'` 与 `dp>1` 互斥（会被强制回 `'all'`）、`expert_placement_path` 需 static 模式，`serve.sh` 目前没有 EPLB 开关 → **本轮未启用，未统计 Qwen4 256 专家（top-8 / 40 层，hidden 2048）的路由命中分布**。
 - 模型 config 关键值（留档）：`text_config`: `num_experts=256, num_experts_per_tok=8, num_hidden_layers=40, hidden_size=2048, moe_intermediate_size=512, shared_expert_intermediate_size=512, vocab_size=248320`；`vision_config.hidden_size=1152`。
 
+### 8.11 Round 3：k-slot 合并准入 + 8192 预算进动作空间（`runs/rsi-q4-mix-03`，2026-12-24）
+
+**改动（提交 `fb15721`，5 文件 +195/−54）**
+
+- `recursinfer/level2/scheduling/feedback.py::decide`：新增 `slots >= 2` 的 slot-gated 分支。`free_slots = max(0, cap - guard - occupied) // per`（`occupied = peak_blocks(live 的 p90 预测)`，`per = blocks(首个 pending)`，与 `optimize` 同一峰值增长模型）；`hold = free_slots < slots and gain > 0`，**不再套 `wait` 年龄硬窗**（保留 `protected`：age ≥ 24 时 `eligible=False` 兜底防饿死）；`feedback` 增加 `free_slots` 字段（legacy 分支为 `None`）。原分支逻辑不变。
+- `recursinfer/experience.py`：`GRID["budget"] = (2048, 4096, 8192)`、`GRID["slots"] = (0, 2, 3)`（`slots` 为可选键，旧 action 不带即 legacy 规则）；新锚点 `SLOT3 = START + {slots: 3, wait: 22}`、`BIG = START + {budget: 8192}`、`BIG_SLOT3 = SLOT3 + {budget: 8192}`；`engine_policy` 允许可选 `slots` 并校验其在 GRID 内；`panel()` 新增 `RSI_PANEL_SLOT=1`：前 4 个面板依次给 `SLOT3 → BIG → BIG_SLOT3`，再回到默认候选。`START` 不含 `slots` 键、`features()` 未改 → 旧 `examples/experience.json` 的 38 条 action 仍可原样重放。
+- `recursinfer/replay.py`：`Policy.budget` 上限 4096 → 16384。
+- `recursinfer/graph.py`：新增 `token_budget()`（读 `MAX_NUM_BATCHED_TOKENS`，与 `serve.sh` 同一环境变量）；`engine()` 的 `limit == [16, 4096]` 校验与 `validate()` 的 `--max-num-batched-tokens` 校验改为 `token_budget()` → **native 与 joint 同预算基线**。
+- 单测：新增 `tests/test_experience.py::SlotCoalescingTests`（slot gate 触发/放行、age 窗不适用但 `protected` 生效、`RSI_PANEL_SLOT` 面板顺序与 `engine_policy` 域校验）；本地 113 tests OK、远端 112 tests OK（3 skipped）。
+
+**运行**：`RSI_WORKLOAD=mixed RSI_PANEL_SLOT=1 MAX_NUM_BATCHED_TOKENS=8192 python -m recursinfer.level1.distributed.rsi_bench --model /workspace/runs/migrate-q4-06/model --out /workspace/runs/rsi-q4-mix-03 --plans tp2 --episode 3 --rounds 16 --test-batches 8 --port 18898`（全轮约 7 分钟；容器跨区域恢复后 SSH 目标变为 `199.93.53.190`）。
+
+**训练（32 trials = 4 面板 × 4 seed × train/cold 两臂；score 为相对 `ref-{seed}`（`Policy()`=b4096 的 RSI 基线）的几何均值）**
+
+| 面板动作 | 几何均值 | min ~ max |
+|---|---:|---|
+| START `p4 w12 s0 b4096` | 0.9873 | 0.926 ~ 1.046 |
+| SLOT3 `p4 w22 s3 b4096` | 0.9729 | 0.910 ~ 1.057 |
+| BIG `p4 w12 s0 b8192` | 0.9760 | 0.840 ~ 1.054 |
+| **BIG_SLOT3 `p4 w22 s3 b8192`** | **1.0480** | 0.951 ~ 1.120 → locked（train 与 cold 均锁它） |
+
+**验收（8 test batches × 24 条，tp2，`MAX_NUM_BATCHED_TOKENS=8192` 对 native 与 joint 同时生效）**
+
+| 臂 | tok/s | 相对 native | goodput | TTFT ms | 最差 TPOT ms | 平均 ms | correct |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| native | 137.19 | — | 3.236 | 4311.5 | 71.1 | 3595.0 | 192/192 |
+| frozen（上轮锁 START b4096） | 119.43 | −12.94% | 2.817 | 5112.8 | 105.8 | 4115.2 | 192/192 |
+| cold | 125.34 | −8.64% | 2.827 | 4791.5 | 84.6 | 3993.1 | 192/192 |
+| train（BIG_SLOT3） | 126.26 | −7.96% | 2.829 | 4735.4 | 87.8 | 3961.8 | 192/192 |
+
+- `gates`: `tok_gain ✗ goodput ✗ mean_ms ✗ ttft_ms ✗ worst_tpot_ms ✓ correct ✓ no_preemption ✓ adoption ✗` → `passed=false`；对 native 0/8 批胜。
+- **相对上一轮锁（frozen）`train` 7/8 批胜、+5.72%（`comparisons.frozen.passes=true`）**，`cold` 6/8 胜 +0.74%：新规则相对旧锁是明确改进；但 8192 也让 native 从 133.29 → 137.19（+2.9%），把收益吃掉还反超。
+
+**trace 拆解（joint `test-train` 8 波）**
+
+- 144 步/波、span 6.69 s：decode 130.5 步 × 25.7 ms = 3.36 s；prefill 14 步/波 × 238 ms = 3.33 s（仍占 48%，与 mix-02 的 14 步/227 ms 基本持平）。
+- prefill 步按 token：≤500 有 34 步、500–1500 有 54 步、1500–2500 有 14 步、2500–5000 有 2 步、>5000 有 8 步（8 个波各 1 步 5.5k 级合批）→ 总量仍分散在 1–2 条长 prompt 的小步上。
+- `feedback.reason == "slots"` 343 次（328 hold / 15 放行）→ slot 规则确实生效；但 `free_slots` 长期 0–2（KV `cap≈47`，满载时凑不出 ≥3 个空位），且 age ≥ 24 触发 `protected` 后 `eligible=False` 回落到原 `optimize` 分支 → 仍是 1–2 条/步。
+- 与 native 的差距在 TTFT（4311 vs 4735 ms）与平均时延（3595 vs 3962 ms）；native 同预算下把 5–7 条长 prompt 合进 1 步的能力更强。
+
+**结论**：8192 进动作空间后，RSI 训练把「相对上一轮锁」推高 +5.7%（7/8 批胜，锁定 `BIG_SLOT3`）；但同预算 native 也涨了 +2.9%，最终 `train` 仍 −7.96% vs native，`passed=false`。下一步候选（未做）：① k=2 锚点（`slots=2`）；② 把 `protected` 从 slot 分支的 `eligible` 里去掉（按用户「去掉 age 硬窗」的原意）；③ `free_slots` 改按 2 条（含短 prompt）估算阈值；④ 扩 KV blocks 再扫。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -399,16 +441,17 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | tp2 标准负载 +1.78%（门 +5%）；mixed −9.02% → −3.71%；dp2-ep2 −6.34%；均 `passed=false` | 见下 3 条 |
+| ① | RSI 收益（最优先） | tp2 标准负载 +1.78%（门 +5%）；mixed −9.02% → −3.71% → **round 3（k-slot + 8192）−7.96% vs native、但对上轮锁 +5.72%（7/8 批胜）**（§8.11）；dp2-ep2 −6.34%；均 `passed=false` | 见下 3 条 + §8.11 的 4 个候选 |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
 | ⑤ | Qwen4 专家路由统计 / EPLB | 未做：只做代码探查（§8.10）；`--enable-eplb` 与 dp>1 的 phase 互斥 | 单卡 tp2 起 `--enable-eplb`，读 `expert_load_pass/window` 命中分布，失衡再上冗余专家 |
 | ⑥ | G3 HF 小样本 logits 对齐 | 不可做：transformers 无 `qwen4_moe` modeling（§8.10） | 拿 Qwen4 官方 modeling 或改用引擎内部 teacher-forcing logits 作参考 |
 | ⑦ | 多卡 / 多负载扩展 | 容器只有 1 卡（2 davinci）：4/8 卡、dp4-ep4、dp2-ep2+tp2、PD 分离**资源不可行**；长上下文 SLO 拐点未做 | 申请多卡环境后按 §8.8 的 `chunk_sweep` + `bench` 直接扫 |
-| ⑧ | 文档 / patch | 本节 + §8.6–8.10 已补；22 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
+| ⑧ | 文档 / patch | 本节 + §8.6–8.11 已补；23 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
 
 ### 10.1 把 RSI 收益做出来的三条最可能路径（按性价比）
+> **2026-12-24 round 3 已试路径 1 + 路径 2（§8.11）**：k-slot 规则生效（343 次 slots 判定 / 328 hold）但 KV `free_slots` 多数为 0–2，`protected` 兜底后仍回落 `optimize` → prefill 仍 14 步/wave；8192 进动作空间后锁定 `BIG_SLOT3`、相对上轮锁 +5.72%，但 native 同预算 137.19 tok/s 仍领先 → `train` −7.96%。下面三条保留原推算供对照；新候选见 §8.11 末尾。
 
 1. **让「合并准入」真正生效**：现在 `Feedback.decide` 的 coalesce hold 受 `max(ages) <= wait` 限制（16 条同时到达→age 很快超窗→hold 失效→一有空槽就准入→14 个 prefill 步/wave）。新规则应是「等到 ≥k 个槽位空出来再一次准入」（k=2–3），并允许 age 超过 wait（用 `gain = n*penalty - a*pure` 判定已经含了 delay 成本）。预计 prefill 步 14 → 6–8 → wave 6.58 s → 4.9–5.4 s（**+22%~+34%**）。
 2. **把预算（`max_num_batched_tokens`）从 4096 放到 8192 并让它进 RSI 的动作空间**：4096 时一步最多 3 条长 prompt（3.3k tok），7 槽位需 3 步；8192 可一步装满 7 条（7.7k tok）→ 4 批 × 1 步 = 4 个 prefill 步/wave。注意 native 是同引擎同预算，所以这属于「控制器选配置」的收益，需要同时给 native 相同预算基线才算公平对照（`replay.Policy` 的 `budget <= 4096` 需同时放开）。
