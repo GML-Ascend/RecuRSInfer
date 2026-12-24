@@ -1,6 +1,7 @@
 """Record and verify the native and RSI graph execution settings."""
 
 import json
+import os
 from hashlib import sha256
 from importlib import metadata
 from pathlib import Path
@@ -11,6 +12,11 @@ from .level1.graph.execution import replay_proof, validate_execution
 from .level1.kv.layout import validate_override
 from .records import check, read
 from .replay import digest
+
+
+def token_budget():
+    """The ``--max-num-batched-tokens`` the engine was launched with (serve.sh reads the same)."""
+    return int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "4096") or "4096")
 
 
 def invocation(folder, port, native):
@@ -66,7 +72,9 @@ def engine(root, blocks=48):
     with (root / "engine.jsonl").open() as f:
         event = json.loads(f.readline())
     check(
-        event["event"] == "ready" and event["blocks"] == blocks and event["limit"] == [16, 4096],
+        event["event"] == "ready"
+        and event["blocks"] == blocks
+        and event["limit"] == [16, token_budget()],
         "Engine limits",
     )
     return event["execution"]
@@ -91,7 +99,7 @@ def validate(obj, native, blocks=48):
     for flag, val in [
         ("--max-model-len", 12288),
         ("--max-num-seqs", 16),
-        ("--max-num-batched-tokens", 4096),
+        ("--max-num-batched-tokens", token_budget()),
     ]:
         check(args[args.index(flag) + 1] == str(val), flag)
     return common(args), obj["model_config_sha256"], obj["versions"]

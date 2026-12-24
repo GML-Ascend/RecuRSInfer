@@ -4,7 +4,9 @@ from collections import deque
 from functools import lru_cache
 from statistics import median
 
+from ...level1.kv.layout import blocks
 from ...replay import digest
+from ..kv.capacity import peak_blocks
 from ..kv.forecast import remaining
 from .admission import optimize
 
@@ -114,6 +116,7 @@ class Feedback:
             )
 
         coalesce = bool(candidate and candidate.get("coalesce"))
+        slots = int(candidate.get("slots", 0)) if candidate is not None else 0
         out = optimize(s, self.base, estimator=duration, priority=priority, whole=coalesce)
         plan = out["plan"]
         n = len(s["live"])
@@ -122,56 +125,68 @@ class Feedback:
         delay = None
         gain = None
         hold = False
-        # Reconsider on every tick, including when only a few KV slots can be freed.
-        eligible = bool(
-            a
-            and a < pack
-            and n
-            and max(s["ages"]) <= age
-            and not s["protected"]
-            and all(r[0] - r[1] == 1 and r[4] > 0 for r in s["live"])
-        )
+        penalty = max(0, mixed - pure)
+        decode_only = bool(n and all(r[0] - r[1] == 1 and r[4] > 0 for r in s["live"]))
+        free_slots = None
         reason = "guard"
-        if eligible:
+        # Reconsider on every tick, including when only a few KV slots can be freed.
+        eligible = bool(a and a < pack and decode_only and not s["protected"])
+        if slots >= 2:
+            # Slot-gated coalescing: a prefill step costs ~200 ms whether it carries 0.1k or
+            # 4k tokens, so admitting one request per freed slot wastes a stall.  Hold until
+            # ``slots`` KV slots are free (free blocks measured against the same peak-growth
+            # model ``optimize`` uses) and then admit the whole batch in one step.  No age
+            # window: ``protected`` (age >= 24) still bounds the wait and ``gain`` prices the
+            # idle decode slots.
+            free_slots = self.free_slots(s, out) if eligible else None
+            if eligible:
+                delay = pure
+                gain = round(n * penalty - a * pure, 4)
+                reason = "slots"
+                hold = bool(free_slots < slots and gain > 0)
+        elif eligible:
             stamps = sorted(seen[-9:])
             gap = quiet = 0.0
             if len(stamps) >= 2 and q == a:
                 gap = median((b - b0) / 1e6 for b0, b in zip(stamps, stamps[1:]))
                 quiet = (now - stamps[-1]) / 1e6
-            # Compare blocked decode request-ms to the delay imposed on the candidate jobs.
-            penalty = max(0, mixed - pure)
-            if coalesce:
-                # A lone open KV slot is often more expensive to fill now
-                # than to combine with the next releases. Recheck in one tick.
-                room = s["budget"] - n
-                used = sum(
-                    max(1, s["pending"][i][0] - s["pending"][i][1]) for i in out["order"][:a]
-                )
-                delay = pure
-                gain = round(n * penalty - a * delay, 4)
-                if q > a:
-                    reason = "kv_group"
-                    hold = gain > 0 and used < 0.75 * room and n >= a
-                else:
-                    recent = gap > 0 and 0 <= quiet <= 1.6 * gap
-                    reason = "arrivals" if recent else "drained"
-                    hold = bool(
-                        recent
-                        and gain > 0
-                        and used < 0.75 * room
-                        and max(s["ages"]) <= min(age, max(1, round(penalty / pure)))
-                    )
+            if max(s["ages"]) > age:
+                eligible = False
             else:
-                delay = min(r["p50"] for r in out["predictions"][:n]) * pure
-                reason = "release"
-                if gap > 0 and 0 <= quiet <= 1.5 * gap and max(gap - quiet, pure) < delay:
-                    delay = max(gap - quiet, pure)
-                    reason = "arrival"
-                gain = round(n * penalty - a * delay, 4)
-                hold = gain > 0 and delay <= (age + 1 - max(s["ages"])) * pure
-            if hold:
-                out["plan"] = dict(admit=0, peak=plan["peak"])
-                out["order"] = list(range(q))
+                # Compare blocked decode request-ms to the delay imposed on the candidate jobs.
+                if coalesce:
+                    # A lone open KV slot is often more expensive to fill now
+                    # than to combine with the next releases. Recheck in one tick.
+                    room = s["budget"] - n
+                    used = sum(
+                        max(1, s["pending"][i][0] - s["pending"][i][1])
+                        for i in out["order"][:a]
+                    )
+                    delay = pure
+                    gain = round(n * penalty - a * delay, 4)
+                    if q > a:
+                        reason = "kv_group"
+                        hold = gain > 0 and used < 0.75 * room and n >= a
+                    else:
+                        recent = gap > 0 and 0 <= quiet <= 1.6 * gap
+                        reason = "arrivals" if recent else "drained"
+                        hold = bool(
+                            recent
+                            and gain > 0
+                            and used < 0.75 * room
+                            and max(s["ages"]) <= min(age, max(1, round(penalty / pure)))
+                        )
+                else:
+                    delay = min(r["p50"] for r in out["predictions"][:n]) * pure
+                    reason = "release"
+                    if gap > 0 and 0 <= quiet <= 1.5 * gap and max(gap - quiet, pure) < delay:
+                        delay = max(gap - quiet, pure)
+                        reason = "arrival"
+                    gain = round(n * penalty - a * delay, 4)
+                    hold = gain > 0 and delay <= (age + 1 - max(s["ages"])) * pure
+        if hold:
+            out["plan"] = dict(admit=0, peak=plan["peak"])
+            out["order"] = list(range(q))
         out["feedback"] = dict(
             samples=self.samples,
             updates=self.updates,
@@ -184,5 +199,15 @@ class Feedback:
             delay_ms=delay,
             gain_ms=gain,
             hold=hold,
+            free_slots=free_slots,
         )
         return out
+
+    @staticmethod
+    def free_slots(s, out):
+        """How many further prompts the free KV blocks can hold, at the peak-growth model."""
+        sizes = tuple(s["sizes"])
+        active = [(r[0], out["predictions"][j]["p90"]) for j, r in enumerate(s["live"])]
+        occupied = peak_blocks(active, sizes)
+        per = max(1, blocks(sizes, max(1, s["pending"][out["order"][0]][0])))
+        return max(0, s["cap"] - s["guard"] - occupied) // per

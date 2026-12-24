@@ -393,7 +393,7 @@ class PanelBudgetTests(unittest.TestCase):
         import os
         from unittest.mock import patch
 
-        from recursinfer.experience import OUTPUTS, START, context, empty, engine_policy, suggest
+        from recursinfer.experience import GRID, OUTPUTS, START, context, empty, engine_policy, suggest
 
         base = load_policy(Path(__file__).resolve().parents[1] / "examples", "decode_graph")
         x = context(trace(1000040), empty("graph", base)["state"], base)
@@ -404,7 +404,8 @@ class PanelBudgetTests(unittest.TestCase):
         self.assertEqual(default["budget"], 4096)
         with patch.dict(os.environ, {"RSI_PANEL_BUDGET": "1"}):
             widened = suggest([record], x, [START] * 4)["action"]
-        self.assertIn(widened["budget"], (2048, 4096))
+        self.assertIn(widened["budget"], GRID["budget"])
+        self.assertIn(8192, GRID["budget"])
         engine_policy(widened)
         engine_policy(default)
 
@@ -438,6 +439,92 @@ class PanelBudgetTests(unittest.TestCase):
             self.assertTrue(any(a["pack"] == 1 for a in widened))
             self.assertTrue(any(a["wait"] == 0 for a in widened))
             self.assertTrue(all(engine_policy(a) for a in widened))
+
+
+class SlotCoalescingTests(unittest.TestCase):
+    def setUp(self):
+        self.base = load_policy(Path(__file__).resolve().parents[1] / "examples", "decode_graph")
+        self.model = Feedback(self.base, False)
+
+    def snap(self, n, **kw):
+        row = lambda i: [1100, 1099, 1, 1100, 1, i]
+        snap = dict(
+            live=[row(i) for i in range(n)],
+            pending=[
+                [1100, 0, 128, 1100, 0, 9],
+                [1100, 0, 128, 1100, 0, 10],
+                [1100, 0, 128, 1100, 0, 11],
+            ],
+            ages=[1, 1, 1],
+            slots=16,
+            budget=4096,
+            cap=47,
+            guard=0,
+            sizes=[None, 1152, 12288, 12288, 12288, 12288],
+            protected=False,
+        )
+        snap.update(kw)
+        return snap
+
+    def test_slot_gate_holds_until_k_slots_are_free(self):
+        from recursinfer.experience import SLOT3, START
+
+        held = self.model.decide(self.snap(5), [0], 0, SLOT3)
+        self.assertEqual(held["feedback"]["reason"], "slots")
+        self.assertTrue(held["feedback"]["hold"])
+        self.assertEqual(held["plan"]["admit"], 0)
+        self.assertLess(held["feedback"]["free_slots"], 3)
+
+        admitted = self.model.decide(self.snap(4), [0], 0, SLOT3)
+        self.assertFalse(admitted["feedback"]["hold"])
+        self.assertEqual(admitted["plan"]["admit"], 3)
+        self.assertGreaterEqual(admitted["feedback"]["free_slots"], 3)
+
+        # Legacy actions keep the age-window rule (no slot gate, no free_slots field).
+        legacy = self.model.decide(self.snap(5), [0], 0, START)
+        self.assertIsNone(legacy["feedback"]["free_slots"])
+        self.assertNotEqual(legacy["feedback"]["reason"], "slots")
+
+    def test_slot_gate_has_no_age_window_but_respects_protected(self):
+        from recursinfer.experience import SLOT3
+
+        old = self.model.decide(self.snap(5, ages=[20, 20, 20]), [0], 0, SLOT3)
+        self.assertTrue(old["feedback"]["hold"])
+        starved = self.model.decide(self.snap(5, protected=True), [0], 0, SLOT3)
+        self.assertFalse(starved["feedback"]["hold"])
+        self.assertGreaterEqual(starved["plan"]["admit"], 1)
+
+    def test_slot_anchor_panels_and_budget_domain(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG,
+            BIG_SLOT3,
+            OUTPUTS,
+            SLOT3,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_SLOT": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], SLOT3)
+            self.assertEqual(suggest([record], x, [START] * 4 + [SLOT3] * 4)["action"], BIG)
+            more = [START] * 4 + [SLOT3] * 4 + [BIG] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_SLOT3)
+        for action in (SLOT3, BIG, BIG_SLOT3):
+            engine_policy(action)
+        self.assertEqual(BIG["budget"], 8192)
+        self.assertEqual(BIG_SLOT3["slots"], 3)
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, slots=5))
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, budget=32768))
 
 
 class MergedStateTests(unittest.TestCase):

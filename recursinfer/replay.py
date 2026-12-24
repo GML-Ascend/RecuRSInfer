@@ -33,7 +33,7 @@ class Policy:
             type(self.seqs) is int
             and type(self.budget) is int
             and 1 <= self.seqs <= 16
-            and self.seqs <= self.budget <= 4096
+            and self.seqs <= self.budget <= 16384
             and 0 <= self.reserve < 1
             and isinstance(self.rule, str)
         ):

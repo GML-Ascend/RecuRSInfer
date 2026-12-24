@@ -17,8 +17,13 @@ GRID = dict(
     reserve=(48, 96, 192),
     rank=("fifo", "short", "long"),
     seqs=(8, 16),
-    budget=(2048, 4096),
+    budget=(2048, 4096, 8192),
     watermark=(0.0, 0.04, 0.08),
+    # ``slots`` >= 2 switches coalescing from the age-window rule to the slot-gated rule:
+    # hold admission until ``slots`` KV slots are free so one fixed-cost prefill step can
+    # admit a whole batch (see Feedback.decide).  It is an optional action key so action
+    # dicts recorded before it existed stay valid.
+    slots=(0, 2, 3),
 )
 START = dict(
     pack=4, wait=12, reserve=192, rank="fifo", seqs=16, budget=4096, watermark=0.0, coalesce=True
@@ -28,14 +33,23 @@ START = dict(
 # soon as the KV forecast allows.  Separating it from START lets a bursty, SLO-mixed trace
 # learn whether coalescing releases or eager refill is worth more.
 EAGER = dict(START, pack=1, wait=0)
+# Slot-gated coalescing anchor: wait until 3 KV slots are free (no age window) and admit
+# the batch in one prefill step.  ``wait`` only stays at START's value as a required key.
+SLOT3 = dict(START, slots=3, wait=22)
+# 8192-token step budget (serve.sh must run with MAX_NUM_BATCHED_TOKENS=8192): with ~1.1k
+# token prompts a 4096 budget admits at most 3 per prefill step, 8192 admits 7 at once.
+BIG = dict(START, budget=8192)
+BIG_SLOT3 = dict(SLOT3, budget=8192)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
 
 def engine_policy(a):
+    required = GRID.keys() - {"slots"}
     check(
-        (a.keys() == GRID.keys() or (a.keys() == GRID.keys() | {"coalesce"} and a["coalesce"] is True))
-        and all(type(a[k]) is type(v[0]) and a[k] in v for k, v in GRID.items()),
+        required <= a.keys() <= GRID.keys() | {"coalesce"}
+        and ("coalesce" not in a or a["coalesce"] is True)
+        and all(type(a[k]) is type(v[0]) and a[k] in v for k, v in GRID.items() if k in a),
         "Invalid joint action",
     )
     check(a["pack"] <= a["seqs"], "Infeasible batch")
@@ -149,15 +163,22 @@ def panel(tried):
     """Next four-rate panel candidates.
 
     Default: coalescing knobs around START.  ``RSI_PANEL_BUDGET=1`` adds the chunked-prefill
-    token budget (2048 / 4096 tokens per step).  ``RSI_PANEL_EAGER=1`` first spends one panel
-    on the hold-free anchor ``EAGER`` and then opens the ``pack=1`` / ``wait=0`` corners
+    token budget (2048 / 4096 / 8192 tokens per step).  ``RSI_PANEL_EAGER=1`` first spends one
+    panel on the hold-free anchor ``EAGER`` and then opens the ``pack=1`` / ``wait=0`` corners
     (``GRID["pack"]``, ``GRID["wait"]``) to the posterior, so aging and coalescing become
-    searchable instead of being pinned to START's (4, 12).  Gated so bundled history replays.
+    searchable instead of being pinned to START's (4, 12).  ``RSI_PANEL_SLOT=1`` first spends
+    panels on the slot-gated coalescing anchor ``SLOT3`` (wait for 3 free KV slots), the
+    ``BIG`` 8192-token budget anchor and their combination ``BIG_SLOT3``.  Gated so bundled
+    history replays.
     """
     budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
     eager = os.environ.get("RSI_PANEL_EAGER") == "1"
     if eager and EAGER not in tried:
         return [EAGER]
+    if os.environ.get("RSI_PANEL_SLOT") == "1":
+        for anchor in (SLOT3, BIG, BIG_SLOT3):
+            if anchor not in tried:
+                return [anchor]
     packs = GRID["pack"] if eager else (4, 7, 10)
     waits = GRID["wait"] if eager else (12, 22)
     options = (
