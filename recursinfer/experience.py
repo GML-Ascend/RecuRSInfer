@@ -139,6 +139,14 @@ PRO3T = dict(BIG_FREE3, promote=2)
 PRO2T = dict(BIG_FREE2, promote=2)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
+# Round 4U: hysteresis around the validated incumbent anchor.  The panel geometric mean is
+# noisy at the 2-3% level (run-level sd 2.66% for the same anchor over ten runs), so round
+# 4T's 0.7% argmax lead flipped the lock between BIG_FREE3 (1.2781) and BIG_DRAIN (1.2695)
+# and the train arm locked the weaker action.  A challenger now has to beat the panel score
+# of the incumbent anchor ``BIG_DRAIN`` by at least this factor (~one run-level sd) to
+# displace it; a panel that never tried BIG_DRAIN keeps the plain argmax.
+LOCK_MARGIN = 1.03
+INCUMBENT = BIG_DRAIN
 
 
 def engine_policy(a):
@@ -483,8 +491,17 @@ def update(bank, proposal, seed, result, reference, state):
     return dict(bank, count=bank["count"] + 1, records=(bank["records"] + [row])[-WINDOW:], state=state)
 
 
+def _panel_score(panel):
+    return geometric_mean(r["outcome"]["score"] for r in panel)
+
+
 def lock(bank, rounds):
-    """Only select an observed, quality-preserving candidate from this campaign."""
+    """Only select an observed, quality-preserving candidate from this campaign.
+
+    The highest valid panel geometric mean wins, except that a challenger must clear the
+    incumbent anchor ``BIG_DRAIN`` by ``LOCK_MARGIN`` when that anchor was on the panel
+    (round 4U hysteresis; panels without it keep the plain argmax).
+    """
     check(rounds > 0 and rounds % 4 == 0, "Expected four arrival rates per action")
     recent = bank["records"][-rounds:]
     safe = [
@@ -507,4 +524,9 @@ def lock(bank, rounds):
     valid = [p for p in panels if all(r in safe for r in p)]
     if not valid:
         return None
-    return max(valid, key=lambda p: geometric_mean(r["outcome"]["score"] for r in p))[0]["action"]
+    best = max(valid, key=_panel_score)
+    incumbent = [p for p in valid if p[0]["action"] == INCUMBENT]
+    if incumbent and best[0]["action"] != INCUMBENT:
+        if _panel_score(best) < LOCK_MARGIN * _panel_score(incumbent[0]):
+            best = incumbent[0]
+    return best[0]["action"]

@@ -379,6 +379,40 @@ class JointTests(unittest.TestCase):
         rows = [dict(bank["records"][0], seed=self.seed + i) for i in range(4)]
         self.assertIsNotNone(lock(dict(bank, records=rows), 4))
 
+    def test_lock_keeps_incumbent_drain_unless_challenger_leads_by_margin(self):
+        from recursinfer.experience import BIG_DRAIN, BIG_FREE3, LOCK_MARGIN
+
+        p, r, ref, state = self.pair()
+        bank = update(self.initial, p, self.seed, r, ref, state)
+        row = bank["records"][-1]
+
+        def panel(action, scores, offset):
+            return [
+                dict(
+                    row,
+                    seed=self.seed + offset + i,
+                    action=action,
+                    outcome=dict(row["outcome"], score=score),
+                )
+                for i, score in enumerate(scores)
+            ]
+
+        # Round 4T replay: BIG_FREE3 1.2753 vs BIG_DRAIN 1.2635 is a 0.9% lead (< 3% margin)
+        # -> the incumbent wins instead of flipping on a noise-level argmax.
+        quiet = panel(BIG_DRAIN, [1.10, 1.30, 1.35, 1.32], 0) + panel(
+            BIG_FREE3, [1.10, 1.30, 1.35, 1.37], 4
+        )
+        self.assertEqual(lock(dict(bank, records=quiet), 8), BIG_DRAIN)
+        # A challenger ahead by more than the margin displaces the incumbent.
+        loud = panel(BIG_DRAIN, [1.10, 1.30, 1.35, 1.32], 0) + panel(
+            BIG_FREE3, [1.20, 1.38, 1.42, 1.37], 4
+        )
+        self.assertGreater(1.3398, LOCK_MARGIN * 1.2635)
+        self.assertEqual(lock(dict(bank, records=loud), 8), BIG_FREE3)
+        # A panel that never tried BIG_DRAIN keeps the plain argmax.
+        free = panel(BIG_FREE3, [1.10, 1.30, 1.35, 1.37], 0) + panel(START, [1.0, 1.0, 1.0, 1.0], 4)
+        self.assertEqual(lock(dict(bank, records=free), 8), BIG_FREE3)
+
     def test_only_accuracy_regression_or_fallback_blocks_quality(self):
         _, r, ref, _ = self.pair()
         self.assertTrue(compare([r], [ref], True)["passes"])
