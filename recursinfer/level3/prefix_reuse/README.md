@@ -60,3 +60,8 @@
 | TPOT P50 / P95（ms） | `127.91 / 141.29` | **`85.47 / 115.33`** | **`-33.2% / -18.4%`** |
 | 缓存命中率 | `0.0%` | **`72.97%`（`354,816 / 486,240`）** | **+72.97 pp** |
 | 抢占 / 排空后 KV 水位 | `0` / `0.0%` | **`0` / `0.0%`** | **零抢占、零泄漏** |
+- **4 候选 `score_kv_trial` 实机排名（`Qwen4-35B-A3B` TP=2，192 请求多轮 Agent，均零抢占零泄漏）**：
+  1. **`agent_l1_l2_kv`（`prefix-match-unit 128` + `q4_selective_split` + `KVPrefixController`）**：**`147.65 tok/s` / `goodput 4.527` / `TTFT P50 637.8 ms` / `S(tol2)=1.3861`（冠军）**；
+  2. `agent_k1_native_apc`（纯原生 APC）：`145.86 tok/s` / `goodput 4.472` / `TTFT P50 653.1 ms` / `S(tol2)=1.3360`；
+  3. `agent_k2_host_det`（原生 APC + `HCCL_MODE=HOST`）：`142.08 tok/s` / `goodput 4.356` / `S(tol2)=1.2926`（与 K1、`agent_l1_l2_kv` 同为 `188/192`，证伪 128 块内插件引入精度差异，且 HOST 模式额外损 `-2.6%` 吞吐）；
+  4. `agent_native`（基线）：`102.45 tok/s` / `goodput 3.172` / `S=1.0000`。
