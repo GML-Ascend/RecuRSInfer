@@ -85,3 +85,15 @@ def should_enable_prefix_mode(avg_prompt_tokens, estimated_hit_ratio=0.0, min_av
     prefix reuse yields +11% to +32% throughput and -15% to -47% TTFT.
     """
     return avg_prompt_tokens >= min_avg_prompt or estimated_hit_ratio >= min_hit_ratio
+
+
+def validate_shared_checkpoint_prereqs(enable_prefix_caching, match_unit, block_size, has_speculative=True):
+    """Fail fast at launch if sub-block shared checkpoints cannot activate on vLLM-Ascend.
+
+    Verified on Qwen4-35B-A3B TP=2 without MTP: `--enable-mamba-shared-prefix-checkpoint`
+    silently stays inactive (0% sub-block hit) unless speculative decoding (MTP) is enabled.
+    """
+    check(bool(enable_prefix_caching), "shared checkpoint requires --enable-prefix-caching")
+    check(type(match_unit) is int and match_unit > 0 and block_size % match_unit == 0, "match_unit alignment")
+    check(bool(has_speculative), "shared checkpoint requires MTP/speculative decoding enabled")
+    return True

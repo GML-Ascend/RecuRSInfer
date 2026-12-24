@@ -7,6 +7,7 @@ from recursinfer.level1.kv.prefix import (
     prefix_match_args,
     should_enable_prefix_mode,
     validate_match_alignment,
+    validate_shared_checkpoint_prereqs,
 )
 
 
@@ -63,3 +64,10 @@ class PrefixLayoutTests(TestCase):
         # Multi-turn Agent workload (avg 1024 tok or 23% hit) -> enable prefix mode
         self.assertTrue(should_enable_prefix_mode(1024, 0.0))
         self.assertTrue(should_enable_prefix_mode(400, 0.23))
+
+    def test_validate_shared_checkpoint_prereqs(self):
+        self.assertTrue(validate_shared_checkpoint_prereqs(True, 128, 1152, has_speculative=True))
+        with self.assertRaises(ValueError):
+            validate_shared_checkpoint_prereqs(True, 128, 1152, has_speculative=False)
+        with self.assertRaises(ValueError):
+            validate_shared_checkpoint_prereqs(False, 128, 1152, has_speculative=True)
