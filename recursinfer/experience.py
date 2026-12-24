@@ -23,7 +23,10 @@ GRID = dict(
     # hold admission until ``slots`` KV slots are free so one fixed-cost prefill step can
     # admit a whole batch (see Feedback.decide).  It is an optional action key so action
     # dicts recorded before it existed stay valid.
-    slots=(0, 2, 3, 8),
+    slots=(0, 2, 3, 4, 8),
+    # Deadline slack (ms) for the urgency rule in Feedback.decide: 0 disables it.  Optional
+    # like ``slots`` so actions recorded before it existed stay valid.
+    slack=(0, 1500),
 )
 START = dict(
     pack=4, wait=12, reserve=192, rank="fifo", seqs=16, budget=4096, watermark=0.0, coalesce=True
@@ -40,6 +43,10 @@ EAGER = dict(START, pack=1, wait=0)
 SLOT3 = dict(START, slots=3, wait=22)
 FREE2 = dict(START, slots=2, wait=0)
 FREE3 = dict(START, slots=3, wait=0)
+# Round 4E: k=4 trades one more held decode slot for fewer prefill steps (24/4 = 6 instead of
+# 24/3 = 8 at the 7-slot KV concurrency of 48 blocks; at 56 blocks the 8th slot widens the
+# decode batch during the hold).  Added to ``slots`` so the action domain accepts it.
+FREE4 = dict(START, slots=4, wait=0)
 # Drain anchor: the gate (8 slots) cannot open while any decoder is running, and pack=10
 # keeps ``admit < pack`` true when only 1-3 decoders remain, so the queue waits for every
 # decoder to finish and then refills the engine to the KV limit in one prefill step.
@@ -50,6 +57,7 @@ BIG = dict(START, budget=8192)
 BIG_SLOT3 = dict(SLOT3, budget=8192)
 BIG_FREE2 = dict(FREE2, budget=8192)
 BIG_FREE3 = dict(FREE3, budget=8192)
+BIG_FREE4 = dict(FREE4, budget=8192)
 BIG_DRAIN = dict(DRAIN, budget=8192)
 # Shortest-prompt-first (SRPT) anchors: ``rank="short"`` reorders the pending queue by
 # prompt tokens, so the 8 interactive prompts (~100 tok) of the heterogeneous burst are
@@ -61,12 +69,18 @@ BIG_DRAIN = dict(DRAIN, budget=8192)
 SORT3 = dict(BIG_FREE3, rank="short")
 SORT2 = dict(BIG_FREE2, rank="short")
 SORT_EAGER = dict(EAGER, budget=8192, rank="short")
+# Deadline-aware anchors (round 4F): keep the k-slot gate and FIFO order, but let a request
+# whose TTFT slack (arrival + SLO TTFT - now) falls below 1.5 s jump the queue and switch the
+# hold off for that step.  Targets the starving interactive prompts of round 4D (5 of 8 per
+# wave missed their 3000 ms deadline) without SORT3's early short-first congestion.
+SLACK3 = dict(BIG_FREE3, slack=1500)
+SLACK2 = dict(BIG_FREE2, slack=1500)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
 
 def engine_policy(a):
-    required = GRID.keys() - {"slots"}
+    required = GRID.keys() - {"slots", "slack"}
     check(
         required <= a.keys() <= GRID.keys() | {"coalesce"}
         and ("coalesce" not in a or a["coalesce"] is True)
@@ -195,7 +209,11 @@ def panel(tried):
     round 3 lock ``BIG_SLOT3`` as the regression anchor.  ``RSI_PANEL_SORT=1`` (together
     with FREE) spends the panels on the shortest-prompt-first anchors ``SORT3`` (FREE3 +
     rank short), ``SORT2``, the gate-free ``SORT_EAGER`` and ``BIG_FREE3`` to measure the
-    priority-order effect against the round 4A lock on the same run.  Gated so bundled
+    priority-order effect against the round 4A lock on the same run.  ``RSI_PANEL_FREE4=1``
+    (together with FREE) swaps the regression anchor for the k=4 gate: ``BIG_FREE4``,
+    ``BIG_FREE3``, ``BIG_FREE2``, ``BIG_DRAIN``.  ``RSI_PANEL_SLACK=1`` (with FREE) spends
+    the panels on the deadline-aware anchors ``SLACK3`` (FREE3 + slack 1500 ms), ``SLACK2``,
+    ``BIG_FREE3`` and ``BIG_FREE2``.  Gated so bundled
     history replays.
     """
     budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
@@ -208,6 +226,14 @@ def panel(tried):
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_SORT") == "1":
         for anchor in (SORT3, SORT2, SORT_EAGER, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_SLACK") == "1":
+        for anchor in (SLACK3, SLACK2, BIG_FREE3, BIG_FREE2):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_FREE4") == "1":
+        for anchor in (BIG_FREE4, BIG_FREE3, BIG_FREE2, BIG_DRAIN):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":

@@ -583,6 +583,103 @@ class SlotCoalescingTests(unittest.TestCase):
         with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
             self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
 
+    def test_free4_anchor_panel(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE2,
+            BIG_FREE3,
+            BIG_FREE4,
+            OUTPUTS,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_FREE4": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE4)
+            more = [START] * 4 + [BIG_FREE4] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+            more += [BIG_FREE3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE2)
+            more += [BIG_FREE2] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+        for action in (BIG_FREE4, BIG_FREE3, BIG_FREE2, BIG_DRAIN):
+            engine_policy(action)
+        self.assertEqual((BIG_FREE4["slots"], BIG_FREE4["wait"], BIG_FREE4["budget"]), (4, 0, 8192))
+        self.assertIn(4, __import__("recursinfer.experience", fromlist=["GRID"]).GRID["slots"])
+        # Without the FREE4 gate the FREE panel order is unchanged (BIG_FREE3 first).
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+
+    def test_slack_rule_releases_due_short_request(self):
+        from recursinfer.experience import BIG_FREE3, SLACK3
+
+        pending = [
+            [1100, 0, 128, 1100, 0, 9],
+            [1100, 0, 128, 1100, 0, 10],
+            [100, 0, 64, 100, 0, 11],
+        ]
+        seen = [0] * 12
+        # t=0: the short prompt has 3000 ms of TTFT slack, nobody is due -> gate holds.
+        calm = self.model.decide(self.snap(5, pending=pending), seen, 0, SLACK3)
+        self.assertFalse(calm["feedback"]["due"])
+        self.assertTrue(calm["feedback"]["hold"])
+        self.assertEqual(calm["plan"]["admit"], 0)
+        # Same state 2 s later: the short prompt's slack is 1000 ms <= 1500 -> due, hold off,
+        # and the urgent prompt is ordered ahead of the two bulk prompts.
+        late = self.model.decide(self.snap(5, pending=pending), seen, 2_000_000_000, SLACK3)
+        self.assertTrue(late["feedback"]["due"])
+        self.assertFalse(late["feedback"]["hold"])
+        self.assertGreaterEqual(late["plan"]["admit"], 1)
+        self.assertEqual(late["order"][0], 2)
+        # The bulk prompts alone are never due at 2 s (9000 ms budget).
+        bulk = self.model.decide(self.snap(5, pending=pending[:2]), seen, 2_000_000_000, SLACK3)
+        self.assertFalse(bulk["feedback"]["due"])
+        self.assertTrue(bulk["feedback"]["hold"])
+        # Without the slack key the action behaves exactly like BIG_FREE3.
+        plain = self.model.decide(self.snap(5, pending=pending), seen, 2_000_000_000, BIG_FREE3)
+        self.assertFalse(plain["feedback"]["due"])
+        self.assertTrue(plain["feedback"]["hold"])
+
+    def test_slack_anchor_panel(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_FREE2,
+            BIG_FREE3,
+            OUTPUTS,
+            SLACK2,
+            SLACK3,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_SLACK": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], SLACK3)
+            more = [START] * 4 + [SLACK3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], SLACK2)
+            more += [SLACK2] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+            more += [BIG_FREE3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE2)
+        for action in (SLACK3, SLACK2, BIG_FREE3, BIG_FREE2):
+            engine_policy(action)
+        self.assertEqual((SLACK3["slots"], SLACK3["slack"], SLACK3["budget"]), (3, 1500, 8192))
+        self.assertEqual((SLACK2["slots"], SLACK2["slack"]), (2, 1500))
+
     def test_slot_anchor_panels_and_budget_domain(self):
         import os
         from unittest.mock import patch

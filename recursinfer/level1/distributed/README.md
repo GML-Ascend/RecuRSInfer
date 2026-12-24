@@ -515,6 +515,15 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 - **step 级解剖（4D train 波 700，151 步 / 6.0 s）**：8 个 prefill-heavy 步（均值 275 ms、共 18365 tok）→ 2.2 s（37%），142 个 decode 步（均值 26.7 ms、均 5.6 tok/步）→ 3.8 s；KV 峰值 95.7%、并发 7（KV 块上限）。`k=3` 门控把 24 条切成 8 次准入 = 8 个 prefill 步，正是此并发下的近优点（k=2 时 prefill 12 步更差；k=5 时 hold 期并发掉到 2 反而更慢）。
 - **TTFT p95 尾部归因（4D，8 波全部如此）**：p95 取每波第 2 慢的客户端 TTFT，8 波里都是 t=gap（131/412/812/1411 ms）到达的 `interactive` 短请求（tag 20–23，prompt ~100 tok），FIFO 下它们排在队尾、等到 3.7–5.5 s 才被准入 → 既压 TTFT p95，又是 SLO(3000 ms) 违约的主因（achieved 148 vs 157）。4C 的 SRPT(`SORT3`) 把 goodput 拉到 192/192，但让短请求早期占掉并发位、长请求变尾部 → tok/s −4.62%。
 
+### 8.13 Round 4E / 4F 候选实现（代码 + 单测已就绪，真机未跑：HiDevLab 资源不足）
+
+2026-12-24 关机后重新申请 `Qwen4L1Dist` 多次返回「资源不足」（系统提示申请人数较多、正在分配），期间把两个候选做完并过了本地 120 tests：
+
+1. **4E `BIG_FREE4`（k=4 门控，配合 `KV_BLOCKS=56`）**：`GRID["slots"]` 加 `4`；新增 `FREE4/BIG_FREE4 = START + slots=4, wait=0, budget=8192`；`RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1` 面板为 `BIG_FREE4 → BIG_FREE3 → BIG_FREE2 → BIG_DRAIN`（`RSI_PANEL_FREE4` 未设时面板顺序不变）。思路：48 blocks 时并发上限 7，k=3 把 24 条切成 8 个 prefill 步（每个 275 ms）；k=4 → 6 步（省 ~550 ms/波），56 blocks 让 hold 期仍能留 4 个 decoder 解码（并发 7→8），同时避开 64 blocks 出现的 preemption。
+2. **4F `SLACK3/SLACK2`（deadline-aware 准入）**：`Feedback.decide` 新增可选动作键 `slack`（ms，`GRID["slack"]=(0,1500)`，默认 0=关，旧动作保持有效）。对每条 pending 计算 slack = 到达时刻 + SLO TTFT（prompt < 300 tok 记 3000 ms，其余 9000 ms）− now；slack ≤ 阈值即「到期」：到期请求按 EDF 排到队首（`priority()`），且该步 `hold` 强制关闭（`feedback.due=True`），不再等 k 槽。`RSI_PANEL_FREE=1 RSI_PANEL_SLACK=1` 面板为 `SLACK3 → SLACK2 → BIG_FREE3 → BIG_FREE2`。目标：4D 里 8 个短请求有 5 个 SLO 违约（goodput 148 vs 157），EDF-on-deadline 把它们在 3 s 前放行，又不像 SORT3 那样一到达就抢并发位。
+3. 单测：`test_free4_anchor_panel`、`test_slack_rule_releases_due_short_request`、`test_slack_anchor_panel`（`tests/test_experience.py`），本地 `Ran 120 tests ... OK (skipped=3)`。
+4. 计划：容器开机后先跑 4E（`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1`，约 14 min），再视结果跑 4F（`RSI_PANEL_FREE=1 RSI_PANEL_SLACK=1`）。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |

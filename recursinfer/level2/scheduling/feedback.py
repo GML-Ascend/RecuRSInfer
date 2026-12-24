@@ -13,6 +13,14 @@ from .admission import optimize
 WINDOW = 80
 TIMINGS = 31
 AGE = 22
+# Slack rule: a request whose remaining TTFT budget (arrival + SLO TTFT - now) drops below
+# the action's ``slack`` milliseconds becomes due.  Due requests jump the queue (earliest
+# deadline first) and switch the slot gate off for that step, so the interactive short
+# prompts of the burst are admitted just before their 3000 ms deadline instead of starving
+# behind FIFO (round 4D: 5 of 8 shorts per wave missed the SLO).  Bulk prompts keep the
+# lenient 9000 ms budget and stay behind the slot gate.
+SHORT_PROMPT = 300
+SLO_TTFT_MS = (3000, 9000)
 
 
 def queue_order(s, rank):
@@ -99,9 +107,23 @@ class Feedback:
         if candidate is not None:
             pack, age = candidate["pack"], candidate["wait"]
             s = dict(s, cap=max(0, s["cap"] - watermark))
+            slack = int(candidate.get("slack", 0))
+
+            def deadline(j):
+                row = s["pending"][j]
+                tag = row[5]
+                start = seen[tag] if isinstance(tag, int) and 0 <= tag < len(seen) else now
+                return start + SLO_TTFT_MS[0 if row[3] < SHORT_PROMPT else 1] * 1_000_000
+
+            def due(j):
+                return slack > 0 and deadline(j) - now <= slack * 1_000_000
 
             def priority():
-                return queue_order(s, candidate["rank"])
+                order = queue_order(s, candidate["rank"])
+                if slack <= 0:
+                    return order
+                urgent = sorted((j for j in order if due(j)), key=deadline)
+                return urgent + [j for j in order if j not in urgent]
 
         def duration(model, prompt, done, limit):
             mid, high, n = self.estimate(prompt, done, limit)
@@ -121,6 +143,9 @@ class Feedback:
         plan = out["plan"]
         n = len(s["live"])
         q = len(s["pending"])
+        due_now = bool(
+            candidate is not None and int(candidate.get("slack", 0)) > 0 and any(due(j) for j in range(q))
+        )
         a = plan["admit"] if plan else 0
         delay = None
         gain = None
@@ -147,7 +172,7 @@ class Feedback:
                 delay = pure
                 gain = round(n * penalty - a * pure, 4)
                 reason = "slots"
-                hold = bool(free_slots < slots and gain > 0)
+                hold = bool(free_slots < slots and gain > 0 and not due_now)
         elif eligible:
             stamps = sorted(seen[-9:])
             gap = quiet = 0.0
@@ -204,6 +229,7 @@ class Feedback:
             gain_ms=gain,
             hold=hold,
             free_slots=free_slots,
+            due=due_now,
         )
         return out
 
