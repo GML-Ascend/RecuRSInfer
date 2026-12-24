@@ -17,7 +17,7 @@ from .experience import (
 )
 from .experience_io import measure, trace
 from .feedback import TIMINGS, WINDOW, Feedback
-from .graph import validate
+from .graph import kv_blocks, validate
 from .records import check, read
 from .replay import Policy, read_events, save
 
@@ -31,7 +31,7 @@ def engine_layout(root):
         # Older Qwen3.6 receipts used a fixed layout.
         return dict(guard=3, sizes=[1152, 12288, 12288, 12288])
     layout = init["layout"]
-    check(init["event"] == "ready" and init["blocks"] == 48
+    check(init["event"] == "ready" and init["blocks"] == kv_blocks()
           and layout["sizes"] and all(x is None or (type(x) is int and x > 0) for x in layout["sizes"])
           and 0 <= layout["guard"] <= len(layout["sizes"])
           and 0 < layout["cap"] < init["blocks"], "Invalid engine KV layout")

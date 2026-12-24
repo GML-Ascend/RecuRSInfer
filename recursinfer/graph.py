@@ -19,6 +19,11 @@ def token_budget():
     return int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "4096") or "4096")
 
 
+def kv_blocks():
+    """The KV block override the engine was launched with (serve.sh reads ``KV_BLOCKS``)."""
+    return int(os.environ.get("KV_BLOCKS", "48") or "48")
+
+
 def invocation(folder, port, native):
     pid = int((folder / "server.pid").read_text())
     proc = Path("/proc") / str(pid)
@@ -68,7 +73,8 @@ def counter(port):
     return sum(values) if values else None
 
 
-def engine(root, blocks=48):
+def engine(root, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     with (root / "engine.jsonl").open() as f:
         event = json.loads(f.readline())
     check(
@@ -80,7 +86,8 @@ def engine(root, blocks=48):
     return event["execution"]
 
 
-def validate(obj, native, blocks=48):
+def validate(obj, native, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     args = obj["argv"]
     check(
         ("--scheduler-cls" not in args) == native and "--enforce-eager" not in args,
@@ -105,7 +112,8 @@ def validate(obj, native, blocks=48):
     return common(args), obj["model_config_sha256"], obj["versions"]
 
 
-def record(root, port, native, blocks=48):
+def record(root, port, native, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     log = (root / "server.log").read_text(errors="replace")
     proof = replay_proof(log)
     check(native or engine(root, blocks) == "decode_graph", "Unexpected backend")
@@ -115,7 +123,8 @@ def record(root, port, native, blocks=48):
     return obj
 
 
-def check_trial(base, native, trials, blocks=48):
+def check_trial(base, native, trials, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     cfg = read(base / "runtime.json")
     check(cfg["devices"] == (base / "devices").read_text().strip(), base.name)
     if native:

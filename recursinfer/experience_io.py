@@ -6,7 +6,7 @@ import sys
 from statistics import mean
 from time import time_ns
 
-from .graph import counter, record
+from .graph import counter, kv_blocks, record
 from .level1.distributed.topology import check_devices
 from .records import check, read
 from .replay import SLO, Policy, Replay, digest, save, variable
@@ -105,7 +105,7 @@ def run_graph(out, model, devices, port, native):
     check(1024 <= port < 65536 and (model / "config.json").is_file(), "Port or model")
     root.mkdir()
     (root / "devices").write_text(devices + "\n")
-    env = graph_env(root, model, devices, port, native, blocks=48, memory_fraction="0.78")
+    env = graph_env(root, model, devices, port, native, blocks=kv_blocks(), memory_fraction="0.78")
     with service(["bash", "serve.sh"], env, root / "server.log"):
         args = [
             sys.executable,

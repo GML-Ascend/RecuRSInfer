@@ -135,9 +135,13 @@ class Feedback:
             # Slot-gated coalescing: a prefill step costs ~200 ms whether it carries 0.1k or
             # 4k tokens, so admitting one request per freed slot wastes a stall.  Hold until
             # ``slots`` KV slots are free (free blocks measured against the same peak-growth
-            # model ``optimize`` uses) and then admit the whole batch in one step.  No age
-            # window: ``protected`` (age >= 24) still bounds the wait and ``gain`` prices the
-            # idle decode slots.
+            # model ``optimize`` uses) and then admit the whole batch in one step.  The age
+            # ceiling is the action's ``wait`` window in ticks: ``wait > 0`` bounds the hold
+            # (0.5-1 s of ticks), ``wait == 0`` removes the ceiling entirely, because the
+            # ``gain`` term already prices the decode slots left idle by waiting.  The legacy
+            # ``protected`` gate only applies to the age-window rule below.
+            aged = bool(age > 0 and max(s["ages"]) > age)
+            eligible = bool(a and a < pack and decode_only and not aged)
             free_slots = self.free_slots(s, out) if eligible else None
             if eligible:
                 delay = pure

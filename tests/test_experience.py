@@ -485,14 +485,66 @@ class SlotCoalescingTests(unittest.TestCase):
         self.assertIsNone(legacy["feedback"]["free_slots"])
         self.assertNotEqual(legacy["feedback"]["reason"], "slots")
 
-    def test_slot_gate_has_no_age_window_but_respects_protected(self):
-        from recursinfer.experience import SLOT3
+    def test_slot_gate_wait_is_the_age_ceiling_and_zero_removes_it(self):
+        from recursinfer.experience import FREE3, SLOT3
 
         old = self.model.decide(self.snap(5, ages=[20, 20, 20]), [0], 0, SLOT3)
         self.assertTrue(old["feedback"]["hold"])
-        starved = self.model.decide(self.snap(5, protected=True), [0], 0, SLOT3)
-        self.assertFalse(starved["feedback"]["hold"])
-        self.assertGreaterEqual(starved["plan"]["admit"], 1)
+        aged = self.model.decide(self.snap(5, ages=[30, 1, 1]), [0], 0, SLOT3)
+        self.assertFalse(aged["feedback"]["hold"])
+        self.assertGreaterEqual(aged["plan"]["admit"], 1)
+        # wait=0 closes the ceiling: even a long-waiting, "protected" head keeps coalescing.
+        free = self.model.decide(self.snap(5, ages=[300, 1, 1], protected=True), [0], 0, FREE3)
+        self.assertTrue(free["feedback"]["hold"])
+        self.assertEqual(free["plan"]["admit"], 0)
+        self.assertLess(free["feedback"]["free_slots"], 3)
+
+    def test_drain_anchor_waits_for_every_decoder_to_finish(self):
+        from recursinfer.experience import BIG_DRAIN, DRAIN
+
+        # 3 decoders left: a=4 would be admitted by optimize but pack=10 keeps the gate open.
+        three = self.model.decide(self.snap(3), [0], 0, DRAIN)
+        self.assertTrue(three["feedback"]["hold"])
+        self.assertEqual(three["plan"]["admit"], 0)
+        # No live request left: the gate cannot fire and optimize refills the KV limit.
+        idle = self.model.decide(self.snap(0), [0], 0, DRAIN)
+        self.assertFalse(idle["feedback"]["hold"])
+        self.assertGreaterEqual(idle["plan"]["admit"], 3)
+        self.assertEqual(BIG_DRAIN["budget"], 8192)
+
+    def test_free_anchor_panels_and_budget_domain(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE2,
+            BIG_FREE3,
+            BIG_SLOT3,
+            OUTPUTS,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+            more = [START] * 4 + [BIG_FREE3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE2)
+            more += [BIG_FREE2] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_SLOT3)
+        for action in (BIG_FREE3, BIG_FREE2, BIG_DRAIN, BIG_SLOT3):
+            engine_policy(action)
+        self.assertEqual(BIG_FREE3["slots"], 3)
+        self.assertEqual(BIG_FREE2["slots"], 2)
+        self.assertEqual(BIG_DRAIN["slots"], 8)
+        self.assertEqual((BIG_DRAIN["pack"], BIG_DRAIN["wait"]), (10, 0))
 
     def test_slot_anchor_panels_and_budget_domain(self):
         import os

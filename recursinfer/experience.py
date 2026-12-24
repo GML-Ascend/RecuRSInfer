@@ -23,7 +23,7 @@ GRID = dict(
     # hold admission until ``slots`` KV slots are free so one fixed-cost prefill step can
     # admit a whole batch (see Feedback.decide).  It is an optional action key so action
     # dicts recorded before it existed stay valid.
-    slots=(0, 2, 3),
+    slots=(0, 2, 3, 8),
 )
 START = dict(
     pack=4, wait=12, reserve=192, rank="fifo", seqs=16, budget=4096, watermark=0.0, coalesce=True
@@ -33,13 +33,24 @@ START = dict(
 # soon as the KV forecast allows.  Separating it from START lets a bursty, SLO-mixed trace
 # learn whether coalescing releases or eager refill is worth more.
 EAGER = dict(START, pack=1, wait=0)
-# Slot-gated coalescing anchor: wait until 3 KV slots are free (no age window) and admit
-# the batch in one prefill step.  ``wait`` only stays at START's value as a required key.
+# Slot-gated coalescing anchor: wait until 3 KV slots are free and admit the batch in one
+# prefill step.  ``wait`` is the age ceiling in ticks for the slot rule; 22 keeps round 3's
+# behaviour (0.5-1 s of ticks), 0 removes the ceiling (``gain`` already prices the idle
+# decode slots) so a burst waits for k free KV slots however long that takes.
 SLOT3 = dict(START, slots=3, wait=22)
+FREE2 = dict(START, slots=2, wait=0)
+FREE3 = dict(START, slots=3, wait=0)
+# Drain anchor: the gate (8 slots) cannot open while any decoder is running, and pack=10
+# keeps ``admit < pack`` true when only 1-3 decoders remain, so the queue waits for every
+# decoder to finish and then refills the engine to the KV limit in one prefill step.
+DRAIN = dict(START, slots=8, wait=0, pack=10)
 # 8192-token step budget (serve.sh must run with MAX_NUM_BATCHED_TOKENS=8192): with ~1.1k
 # token prompts a 4096 budget admits at most 3 per prefill step, 8192 admits 7 at once.
 BIG = dict(START, budget=8192)
 BIG_SLOT3 = dict(SLOT3, budget=8192)
+BIG_FREE2 = dict(FREE2, budget=8192)
+BIG_FREE3 = dict(FREE3, budget=8192)
+BIG_DRAIN = dict(DRAIN, budget=8192)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
@@ -168,7 +179,10 @@ def panel(tried):
     (``GRID["pack"]``, ``GRID["wait"]``) to the posterior, so aging and coalescing become
     searchable instead of being pinned to START's (4, 12).  ``RSI_PANEL_SLOT=1`` first spends
     panels on the slot-gated coalescing anchor ``SLOT3`` (wait for 3 free KV slots), the
-    ``BIG`` 8192-token budget anchor and their combination ``BIG_SLOT3``.  Gated so bundled
+    ``BIG`` 8192-token budget anchor and their combination ``BIG_SLOT3``.  ``RSI_PANEL_FREE=1``
+    spends panels on the ceiling-free slot anchors: ``BIG_FREE3`` (k=3, wait=0),
+    ``BIG_FREE2`` (k=2, wait=0), ``BIG_DRAIN`` (wait for every decoder to finish) and the
+    round 3 lock ``BIG_SLOT3`` as the regression anchor.  Gated so bundled
     history replays.
     """
     budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
@@ -177,6 +191,10 @@ def panel(tried):
         return [EAGER]
     if os.environ.get("RSI_PANEL_SLOT") == "1":
         for anchor in (SLOT3, BIG, BIG_SLOT3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1":
+        for anchor in (BIG_FREE3, BIG_FREE2, BIG_DRAIN, BIG_SLOT3):
             if anchor not in tried:
                 return [anchor]
     packs = GRID["pack"] if eager else (4, 7, 10)
