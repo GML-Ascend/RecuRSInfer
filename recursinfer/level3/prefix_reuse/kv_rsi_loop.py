@@ -16,7 +16,7 @@ from ...level2.kv.telemetry import kv_context_features
 from ...records import check
 
 
-def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_speculative=True):
+def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_speculative=True, cache_root_base=None):
     """Translate a KVPolicy into vLLM CLI flags and L2-KV environment variables.
 
     Fails fast via L1-KV `validate_shared_checkpoint_prereqs` if sub-block shared
@@ -32,7 +32,13 @@ def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_specula
                 "Q4_CLOSED_LOOP": "0",
                 "Q4_DYNAMIC_WATERMARK": "0",
                 "Q4_FULL_PROMPT_GUARD": "0",
+                **(
+                    {"VLLM_CACHE_ROOT": f"{cache_root_base}/prefix_off"}
+                    if cache_root_base
+                    else {}
+                ),
             },
+            "cache_key": "prefix_off",
         }
 
     if policy.enable_subblock_checkpoint:
@@ -58,7 +64,10 @@ def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_specula
         "Q4_GATE_LOW_HITS": str(policy.low_hits),
         "RSI_DP_ROUTE_SLACK": str(policy.dp_route_slack),
     }
-    return {"cli_args": cli_args, "env": env}
+    cache_key = "subblock_on" if policy.enable_subblock_checkpoint else "native_apc"
+    if cache_root_base:
+        env["VLLM_CACHE_ROOT"] = f"{cache_root_base}/{cache_key}"
+    return {"cli_args": cli_args, "env": env, "cache_key": cache_key}
 
 
 class KVRSILoop:

@@ -9,9 +9,9 @@ from recursinfer.level3.prefix_reuse.kv_rsi_loop import KVRSILoop, policy_to_lau
 
 class TestL301KVRsiLoop(unittest.TestCase):
     def _agent_batch(self):
-        # 8 multi-turn requests sharing a 768-token sub-block prefix (< 1152)
-        shared = list(range(1, 769))
-        return [shared + [10000 + i * 100 + j for j in range(180)] for i in range(8)]
+        # 8 multi-turn requests sharing a 1024-token sub-block prefix (< 1152) with avg_prompt=1280 (>= 1152)
+        shared = list(range(1, 1025))
+        return [shared + [10000 + i * 300 + j for j in range(256)] for i in range(8)]
 
     def test_launch_config_enforces_mtp_prereq(self):
         pol = KVPolicy(enable_prefix_mode=True, enable_subblock_checkpoint=True)
@@ -54,6 +54,16 @@ class TestL301KVRsiLoop(unittest.TestCase):
             self.assertEqual(len(reloaded.records), 3)
             self.assertEqual(reloaded.incumbent["score"], res["incumbent"]["score"])
 
+
+
+    def test_launch_config_isolates_aot_cache_per_subblock_mode(self):
+        p_apc = KVPolicy(enable_prefix_mode=True, enable_subblock_checkpoint=False)
+        p_sub = KVPolicy(enable_prefix_mode=True, enable_subblock_checkpoint=True)
+        c_apc = policy_to_launch_config(p_apc, has_speculative=True, cache_root_base="/tmp/vllm_cache")
+        c_sub = policy_to_launch_config(p_sub, has_speculative=True, cache_root_base="/tmp/vllm_cache")
+        self.assertNotEqual(c_apc["cache_key"], c_sub["cache_key"])
+        self.assertEqual(c_apc["env"]["VLLM_CACHE_ROOT"], "/tmp/vllm_cache/native_apc")
+        self.assertEqual(c_sub["env"]["VLLM_CACHE_ROOT"], "/tmp/vllm_cache/subblock_on")
 
 if __name__ == "__main__":
     unittest.main()

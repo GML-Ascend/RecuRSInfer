@@ -24,3 +24,12 @@ class PrefixCalibrationTests(TestCase):
         self.assertTrue(cfg["enable_subblock_checkpoint"])
         self.assertTrue(cfg["enable_dp_prefix_route"])
         self.assertEqual((cfg["instant_min"], cfg["low_min"], cfg["low_hits"]), (768, 512, 3))
+
+    def test_sub1k_single_replica_disables_subblock_checkpoint(self):
+        # Matches Qwen4-35B-A3B TP=2 Sub-1K + MTP=3 empirical boundary (avg=896 < 1152, dp_size=1)
+        sys_prompt = list(range(1000, 1768))
+        seqs = [sys_prompt + list(range(5000 + t * 200, 5000 + t * 200 + 128)) for t in range(4)]
+        cfg = calibrate_prefix_policy(seqs, block_size=1152, match_unit=128, dp_size=1)
+        self.assertTrue(cfg["enable_prefix_mode"])
+        self.assertFalse(cfg["enable_subblock_checkpoint"])
+        self.assertFalse(cfg["adaptive_gate"])

@@ -81,3 +81,16 @@ Paired 192-request verifiable Sub-1K Agent replay (`avg_prompt=892`, `max_prompt
 1. **MTP Prerequisite Confirmed**: Enabling MTP=3 activates sub-block shared checkpoints on TP=2, lifting Sub-1K hit rate from **`0.00%` → `72.35%`** with zero accuracy drop (`191/192`), zero preemptions, and zero KV leak (`0.0%`).
 2. **Hit Rate != End-to-End Win on Short Prompts**: Below the native 1,152-token block boundary on TP=2, the per-step sub-block checkpoint / CoW overhead (`TPOT P50 +10.9%`) outweighs the ~650-token prefill savings. `KVExperienceBank.adopt_if_better()` correctly rejected adoption (`S=0.8574 < 1.0`), demonstrating why end-to-end RSI scoring is essential over hit-rate heuristics.
 3. **End-to-End KV-RSI Loop**: `recursinfer/level3/prefix_reuse/kv_rsi_loop.py` (`KVRSILoop`) now unifies `L1-KV` (`validate_shared_checkpoint_prereqs`), `L2-KV` (`calibrate_prefix_policy`, `candidate_kv_policies`, `KVExperienceBank`), and persistent JSON state into one runnable multi-round RSI loop.
+
+### 8. Live Autonomous `KVRSILoop` Search on Qwen4-35B-A3B TP=2 + MTP=3 (2026-12-24)
+
+End-to-end live hardware execution of `KVRSILoop` (`NPU 2 Dies 4,5`, `ENABLE_MTP=1`, 192 verifiable multi-turn Agent requests, `avg_prompt=2,532.5`, `max_accuracy_drop=2`):
+
+| Stage | Policy | `cache_hit_pct` | `sub1k_hot_hit_pct` | `tok_s` | `goodput` | `TTFT P50` | `TTFT P95` | `TPOT P50` | `correct` | `S` | `KVRSILoop` Decision |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Baseline (`r0`) | `native` + `MTP=3` | `0.00%` | `0.00%` | `128.12` | `3.946` | `1,320.6 ms` | `1,766.1 ms` | `82.29 ms` | `189/192` | `1.0000` | Reference |
+| Round 1 (`r1`) | `native_apc` + `dynamic` | `72.97%` | `70.24%` | `127.88` | `3.732` | `963.6 ms` | `4,263.1 ms` | `76.07 ms` | `186/192` | `0.0000` | Rejected (`risk=1.0`, acc drop `-3`) |
+| **Round 2 (`r2`)** | **`L1+L2 KV-128` + `dynamic`** | **`86.66%`** | **`93.66%`** | **`144.23` (`+12.6%`)** | **`4.420` (`+12.0%`)** | **`1,144.7 ms` (`-13.3%`)** | **`2,056.4 ms` (`-51.8%` vs APC)** | **`71.70 ms` (`-12.9%`)** | **`188/192`** | **`1.0127`** | **Auto-Adopted Incumbent** |
+
+**Engineering Finding (now codified in `policy_to_launch_config`)**:
+- Switching between `enable_subblock_checkpoint=False` (`native_apc`) and `enable_subblock_checkpoint=True` (`subblock_on`) on the same `VLLM_CACHE_ROOT` triggers a `torch_npu` `npu_fx_compiler` AOT compile cache signature collision (`ValueError: too many values to unpack (expected 21)`). `policy_to_launch_config(..., cache_root_base=...)` now emits distinct `cache_key` / `VLLM_CACHE_ROOT` paths per mode so multi-round RSI sweeps never collide.

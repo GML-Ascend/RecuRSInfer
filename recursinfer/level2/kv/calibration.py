@@ -54,12 +54,26 @@ def estimate_batch_prefix_overlap(token_sequences, match_unit=128):
     }
 
 
-def calibrate_prefix_policy(token_sequences, block_size=1152, match_unit=128, dp_size=1):
+def calibrate_prefix_policy(
+    token_sequences,
+    block_size=1152,
+    match_unit=128,
+    dp_size=1,
+    min_subblock_avg_prompt=None,
+):
     """Automatically recommend L1/L2-KV prefix settings from a sample workload batch."""
     check(type(block_size) is int and block_size > 0 and block_size % match_unit == 0, "block_size")
     stats = estimate_batch_prefix_overlap(token_sequences, match_unit=match_unit)
     enable = should_enable_prefix_mode(stats["avg_prompt_tokens"], stats["estimated_hit_ratio"])
-    has_subblock = stats["subblock_hit_count"] > 0
+    # Verified on Qwen4-35B-A3B TP=2 (MTP=3, avg_prompt=892 < 1152): even at 72.35% sub-block hit,
+    # per-step checkpoint/CoW overhead (TPOT +10.9%) outweighs ~650-tok prefill savings (S=0.8574).
+    # For dp_size=1 require avg_prompt >= block_size; for dp_size>1 DP routing lowers the break-even.
+    subblock_floor = (
+        int(min_subblock_avg_prompt)
+        if min_subblock_avg_prompt is not None
+        else (block_size if dp_size == 1 else int(block_size * 0.75))
+    )
+    has_subblock = stats["subblock_hit_count"] > 0 and stats["avg_prompt_tokens"] >= subblock_floor
 
     # Choose instant_min & low_min relative to native block_size (Qwen4=1152 -> 768/512; GLM=2176 -> 1536/1024).
     instant_min = 768 if block_size <= 1152 else 1536
