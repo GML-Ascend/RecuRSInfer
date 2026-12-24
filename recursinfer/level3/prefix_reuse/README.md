@@ -66,3 +66,18 @@
   3. `agent_k2_host_det`（原生 APC + `HCCL_MODE=HOST`）：`142.08 tok/s` / `goodput 4.356` / `S(tol2)=1.2926`（与 K1、`agent_l1_l2_kv` 同为 `188/192`，证伪 128 块内插件引入精度差异，且 HOST 模式额外损 `-2.6%` 吞吐）；
   4. `agent_native`（基线）：`102.45 tok/s` / `goodput 3.172` / `S=1.0000`。
 - **Sub-1K（`< 1,152`）无 MTP 前置条件与 `KVExperienceBank` 自动防退化验收（2026-12-24，Qwen4-35B-A3B TP=2）**：在不开启 MTP 推测解码的 TP=2 上回放 192 条 `< 1,152` 多轮 Agent（`max_prompt=1,102`），`--enable-mamba-shared-prefix-checkpoint` 静默不生效（`0.0%` 命中，`213.63` vs `216.72 tok/s`，`S=0.9356 < 1.0`）；`KVExperienceBank.adopt_if_better()` 自动拒绝替换并保留 incumbent，同时在 `L1-KV` 新增启动前置校验 `validate_shared_checkpoint_prereqs(..., has_speculative=True)` 防止静默失效。
+
+### 7. Sub-1K (`< 1,152`) MTP=3 Prerequisite & Cost-Benefit Boundary (Qwen4-35B-A3B TP=2, 2026-12-24)
+
+Paired 192-request verifiable Sub-1K Agent replay (`avg_prompt=892`, `max_prompt=1,102`, `NPU 2 Dies 4,5`, `ENABLE_MTP=1`, `num_speculative_tokens=3`):
+
+| Arm | MTP | `cache_hit_pct` | `tok_s` | `goodput` | `TTFT P50` | `TPOT P50` | `correct` | `preemptions` | `S` vs APC | `KVExperienceBank` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `sub1k_l1_l2_kv128` (no MTP) | off | `0.00%` | `213.63` | `6.643` | `781.9 ms` | `46.5 ms` | `191/192` | `0` | `0.9356` | Rejected |
+| `sub1k_mtp_native_apc` | 3 | `0.00%` | **`192.84`** | **`5.997`** | **`917.1 ms`** | **`56.98 ms`** | `191/192` | `0` | `1.0000` | **Incumbent** |
+| `sub1k_mtp_l1_l2_kv128` | 3 | **`72.35%`** (`123,904/171,264`) | `171.71` (`-11.0%`) | `5.340` (`-11.0%`) | `1,111.6 ms` (`+21.2%`) | `63.20 ms` (`+10.9%`) | `191/192` | `0` | `0.8574` | **Auto-Rejected** |
+
+**Key Takeaways (now codified in `L1-KV` + `L2-KV` + `L3-01` `KVRSILoop`)**:
+1. **MTP Prerequisite Confirmed**: Enabling MTP=3 activates sub-block shared checkpoints on TP=2, lifting Sub-1K hit rate from **`0.00%` → `72.35%`** with zero accuracy drop (`191/192`), zero preemptions, and zero KV leak (`0.0%`).
+2. **Hit Rate != End-to-End Win on Short Prompts**: Below the native 1,152-token block boundary on TP=2, the per-step sub-block checkpoint / CoW overhead (`TPOT P50 +10.9%`) outweighs the ~650-token prefill savings. `KVExperienceBank.adopt_if_better()` correctly rejected adoption (`S=0.8574 < 1.0`), demonstrating why end-to-end RSI scoring is essential over hit-rate heuristics.
+3. **End-to-End KV-RSI Loop**: `recursinfer/level3/prefix_reuse/kv_rsi_loop.py` (`KVRSILoop`) now unifies `L1-KV` (`validate_shared_checkpoint_prereqs`), `L2-KV` (`calibrate_prefix_policy`, `candidate_kv_policies`, `KVExperienceBank`), and persistent JSON state into one runnable multi-round RSI loop.
