@@ -860,6 +860,117 @@ class SlotCoalescingTests(unittest.TestCase):
         with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
             self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
 
+    def test_wisp_lst_urgency_threshold_and_panels(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE2,
+            BIG_FREE3,
+            GRID,
+            OUTPUTS,
+            SLACK3,
+            START,
+            URG2,
+            URG2T,
+            URG3,
+            URG3T,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        # Same mix as the 4F slack test: two bulk prompts (9000 ms SLO) + one short prompt
+        # (tag 11, 100 < 300 tokens -> 3000 ms SLO) arriving at t=0.
+        pending = [
+            [1100, 0, 128, 1100, 0, 9],
+            [1100, 0, 128, 1100, 0, 10],
+            [100, 0, 64, 100, 0, 11],
+        ]
+        seen = [0] * 12
+        for action in (URG3, URG2, URG3T, URG2T):
+            engine_policy(action)
+        self.assertEqual(GRID["slack_due"], (0, 275, 500))
+        self.assertEqual((URG3["slots"], URG3["slack_due"], URG3["budget"]), (3, 500, 8192))
+        self.assertEqual((URG2["slots"], URG2["slack_due"]), (2, 500))
+        self.assertEqual((URG3T["slots"], URG3T["slack_due"]), (3, 275))
+        self.assertEqual((URG2T["slots"], URG2T["slack_due"]), (2, 275))
+        self.assertNotIn("slack", URG3)
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, slack_due=1500))
+        # t=0: the short prompt has 3000 ms of TTFT budget -> nobody is due, the k=3 gate holds.
+        calm = self.model.decide(self.snap(5, pending=pending), seen, 0, URG3)
+        self.assertFalse(calm["feedback"]["due"])
+        self.assertTrue(calm["feedback"]["hold"])
+        self.assertEqual(calm["feedback"]["due_ms"], 500)
+        # t=2.0 s (1000 ms budget left): 4F's 1500 ms SLACK3 already releases the prompt, the
+        # WISP guards (500 / 275 ms) do not -> the slot gate still holds.
+        early = self.model.decide(self.snap(5, pending=pending), seen, 2_000_000_000, SLACK3)
+        self.assertTrue(early["feedback"]["due"])
+        self.assertFalse(early["feedback"]["hold"])
+        for action in (URG3, URG3T):
+            held = self.model.decide(self.snap(5, pending=pending), seen, 2_000_000_000, action)
+            self.assertFalse(held["feedback"]["due"])
+            self.assertTrue(held["feedback"]["hold"])
+            self.assertEqual(held["plan"]["admit"], 0)
+        # t=2.6 s (400 ms left): the 500 ms guard fires -> hold off, EDF order puts the short
+        # prompt first; the 275 ms guard still waits.
+        fire = self.model.decide(self.snap(5, pending=pending), seen, 2_600_000_000, URG3)
+        self.assertTrue(fire["feedback"]["due"])
+        self.assertFalse(fire["feedback"]["hold"])
+        self.assertEqual(fire["order"][0], 2)
+        self.assertGreaterEqual(fire["plan"]["admit"], 1)
+        tight = self.model.decide(self.snap(5, pending=pending), seen, 2_600_000_000, URG3T)
+        self.assertFalse(tight["feedback"]["due"])
+        self.assertTrue(tight["feedback"]["hold"])
+        # t=2.75 s (250 ms left): the 275 ms guard fires too.
+        last = self.model.decide(self.snap(5, pending=pending), seen, 2_750_000_000, URG3T)
+        self.assertTrue(last["feedback"]["due"])
+        self.assertFalse(last["feedback"]["hold"])
+        self.assertEqual(last["order"][0], 2)
+        # k=2 gate at 6 decoders (one free slot < 2): same threshold behaviour per guard.
+        calm2 = self.model.decide(self.snap(6, pending=pending), seen, 0, URG2)
+        self.assertFalse(calm2["feedback"]["due"])
+        self.assertTrue(calm2["feedback"]["hold"])
+        self.assertEqual(calm2["feedback"]["free_slots"], 1)
+        fire2 = self.model.decide(self.snap(6, pending=pending), seen, 2_600_000_000, URG2)
+        self.assertTrue(fire2["feedback"]["due"])
+        self.assertFalse(fire2["feedback"]["hold"])
+        calm2t = self.model.decide(self.snap(6, pending=pending), seen, 2_600_000_000, URG2T)
+        self.assertFalse(calm2t["feedback"]["due"])
+        self.assertTrue(calm2t["feedback"]["hold"])
+        # Regression: without slack_due / slack the action is plain BIG_FREE3 / BIG_FREE2.
+        plain = self.model.decide(self.snap(5, pending=pending), seen, 2_000_000_000, BIG_FREE3)
+        self.assertFalse(plain["feedback"]["due"])
+        self.assertEqual(plain["feedback"]["due_ms"], 0)
+        plain2 = self.model.decide(self.snap(6), [0], 0, BIG_FREE2)
+        self.assertEqual(plain2["feedback"]["reason"], "slots")
+        self.assertTrue(plain2["feedback"]["hold"])
+        # Panels: URG -> 500 ms guards; URGT -> 275 ms guards; both fall back to DRAIN/FREE3.
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_URG": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], URG3)
+            more = [START] * 4 + [URG3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], URG2)
+            more += [URG2] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_URGT": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], URG3T)
+            more = [START] * 4 + [URG3T] * 4
+            self.assertEqual(suggest([record], x, more)["action"], URG2T)
+            more += [URG2T] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        # Without the new flags the FREE panel order is unchanged (BIG_FREE3 first).
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+
     def test_slot_anchor_panels_and_budget_domain(self):
         import os
         from unittest.mock import patch

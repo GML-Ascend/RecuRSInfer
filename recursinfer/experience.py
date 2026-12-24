@@ -33,6 +33,10 @@ GRID = dict(
     # Deadline slack (ms) for the urgency rule in Feedback.decide: 0 disables it.  Optional
     # like ``slots`` so actions recorded before it existed stay valid.
     slack=(0, 1500),
+    # Tight critical threshold (ms) for the same urgency rule (WISP latest-start-time): when
+    # positive it replaces ``slack``, so a prompt becomes due only at deadline - guard instead
+    # of 1.5 s early.  0 keeps the legacy ``slack`` threshold.  Optional like ``slack``.
+    slack_due=(0, 275, 500),
     # Drain-tail look-ahead (remaining output tokens of the slowest live decoder at which the
     # drain gate may open early; 0 disables it).  Optional like ``slots``.
     lookahead=(0, 8, 24),
@@ -106,12 +110,23 @@ FREE5 = dict(START, slots=5, wait=0)
 BIG_FREE5 = dict(FREE5, budget=8192)
 SAFE3 = dict(BIG_FREE3, kv_reserve=6)
 SAFE4 = dict(BIG_FREE4, kv_reserve=6)
+# Round 4R: WISP-style latest-start-time urgency.  Round 4F's SLACK3 marks a prompt due as
+# soon as its remaining TTFT budget drops below 1500 ms, which admits it up to 1.5 s early and
+# breaks the k-slot batching (its panel score stayed at 1.03-1.05 vs BIG_FREE3 1.1702).  WISP
+# marks a request critical only at its latest start time LST = deadline - guard, where the
+# guard is one prefill step (275 ms) or half a decode wave (500 ms): only then does it jump
+# the queue (EDF) and switch the hold off.  ``URG3`` / ``URG2`` keep the k=3 / k=2 gates with
+# the 500 ms guard; ``URG3T`` / ``URG2T`` use the tighter 275 ms guard.
+URG3 = dict(BIG_FREE3, slack_due=500)
+URG2 = dict(BIG_FREE2, slack_due=500)
+URG3T = dict(BIG_FREE3, slack_due=275)
+URG2T = dict(BIG_FREE2, slack_due=275)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
 
 def engine_policy(a):
-    required = GRID.keys() - {"slots", "slack", "lookahead", "kv_reserve"}
+    required = GRID.keys() - {"slots", "slack", "slack_due", "lookahead", "kv_reserve"}
     check(
         required <= a.keys() <= GRID.keys() | {"coalesce"}
         and ("coalesce" not in a or a["coalesce"] is True)
@@ -254,7 +269,11 @@ def panel(tried):
     ``BIG_DRAIN`` and ``BIG_FREE3``.  ``RSI_PANEL_K5=1`` (with FREE) fills the k=5 slot-gate
     gap with ``BIG_FREE5``, ``BIG_FREE4``, ``BIG_DRAIN`` and ``BIG_FREE3``.  ``RSI_PANEL_KV=1``
     (with FREE) spends the panels on the KV block-reserve anchors ``SAFE4`` / ``SAFE3``
-    (``kv_reserve=6`` blocks of extra headroom at k=4 / k=3), ``BIG_DRAIN`` and ``BIG_FREE3``.  Gated so bundled
+    (``kv_reserve=6`` blocks of extra headroom at k=4 / k=3), ``BIG_DRAIN`` and ``BIG_FREE3``.  ``RSI_PANEL_URG=1``
+    (with FREE) spends them on the WISP latest-start-time anchors ``URG3`` / ``URG2`` (k=3 / k=2
+    slot gates + tight ``slack_due=500`` ms critical threshold), ``BIG_DRAIN`` and
+    ``BIG_FREE3``; ``RSI_PANEL_URGT=1`` (with FREE) swaps the two URG anchors for the 275 ms
+    guard variants ``URG3T`` / ``URG2T``.  Gated so bundled
     history replays.
     """
     if os.environ.get("RSI_PANEL_DRAIN") == "1":
@@ -293,6 +312,14 @@ def panel(tried):
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_KV") == "1":
         for anchor in (SAFE4, SAFE3, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_URG") == "1":
+        for anchor in (URG3, URG2, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_URGT") == "1":
+        for anchor in (URG3T, URG2T, BIG_DRAIN, BIG_FREE3):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":

@@ -19,6 +19,11 @@ AGE = 22
 # prompts of the burst are admitted just before their 3000 ms deadline instead of starving
 # behind FIFO (round 4D: 5 of 8 shorts per wave missed the SLO).  Bulk prompts keep the
 # lenient 9000 ms budget and stay behind the slot gate.
+# ``slack_due`` is the tighter WISP-style latest-start-time threshold: when it is positive it
+# replaces ``slack`` as that threshold, so a prompt is only marked critical at
+# LST = deadline - guard (guard = one prefill step or half a decode wave) instead of 1.5 s
+# early, which keeps the k-slot batching intact until the prompt would really miss its SLO.
+# A zero / absent ``slack_due`` keeps the legacy ``slack`` behaviour.
 SHORT_PROMPT = 300
 SLO_TTFT_MS = (3000, 9000)
 
@@ -104,10 +109,11 @@ class Feedback:
     def decide(self, s, seen, now, candidate=None, watermark=0):
         pure, mixed = self.costs()
         pack, age, priority = 5, AGE, None
+        due_ms = 0
         if candidate is not None:
             pack, age = candidate["pack"], candidate["wait"]
             s = dict(s, cap=max(0, s["cap"] - watermark))
-            slack = int(candidate.get("slack", 0))
+            due_ms = int(candidate.get("slack_due", 0)) or int(candidate.get("slack", 0))
 
             def deadline(j):
                 row = s["pending"][j]
@@ -116,11 +122,11 @@ class Feedback:
                 return start + SLO_TTFT_MS[0 if row[3] < SHORT_PROMPT else 1] * 1_000_000
 
             def due(j):
-                return slack > 0 and deadline(j) - now <= slack * 1_000_000
+                return due_ms > 0 and deadline(j) - now <= due_ms * 1_000_000
 
             def priority():
                 order = queue_order(s, candidate["rank"])
-                if slack <= 0:
+                if due_ms <= 0:
                     return order
                 urgent = sorted((j for j in order if due(j)), key=deadline)
                 return urgent + [j for j in order if j not in urgent]
@@ -145,9 +151,7 @@ class Feedback:
         plan = out["plan"]
         n = len(s["live"])
         q = len(s["pending"])
-        due_now = bool(
-            candidate is not None and int(candidate.get("slack", 0)) > 0 and any(due(j) for j in range(q))
-        )
+        due_now = bool(candidate is not None and due_ms > 0 and any(due(j) for j in range(q)))
         a = plan["admit"] if plan else 0
         delay = None
         gain = None
@@ -244,6 +248,7 @@ class Feedback:
             free_slots=free_slots,
             tail=tail,
             due=due_now,
+            due_ms=due_ms,
         )
         return out
 
