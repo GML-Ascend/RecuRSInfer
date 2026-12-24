@@ -597,6 +597,26 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 - **可选 4K**：48 blocks + `RSI_PANEL_DRAIN=1`（不设 `KV_BLOCKS`），预期 neg（4D 面板里 DRAIN@48 geo 1.0322），用于证明 DRAIN 需要 56 blocks。
 - **下一步候选（离线 replay 先验）**：`PREDICT` 锚点（PKAS/SATORU 式 KV 前瞻准入：`free_blocks − Σ剩余decode估算 ≥ 新批prompt blocks + 余量`）→ 目标追回 DRAIN 排空气泡的 2–5pp；详见 `E:\year_program\l1-dist-runs\paper-ideas-20261224.md`。
 
+### 8.19 Round 4I / 4J 真机：DRAIN@56 锚点确认 ×2（`runs/rsi-q4-mix-12` / `-13`，2026-12-24 19:46–20:14 CST）
+
+- **环境**：19:18 轮 6 次资源不足后，平台提示「镜像恢复中，正在跨区域恢复环境：Qwen4L1Dist」，恢复完成后 19:46 开机成功（新容器 IP `199.103.51.90`，`/workspace` 数据完好）。同步 `experience.py`（md5 `88fbcc1a…`）与 `tests/test_experience.py`（`769008e6…`），远端 `python -m unittest tests.test_experience tests.test_repository` → **38 tests OK**。实跑 `KV_BLOCKS=56 RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1`，其余同 4E（`--plans tp2 --rounds 20 --test-batches 8 --port 18901`），单轮约 13 min。
+- **4I（episode 12，`rsi-q4-mix-12`，19:48–20:01 CST）→ `passed=false`（诚实失败，`RSI_RC=2`）**
+  - 面板：`START` geo 1.0363（8 trial，valid-only，2 个 0）；`BIG_DRAIN` n=32 geo **1.2704**（min 0.948 max 1.646，0 preempt）→ locked `BIG_DRAIN`。
+  - native 156.06 tok/s（goodput 3.865，TTFT 3636.3，worst TPOT 82.3，mean 3392.4，preempt 14，achieved 168）→ train 158.88（goodput 3.841，TTFT 3574.6，worst TPOT 32.5，mean 3071.0，preempt 0，192/192，achieved 164）；cold 161.62，frozen 136.16。
+  - **speedup 1.0181（+1.81%），wins 5/8**，符号检验 p=0.363；逐批 +2.42% sd 11.38%（t-CI [−7.09, +11.93]，min −14.9%，max +21.4%）。gates：`tok_gain✗ goodput✗`（3.8409 < 3.8646，差 0.6%），其余 ✓，`adoption✗`。train vs cold −0.93%（t=−0.20）。
+- **4J（episode 13，`rsi-q4-mix-13`，20:02–20:14）→ `passed=true`（8/8 gates，`RSI_RC=0`）**
+  - 面板：`START` geo 0.9995；`BIG_DRAIN` n=32 geo **1.2859**（min 1.078 max 1.528）→ locked `BIG_DRAIN`。
+  - native 149.75 tok/s（goodput 3.664，TTFT 3742.8，worst TPOT 112.1，mean 3503.9，preempt 9，achieved 166）→ train 164.73（goodput 4.152，TTFT 3137.8，worst TPOT 32.9，mean 2836.1，preempt 0，192/192，achieved 171）；cold 165.73，frozen 128.34。
+  - **speedup 1.1001（+10.00%），wins 8/8**，p=0.0039；逐批 +10.06% sd 4.87%（CI [+5.99, +14.13]，t=5.85，min +1.88%）。train vs cold −0.60%（t=−1.71）。
+- **DRAIN@56 五轮合并（4E/4G/4H/4I/4J，40 批）**：逐批 **+7.76%** sd 7.45%（95% CI [+5.45, +10.07]），wins **36/40**；run 级 5 个均值 [+10.60, +6.33, +9.39, +2.42, +10.06] → 均值 **+7.76%** sd 3.41（t-CI [+3.52, +12.00]）；剔除 4I 的另 4 轮 32 批 +9.09%（CI [+7.15, +11.04]）31/32。**passed 通过率 3/5**（4E、4H、4J 通过；4G `no_preemption` 失败、4I `tok_gain+goodput` 失败）。
+- **口径与结论**：
+  1. 4I 与 4J 同一配置连续两轮：一轮 +10.00% 过 8 门，一轮 +1.81% 不过 → **run 间方差大**（run 级 sd≈3.4pp、批级 sd 5–11pp）。「+5% 门」在 56 blocks 单轮上不是稳过的：PR 必须给 5 轮全量与合并 CI，不能只报通过的轮次。
+  2. 4I 的失败点是 goodput（3.8409 vs 3.8646，差 0.024 req/s），同轮 tok/s 也只有 +1.81%：该轮 8 个测试批里 DRAIN 的排空气泡恰好撞上较重的批，而 native 基线（156.06）本身偏快。
+  3. 4J train（164.73）与 cold（165.73）差 −0.60%：再次印证 §8.17 结论——收益来自 `BIG_DRAIN` 锚点本身；RSI 的贡献是「确定性面板下稳定锁定它并通过全部门」。
+  4. 5 轮 native 自身 preempt 14/9/8/9/12（仅 4F 48 blocks native=0），口径说明见 §8.17。
+- **PR 表述建议**：主证据 = 4F（48 blocks 干净基线 +6.26%）+ 4J（56 blocks +10.00%）+ 4E/4H（+10.26% / +9.35%）；如实披露 4G（preempt 失败）与 4I（+1.81%，goodput 失败）；总账：6 个真机 run 判定 `passed` **4/6**（4E、4F、4H、4J），DRAIN@56 合并 40 批 **+7.76%（CI [+5.45, +10.07]）**。
+- **真机时间线（CST）**：19:46 开机（跨区域恢复后新容器 IP `199.103.51.90`）→ 19:48 4I → 20:01 完成 → 20:02 4J → 20:14 完成 → 20:24 关机确认「已关机」。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -613,7 +633,7 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **已达成 `passed=true` ×3 / 4 个真机 run**：4E（`KV_BLOCKS=56` + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**，均为 8/8 gates；4G（56 blocks，锁定 FREE4）**+6.25%** 但 1 次 preemption → `no_preemption=false`（§8.14–§8.16）。审计见 §8.17；**`RSI_PANEL_DRAIN=1` 锚点确认模式已就绪（§8.18，commit `4d3bbad`）** | 有卡先跑 4I/4J（DRAIN@56 ×2，样本 16→32 批）；可选 4K（DRAIN@48）；PR 描述与提交（push 403 需用户/有权限账号） |
+| ① | RSI 收益（最优先） | **6 个真机 run 判定 `passed` 4/6**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`（§8.14–§8.16、§8.19）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；审计见 §8.17 | 可提 PR（主证据 4F + 4J + 4E/4H，如实披露 4G/4I）；push 403 需用户/有权限账号；可选 4K（48 blocks+DRAIN）与 `PREDICT` 锚点（§8.18） |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
