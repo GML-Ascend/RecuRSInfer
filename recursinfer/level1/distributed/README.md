@@ -659,6 +659,20 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 - **预期与判据**：4L 若 PREDICT8/24 在 56 blocks 下 0 preempt 且 tok/s ≥ DRAIN 的 158–165 区间 → 新锚点有望把 DRAIN@56 的 +7.76% 再抬高 1–3pp（追回排空气泡）；若出现 preempt → tail 的 p50 太乐观，改 p90（`p90 remaining` 永远 ≥ p50，门更保守）。4M 若 k=6/7 0 preempt 且不劣于 DRAIN → 「最小安全 k」定稿；若 k=6/7 仍 preempt → 证明 56 blocks 下 k=8 是必要值，PR 里补上完整的 k 剂量-反应曲线（k=2/3/4 → preempt；k=6/7/8 → 待测/0 preempt）。
 - **论文雷达**：`paper-ideas-20261224.md` §四 新增 4 篇（SLOWeave 2609.07883 截止时间感知自适应 prefill chunk；Reservoir 2612.10091 累计 deadline + slack 储备 → SLACK 锚点升级为 laxity 排序；FlowPrefill 2602.16603 算子级 preempt + 事件驱动调度；Stint 2611.20106 preempt 变有效 → PR Related Work 论据）。
 
+### 8.22 复算工具 `pool.py`：多轮重复报告的合并统计与口径订正（2026-12-24 22:20，无卡轮）
+
+- **本轮（22:18 定时轮）无卡**：22:18–22:21 三次点「开机」均为「开机中 2%」→ 约 10 s 回落「已关机」+「资源不足」→ 只做本地工作（复算工具 + 单测 + 文档），未上机、容器保持已关机。
+- **动机**：单轮 rsi_bench 的增益噪声 ±2~3%，PR 的「≥ +5%」主张必须能跨轮独立复算；此前 DRAIN@56 五轮合并是手工在审计脚本里算的，口径未进代码。新增 `recursinfer.level1.distributed.pool`（纯标准库，无 numpy），读入同一配置的任意多份 `report.json`（全量或 trim 版），输出 run 级与批级合并统计 + 门通过数；门定义直接 `from .rsi_bench import gates`，与 verifier 同一口径。
+- **用法**：`python -m recursinfer.level1.distributed.pool report1.json report2.json ... [--json out.json] [--md out.md]`
+- **两个口径（重要，别混）**：
+  - **run 级 speedup** = 存储的 `comparisons.native.speedup − 1`（Σtok/Σsec 的 train/native 聚合比）；报 n、均值、sd、95% Student-t CI。
+  - **批级**（只有全量报告带 `batches` 时）：每轮 8 个配对批的 `train.tok_s/native.tok_s − 1` 合并；报胜批数、精确单侧符号检验 p；另报「逐 run 批均值」及其 t-CI（各批等权，数值等于批级合并均值）。
+- **本地复算（5 份 trim 报告：08=4E、10=4G、11=4H、12=4I、13=4J，DRAIN@56）**：
+  - run 级（存储聚合 speedup）：[+10.26, +6.25, +9.35, +1.81, +10.01] → 均值 **+7.54%**，sd 3.58%，t-CI **[+3.09%, +11.98%]**，passed **3/5**。
+  - **口径订正**：summary §7.9 里写的「run 级均值 [+10.60,+6.33,+9.39,+2.42,+10.06] → +7.76%（CI [+3.52,+12.00]）」其实是**逐 run 批均值**（各批等权），与批级合并 +7.76% 数值相同，不是存储聚合 speedup 的 run 级。两种口径均值都 ≥ +5%，但 95% CI 下界都 < +5%（+3.09% / +3.52%）→ PR 措辞只能写「五轮均值 +7.5~7.8%，95% CI 下界 +3.1~3.5pp，3/5 轮全门通过」，**不能写「稳定 ≥ +5%」**。
+  - 批级 +7.76%（sd 7.45%，CI [+5.45,+10.07]，36/40 批胜）需要全量报告，下轮有卡时在远端对 5 份完整 `report.json` 跑 `pool` 复核（独立于 `aud14.sh` 模板）。
+- **单测**：`tests/test_l1_dist_pool.py` 10 个（t 临界值表、describe、精确符号检验 8/8=1/256 与 6/8=37/256、五轮 run 级复现 +7.54%、批级合并与逐 run 批均值、聚合 vs 批均值两种口径可不同、缺/不等长 batches 忽略、CLI 读写）。`discover -s tests -q` → **133 tests OK (skipped=3)**。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -675,14 +689,14 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **7 个真机 run 判定 `passed` 4/7**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`；4K（48 blocks DRAIN 负对照）**−6.58%** → `tok_gain/goodput/mean/ttft=false`（§8.14–§8.20）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；48 blocks 干净基线（4K native 139.86 tok/s、0 preempt）；审计见 §8.17、§8.20 | 可提 PR（主证据 4F + 4J + 4E/4H，4K 作负对照与机制边界如实披露）；push 403 需用户/有权限账号；下一候选已代码就绪（§8.21）：4L `PREDICT@56`（`RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1`，episode 15）与 4M `k=6/7@56`（`RSI_PANEL_FREE=1 RSI_PANEL_K=1`，episode 16），有卡即跑 |
+| ① | RSI 收益（最优先） | **7 个真机 run 判定 `passed` 4/7**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`；4K（48 blocks DRAIN 负对照）**−6.58%** → `tok_gain/goodput/mean/ttft=false`（§8.14–§8.20）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；48 blocks 干净基线（4K native 139.86 tok/s、0 preempt）；审计见 §8.17、§8.20；`pool.py` 复算（§8.22）run 级（存储聚合 speedup）均值 **+7.54%**（sd 3.58%，t-CI [+3.09,+11.98]，3/5 通过），此前「+7.76%」为逐 run 批均值口径 | 可提 PR（主证据 4F + 4J + 4E/4H，4K 作负对照与机制边界如实披露）；push 403 需用户/有权限账号；下一候选已代码就绪（§8.21）：4L `PREDICT@56`（`RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1`，episode 15）与 4M `k=6/7@56`（`RSI_PANEL_FREE=1 RSI_PANEL_K=1`，episode 16），有卡即跑 |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
 | ⑤ | Qwen4 专家路由统计 / EPLB | 未做：只做代码探查（§8.10）；`--enable-eplb` 与 dp>1 的 phase 互斥 | 单卡 tp2 起 `--enable-eplb`，读 `expert_load_pass/window` 命中分布，失衡再上冗余专家 |
 | ⑥ | G3 HF 小样本 logits 对齐 | 不可做：transformers 无 `qwen4_moe` modeling（§8.10） | 拿 Qwen4 官方 modeling 或改用引擎内部 teacher-forcing logits 作参考 |
 | ⑦ | 多卡 / 多负载扩展 | 容器只有 1 卡（2 davinci）：4/8 卡、dp4-ep4、dp2-ep2+tp2、PD 分离**资源不可行**；长上下文 SLO 拐点未做 | 申请多卡环境后按 §8.8 的 `chunk_sweep` + `bench` 直接扫 |
-| ⑧ | 文档 / patch | 本节 + §8.6–§8.21 已补；37 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
+| ⑧ | 文档 / patch | 本节 + §8.6–§8.22 已补；38 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
 
 ### 10.1 把 RSI 收益做出来的三条最可能路径（按性价比）
 > **2026-12-24 round 3 已试路径 1 + 路径 2（§8.11）**：k-slot 规则生效（343 次 slots 判定 / 328 hold）但 KV `free_slots` 多数为 0–2，`protected` 兜底后仍回落 `optimize` → prefill 仍 14 步/wave；8192 进动作空间后锁定 `BIG_SLOT3`、相对上轮锁 +5.72%，但 native 同预算 137.19 tok/s 仍领先 → `train` −7.96%。下面三条保留原推算供对照；新候选见 §8.11 末尾。
