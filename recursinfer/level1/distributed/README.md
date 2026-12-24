@@ -617,6 +617,33 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 - **PR 表述建议**：主证据 = 4F（48 blocks 干净基线 +6.26%）+ 4J（56 blocks +10.00%）+ 4E/4H（+10.26% / +9.35%）；如实披露 4G（preempt 失败）与 4I（+1.81%，goodput 失败）；总账：6 个真机 run 判定 `passed` **4/6**（4E、4F、4H、4J），DRAIN@56 合并 40 批 **+7.76%（CI [+5.45, +10.07]）**。
 - **真机时间线（CST）**：19:46 开机（跨区域恢复后新容器 IP `199.103.51.90`）→ 19:48 4I → 20:01 完成 → 20:02 4J → 20:14 完成 → 20:24 关机确认「已关机」。
 
+### 8.20 Round 4K 真机：48 blocks + `RSI_PANEL_DRAIN=1` 负对照（`runs/rsi-q4-mix-14`，2026-12-24 20:24–20:38 CST）→ `passed=false`（−6.58%）
+
+- **目的**：「完美清单」第①项——48 blocks 下 native 0 preempt 的**干净基线** + `BIG_DRAIN` 在 48 blocks 的**负对照**（4D 面板里 DRAIN@48 geo 1.0322，预期 neg/弱；验证「DRAIN 增益只来自 56 blocks 超配」）。
+- **环境与命令**：20:18 定时轮开机成功（容器 IP `199.103.51.90`，`/workspace` 数据完好；远端 md5 `experience.py 88fbcc1a…`、`tests/test_experience.py 769008e6…` 一致，无需重新同步）。`launch_mix14.sh`（无 `KV_BLOCKS` 导出，即 48 blocks）：`RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1 python -u -m recursinfer.level1.distributed.rsi_bench --model /workspace/runs/migrate-q4-06/model --out /workspace/runs/rsi-q4-mix-14 --plans tp2 --episode 14 --rounds 20 --test-batches 8 --port 18901`，12:24:25 UTC 启动（`LAUNCHED_MIX14`），约 14 min 完成。
+- **判定**：`passed=false`（`RSI_RC=2`，`adoption=false`）。gates：`tok_gain✗ goodput✗ mean_ms✗ ttft_ms✗ worst_tpot_ms✓ correct✓ no_preemption✓ adoption✗`。
+- **面板**：`START` n=8 geo **0.9937**（min 0.889 max 1.045，0 个 0，0 preempt flag）；`BIG_DRAIN` n=32 geo **0.9652**（min 0.745 max 1.117，0 个 0，0 preempt flag）→ 锁 `BIG_DRAIN`（`{"pack":10,"wait":0,"reserve":192,"rank":"fifo","seqs":16,"budget":8192,"slots":8,"coalesce":true,"watermark":0.0}`）。
+- **各臂（test 8 批，均 192/192 correct、preempt 0）**：
+
+| 臂 | tok/s | goodput | TTFT p95 (ms) | mean (ms) | worst TPOT (ms) | achieved |
+|---|---|---|---|---|---|---|
+| native | **139.86** | **3.278** | **4274.0** | **3529.5** | 62.4 | 159 |
+| frozen | 123.50 | 2.985 | 4864.6 | 3927.2 | 98.5 | 164 |
+| cold | 130.32 | 2.805 | 5511.8 | 3843.5 | 27.0 | 146 |
+| train | 130.66 | 2.812 | 5345.9 | 3824.0 | 27.3 | 146 |
+
+- **对比**：train vs native speedup **0.9342（−6.58%）**，wins **0/8**；逐批 −6.56% sd 2.78%（t=−6.67，min −9.33% max −0.46%），8 批无一胜。train vs frozen +5.80%（7/8，p=0.0352，`goodput/latency` 仍不过）；train vs cold +0.26%（6/8，p=0.1445，stored `passes=true` 但只说明 RSI 锁定值与冷启一致）。
+- **逐批 tok/s**：native `[138.4, 141.7, 140.1, 140.8, 145.1, 142.5, 139.5, 131.5]`；train `[127.5, 132.8, 132.1, 130.1, 136.1, 129.2, 127.1, 130.9]`。
+- **逐批 TTFT p95 (ms)**：native `[4853, 4307, 4083, 3284, 4783, 4627, 4202, 4052]`；train `[6207, 5666, 5349, 4793, 4601, 5853, 5553, 4746]`（每批都更差，+11~28%）。
+- **审计（`aud14.sh` 独立复算）**：`batches`→`results` 逐位一致（tok 6784 / sec 51.922 → 130.657）；gates 复算 = stored；`locked.train == locked.cold`；8 批 train 与 3 个对照 `trace_hash`/`output_hash` 全等；trials 40 个，label 全部来自 train seeds（1001440–59，无 test 泄漏）。trim 报告 `E:\year_program\l1-dist-runs\rsi-q4-mix-14_report.json`（29900 B）。
+- **解读**：
+  1. **干净基线到手**：48 blocks 下 native = 139.86 tok/s、goodput 3.278、TTFT p95 4274、mean 3529.5、worst TPOT 62.4、**preempt 0**、achieved 159/192；与 4F（episode 9，原 `BIG_FREE3` 面板）的 native 134.93 / goodput 3.103 / TTFT 4488 / worst TPOT 65.2 / preempt 0 互洽（两轮 native 差 3.7%，属正常 run 间波动）。
+  2. **DRAIN 在 48 blocks 是负收益**：面板 geo 0.9652（4 个锚点里最差 min 0.745），实测 −6.58%、8/8 批输。原因：48 blocks 时容量足够、native 已 0 preempt，DRAIN 的「排空/等 decode」只会把并发从 7 降到 6–7 并抬高 TTFT，换不到任何并发增益；而 56 blocks 下 native 自身 preempt 8–14、DRAIN 面板 geo 1.27–1.29。
+  3. **机制闭环**：DRAIN 的收益 = 「在 KV 超配（`KV_BLOCKS=56` > 稳态 48）时，用准入等待消除 preemption，把多出的 8 blocks 转成有效的第 8 条并发」；48 blocks 负对照证明增益不是测量伪影，也说明 `KV_BLOCKS=56` 是 DRAIN 生效的必要条件。
+  4. **真机 run 总账更新**：7 个判定 run，`passed` **4/7**（4E +10.26%、4F +6.26%、4H +9.35%、4J +10.00%；4G +6.25% 因 preempt 1 失败、4I +1.81% 因 tok_gain/goodput 失败、4K −6.58% 负对照失败）。DRAIN@56 合并统计不变（4E/4G/4H/4I/4J 40 批 +7.76%，CI [+5.45,+10.07]，36/40）。
+  5. **对 PR 的用法**：4K 不作为收益证据，写入 PR「全量披露 + 机制边界」一节：明确 DRAIN 只在 `KV_BLOCKS=56` 下生效、48 blocks 为负对照；主证据仍是 4F（48 blocks 另一条路线 SLACK3/SLACK2 +6.26%）+ 4E/4H/4J（56 blocks DRAIN）。
+- **真机时间线（CST）**：20:18 定时轮开机成功 → 20:24:25 4K 启动 → 约 20:38 完成 → 拉回 trim 报告并审计 → 关机（见 summary §7.9）。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -633,14 +660,14 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **6 个真机 run 判定 `passed` 4/6**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`（§8.14–§8.16、§8.19）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；审计见 §8.17 | 可提 PR（主证据 4F + 4J + 4E/4H，如实披露 4G/4I）；push 403 需用户/有权限账号；可选 4K（48 blocks+DRAIN）与 `PREDICT` 锚点（§8.18） |
+| ① | RSI 收益（最优先） | **7 个真机 run 判定 `passed` 4/7**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`；4K（48 blocks DRAIN 负对照）**−6.58%** → `tok_gain/goodput/mean/ttft=false`（§8.14–§8.20）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；48 blocks 干净基线（4K native 139.86 tok/s、0 preempt）；审计见 §8.17、§8.20 | 可提 PR（主证据 4F + 4J + 4E/4H，4K 作负对照与机制边界如实披露）；push 403 需用户/有权限账号；下一候选 `PREDICT` 锚点（KV 前瞻准入，§8.18 末尾 / `paper-ideas-20261224.md`） |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
 | ⑤ | Qwen4 专家路由统计 / EPLB | 未做：只做代码探查（§8.10）；`--enable-eplb` 与 dp>1 的 phase 互斥 | 单卡 tp2 起 `--enable-eplb`，读 `expert_load_pass/window` 命中分布，失衡再上冗余专家 |
 | ⑥ | G3 HF 小样本 logits 对齐 | 不可做：transformers 无 `qwen4_moe` modeling（§8.10） | 拿 Qwen4 官方 modeling 或改用引擎内部 teacher-forcing logits 作参考 |
 | ⑦ | 多卡 / 多负载扩展 | 容器只有 1 卡（2 davinci）：4/8 卡、dp4-ep4、dp2-ep2+tp2、PD 分离**资源不可行**；长上下文 SLO 拐点未做 | 申请多卡环境后按 §8.8 的 `chunk_sweep` + `bench` 直接扫 |
-| ⑧ | 文档 / patch | 本节 + §8.6–8.11 已补；24 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
+| ⑧ | 文档 / patch | 本节 + §8.6–§8.20 已补；36 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
 
 ### 10.1 把 RSI 收益做出来的三条最可能路径（按性价比）
 > **2026-12-24 round 3 已试路径 1 + 路径 2（§8.11）**：k-slot 规则生效（343 次 slots 判定 / 328 hold）但 KV `free_slots` 多数为 0–2，`protected` 兜底后仍回落 `optimize` → prefill 仍 14 步/wave；8192 进动作空间后锁定 `BIG_SLOT3`、相对上轮锁 +5.72%，但 native 同预算 137.19 tok/s 仍领先 → `train` −7.96%。下面三条保留原推算供对照；新候选见 §8.11 末尾。
