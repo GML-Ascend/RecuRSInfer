@@ -1,5 +1,6 @@
 """One contextual optimizer for scheduling, engine limits and online KV prediction."""
 
+import os
 from dataclasses import asdict
 from itertools import product
 from math import isfinite, sqrt
@@ -151,10 +152,13 @@ def suggest(history, x, tried):
     if len(tried) % 4:
         choices = [tried[-1]]
     else:
-        # Keep the full prefill budget and select a new four-rate panel.
+        # Re-select a four-rate panel: coalescing knobs plus, when RSI_PANEL_BUDGET=1,
+        # the chunked-prefill token budget (2048 / 4096 tokens per step), which trades
+        # prefill length against decode stall.  Gated so bundled history still replays.
+        budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
         options = (
-            dict(START, pack=b, wait=w, rank=r)
-            for b, w, r in product((4, 7, 10), (12, 22), GRID["rank"])
+            dict(START, pack=b, wait=w, rank=r, budget=g)
+            for b, w, r, g in product((4, 7, 10), (12, 22), GRID["rank"], budgets)
         )
         choices = [a for a in options if a not in tried]
     check(choices, "Joint search exhausted")

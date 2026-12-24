@@ -388,6 +388,27 @@ class JointTests(unittest.TestCase):
         self.assertFalse(compare([r], [ref], False)["passes"])
 
 
+class PanelBudgetTests(unittest.TestCase):
+    def test_chunk_budget_enters_the_panel_space_only_when_enabled(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import OUTPUTS, START, context, empty, engine_policy, suggest
+
+        base = load_policy(Path(__file__).resolve().parents[1] / "examples", "decode_graph")
+        x = context(trace(1000040), empty("graph", base)["state"], base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RSI_PANEL_BUDGET", None)
+            default = suggest([record], x, [START] * 4)["action"]
+        self.assertEqual(default["budget"], 4096)
+        with patch.dict(os.environ, {"RSI_PANEL_BUDGET": "1"}):
+            widened = suggest([record], x, [START] * 4)["action"]
+        self.assertIn(widened["budget"], (2048, 4096))
+        engine_policy(widened)
+        engine_policy(default)
+
+
 class MergedStateTests(unittest.TestCase):
     def test_ranks_share_one_feedback_snapshot(self):
         from recursinfer.experience_trial import merged_state
