@@ -581,6 +581,22 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
   5. 每臂 8 个 test 批 × 24 请求 = 192 请求、单次 run；4E/4H 同配置两次独立 run 复现（+10.26% / +9.35%）是主要可复现证据；跨 run 绝对 tok/s 不可比（seed / episode / KV 配置不同）。
   6. 4G 的 `BIG_FREE4`（k=4）在 56 blocks 8 并发边缘出现 1 次 preemption → 不推荐为默认；`BIG_DRAIN` 在 4E/4G/4H 三轮 24 个 trial 0 preemption。
 
+### 8.18 Round 4I/4J 预备：`RSI_PANEL_DRAIN=1` 锚点确认模式（代码就绪，待上机）
+
+- **动机**：§8.17 审计要求把 DRAIN@56 的样本量从 16 批（4E+4H）扩到 32 批；若继续跑无偏面板（`RSI_PANEL_FREE4=1`），`lock()` 有概率选到 `BIG_FREE4`（4G 已出现一次，预抢占 → 失败）。锚点确认模式把面板钉在单一锚点，等价于「固定策略重复验收」。
+- **实现**（`recursinfer/experience.py::panel`，commit `4d3bbad`）：函数最前面
+  `if os.environ.get("RSI_PANEL_DRAIN") == "1": return [BIG_DRAIN]`。行为：前 4 个 seed 仍是 `START`（空 history 固定首试），之后 16 个 trial（4 个到达率 × 4 面板）全部 `BIG_DRAIN`，`lock()` 只能锁 `BIG_DRAIN`。
+- **单测**：`tests/test_experience.py::test_drain_anchor_confirmation_panel`（`RSI_PANEL_DRAIN=1` 时 `[START]*4 → BIG_DRAIN` 恒定；不设时默认面板不会出 `BIG_DRAIN`）；本地 `tests.test_experience` → **30 tests OK**；`discover -s tests` → **121 tests OK (skipped=3)**。
+- **待跑命令**（有卡时，约 13 min/轮）：
+  ```bash
+  KV_BLOCKS=56 RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1 /workspace/venv035/bin/python -u \
+    -m recursinfer.level1.distributed.rsi_bench --model /workspace/runs/migrate-q4-06/model \
+    --out /workspace/runs/rsi-q4-mix-12 --plans tp2 --episode 12 --rounds 20 --test-batches 8 --port 18901
+  ```
+  第二轮换 `--episode 13 --out /workspace/runs/rsi-q4-mix-13`。
+- **可选 4K**：48 blocks + `RSI_PANEL_DRAIN=1`（不设 `KV_BLOCKS`），预期 neg（4D 面板里 DRAIN@48 geo 1.0322），用于证明 DRAIN 需要 56 blocks。
+- **下一步候选（离线 replay 先验）**：`PREDICT` 锚点（PKAS/SATORU 式 KV 前瞻准入：`free_blocks − Σ剩余decode估算 ≥ 新批prompt blocks + 余量`）→ 目标追回 DRAIN 排空气泡的 2–5pp；详见 `E:\year_program\l1-dist-runs\paper-ideas-20261224.md`。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -597,7 +613,7 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **已达成 `passed=true` ×3 / 4 个真机 run**：4E（`KV_BLOCKS=56` + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**，均为 8/8 gates；4G（56 blocks，锁定 FREE4）**+6.25%** 但 1 次 preemption → `no_preemption=false`（§8.14–§8.16） | 4E∩4H 均值 +9.8% 可复现；PR 描述与提交（push 403 需用户/有权限账号） |
+| ① | RSI 收益（最优先） | **已达成 `passed=true` ×3 / 4 个真机 run**：4E（`KV_BLOCKS=56` + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**，均为 8/8 gates；4G（56 blocks，锁定 FREE4）**+6.25%** 但 1 次 preemption → `no_preemption=false`（§8.14–§8.16）。审计见 §8.17；**`RSI_PANEL_DRAIN=1` 锚点确认模式已就绪（§8.18，commit `4d3bbad`）** | 有卡先跑 4I/4J（DRAIN@56 ×2，样本 16→32 批）；可选 4K（DRAIN@48）；PR 描述与提交（push 403 需用户/有权限账号） |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
