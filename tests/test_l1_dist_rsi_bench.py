@@ -113,3 +113,34 @@ class MixedWorkloadTests(TestCase):
         result = summary(rows, (6000, 700))
         self.assertEqual(result["achieved"], 1)
         self.assertEqual(result["total"], 2)
+
+
+class ChunkSweepTests(TestCase):
+    def test_decompose_splits_pure_steps_and_stalls(self):
+        from recursinfer.level1.distributed import chunk_sweep
+
+        rows = [
+            dict(ttft=100.0, times_ms=[100.0, 122.0, 144.0, 300.0, 322.0]),
+            dict(ttft=120.0, times_ms=[120.0, 142.0, 164.0, 186.0, 208.0]),
+        ]
+        gap = chunk_sweep.decompose(rows)
+        self.assertEqual(gap["stall_count"], 1)
+        self.assertAlmostEqual(gap["stall_max"], 156.0)
+        self.assertAlmostEqual(gap["stall_share"], 156.0 / (156.0 + 7 * 22.0))
+        self.assertEqual(gap["pure_steps"], 7)
+        self.assertAlmostEqual(gap["pure_median"], 22.0)
+        self.assertEqual(gap["ttft_p50"], 100.0)
+        self.assertEqual(gap["ttft_p95"], 120.0)
+
+    def test_markdown_lists_each_budget(self):
+        from recursinfer.level1.distributed import chunk_sweep
+
+        report = dict(
+            plan="dp2-ep2", devices="0,1", waves=1, failures=[],
+            results=[dict(budget=4096, tok_s=100.0, goodput=3.0, ttft_ms=1000.0, tpot_ms=80.0,
+                          correct=16, total=16,
+                          gaps=dict(pure_median=22.0, stall_count=3, stall_mean=150.0, stall_share=0.2))],
+        )
+        text = chunk_sweep.markdown(report)
+        self.assertIn("| 4096 | 100.00 |", text)
+        self.assertIn("dp2-ep2", text)

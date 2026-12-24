@@ -52,7 +52,7 @@ fi
 echo "$$" > "$RSI_RUN/server.pid"
 exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
   --served-model-name replay --tensor-parallel-size "${TP:-2}" "${parallel[@]}" \
-  --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens 4096 \
+  --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-4096}" \
   --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
   --enable-chunked-prefill "${no_prefix[@]}" --no-async-scheduling \
   "${scheduler[@]}" "${cache[@]}" "${profiler[@]}" "${execution[@]}" \
