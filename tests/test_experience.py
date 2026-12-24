@@ -618,6 +618,25 @@ class SlotCoalescingTests(unittest.TestCase):
         with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
             self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
 
+    def test_drain_anchor_confirmation_panel(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import BIG_DRAIN, OUTPUTS, START, context, empty, suggest
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_DRAIN": "1"}):
+            # First block still spends START (empty history), then every panel is BIG_DRAIN only.
+            self.assertEqual(suggest([], x, [])["action"], START)
+            self.assertEqual(suggest([record], x, [START])["action"], START)
+            tried = [START] * 4
+            for _ in range(5):
+                self.assertEqual(suggest([record], x, tried)["action"], BIG_DRAIN)
+                tried = tried + [BIG_DRAIN] * 4
+        # Without the flag the DRAIN pin is off (default panel never offers BIG_DRAIN).
+        self.assertNotEqual(suggest([record], x, [START] * 4)["action"], BIG_DRAIN)
+
     def test_slack_rule_releases_due_short_request(self):
         from recursinfer.experience import BIG_FREE3, SLACK3
 

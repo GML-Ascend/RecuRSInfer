@@ -213,9 +213,13 @@ def panel(tried):
     (together with FREE) swaps the regression anchor for the k=4 gate: ``BIG_FREE4``,
     ``BIG_FREE3``, ``BIG_FREE2``, ``BIG_DRAIN``.  ``RSI_PANEL_SLACK=1`` (with FREE) spends
     the panels on the deadline-aware anchors ``SLACK3`` (FREE3 + slack 1500 ms), ``SLACK2``,
-    ``BIG_FREE3`` and ``BIG_FREE2``.  Gated so bundled
+    ``BIG_FREE3`` and ``BIG_FREE2``.  ``RSI_PANEL_DRAIN=1`` pins the panel to ``BIG_DRAIN``
+    alone (anchor-confirmation run: the four arrival rates still rotate, every panel is the
+    same action, so the lock can only pick ``BIG_DRAIN``).  Gated so bundled
     history replays.
     """
+    if os.environ.get("RSI_PANEL_DRAIN") == "1":
+        return [BIG_DRAIN]
     budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
     eager = os.environ.get("RSI_PANEL_EAGER") == "1"
     if eager and EAGER not in tried:
