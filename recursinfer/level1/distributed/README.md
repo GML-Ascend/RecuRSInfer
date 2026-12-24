@@ -542,6 +542,24 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
   - 解读：deadline-slack 锚点面板分反而低（1.03–1.05）—— slack 到期的短请求被 EDF 提前放行，破坏 k-slot 合批（prefill 步变多，类 SORT3 的损失）；48 blocks 下纯 k=3 门控仍最优。
 - **结论**：同一套代码在两个独立真机 run 中**都拿到 `verdict.passed=true`**（+10.26% @56 blocks / +6.26% @48 blocks），RSI 收益门槛首次全部满足；`BIG_DRAIN`+56 blocks 是当前最强候选（+10.3% tok/s、TTFT −14%、mean −19%、worst TPOT 31.6 ms、0 preempt）。
 
+### 8.15 Round 4G：4E 配置复跑（`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1`，`runs/rsi-q4-mix-10`，episode 10，约 15 min）
+
+- 面板（40 试）：`START` 0.9892（0.932–1.024）；**`BIG_FREE4` 1.3664（1.190–1.610）→ 本轮锁定**；`BIG_FREE3` 1.2473（1.041–1.375）；`BIG_FREE2` 0.0000（8 批中 1 批 preemption）；`BIG_DRAIN` 1.2292（1.103–1.373，0 preemption）。
+- 验收：native 155.41 tok/s / goodput 3.871 / TTFT 3594.7 / worst TPOT 96.0 / mean 3372.7 / preempt 9；
+  train（BIG_FREE4）**165.13 tok/s（+6.25%）** / goodput 4.187 / TTFT 3291.7（−8.4%）/ worst TPOT 53.8 / mean 2874.6（−14.8%）/ correct 192/192 / **preempt 1**；
+  gates：`tok_gain ✓ goodput ✓ mean_ms ✓ ttft_ms ✓ worst_tpot_ms ✓ correct ✓`，**`no_preemption ✗ adoption ✗`** → `passed=false`；vs native wins 8/8 speedup 1.0625 但 `failed=['no_preemption']`；cold 164.46（+5.83%，pre 1）。
+- 解读：56 blocks 下吞吐增益可复现（+10.26% → **+6.25%**），但 **`BIG_FREE4`(k=4) 在 8 并发边缘偶发 1 次 preemption**（4E 的 same-batch trial 也是 1 次），而 `BIG_DRAIN` 在 4E/4G 两轮共 16 个 trial 内 **0 preemption** —— 说明「等全空才整批放行」（DRAIN）比「k=4 提前放行」在 56 blocks 下更稳，是过 `no_preemption` 门的正确锚点。
+
+### 8.16 Round 4H：4E 配置第二次复跑（`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1`，`runs/rsi-q4-mix-11`，episode 11，约 13 min）——再次 `verdict.passed=true`
+
+- 面板（40 试）：`START` 0.9985（0.939–1.056）；`BIG_FREE4` 0.0000（1.450 上限，有 1 批 preemption）；`BIG_FREE3` 0.0000（1.269 上限，有 1 批 preemption）；`BIG_FREE2` 1.2177（1.051–1.384，0 preemption）；**`BIG_DRAIN` 1.2777（1.145–1.423，0 preemption）→ 锁定**。
+- 验收：native 156.05 tok/s / goodput 3.864 / TTFT 3558.0 / worst TPOT 89.0 / mean 3350.9 / preempt 8；
+  train（BIG_DRAIN）**170.64 tok/s（+9.35%）** / goodput 4.377（+13.3%）/ TTFT 3035.3（**−14.7%**）/ worst TPOT 32.8 / mean 2765.9（−17.5%）/ 0 preempt / 192/192；
+  comparisons：vs native wins **8/8** speedup 1.0935 `passes=true`；vs frozen 8/8 speedup 1.3115 `passes=true`；cold 170.39（+9.19%）。**KPI gates 8/8 = True → `passed=true`。**
+- **4E ∩ 4H（同配置：56 blocks + `BIG_DRAIN`）**：`passed=true` ×2；吞吐 **+10.26% / +9.35%**（均值 **+9.8%**）；TTFT p95 −14.1% / −14.7%；mean −19.2% / −17.5%；worst TPOT 31.6 / 32.8 ms；goodput 4.189 / 4.377；0 preemption；192/192；vs native 7/8 与 8/8 批胜。**稳健**。
+- 对比 `BIG_DRAIN` vs `BIG_FREE4/FREE3`：56 blocks 把并发顶到 8 后，任何「提前放行」门控（k=3/k=4）在 3 个 run 共 24 个 trial 中出现了 3 次 preemption（4E FREE4 ×1 批、4G FREE2 ×1 批、4H FREE4/FREE3 各 ×1 批），每次 preemption 都令该 trial score 归 0 并会把 `no_preemption` 门打掉；DRAIN（slots=8 全空才放行 + pack=10 + budget 8192）在 3 个 run 24 个 trial 中 **0 次 preemption**，且面板分最高或次高（1.3646 / 1.2292 / 1.2777）。结论：**56 blocks 的默认锚点应选 `BIG_DRAIN`**。
+- 真机时间线（同一个容器会话，2026-12-24）：09:29–09:42 4E（mix-08）；09:47–10:02 4F（mix-09）；10:03–10:18 4G（mix-10）；10:19–10:32 4H（mix-11）；10:33 关机。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -558,7 +576,7 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **已达成 `passed=true` ×2**：4E（`KV_BLOCKS=56` + `BIG_DRAIN`）**+10.26% tok/s**、TTFT −14.1%、mean −19.2%、worst TPOT 31.6 ms、goodput 3.666→4.189、0 preempt、192/192、8/8 gates；4F（48 blocks + `BIG_FREE3`）**+6.26% tok/s**、8/8 批胜、8/8 gates（§8.14）；4A/4D 旧口径 +6.90%/+4.19%（§8.12） | 4G 复核（4E 配置复跑）；PR 描述与提交 |
+| ① | RSI 收益（最优先） | **已达成 `passed=true` ×3 / 4 个真机 run**：4E（`KV_BLOCKS=56` + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**，均为 8/8 gates；4G（56 blocks，锁定 FREE4）**+6.25%** 但 1 次 preemption → `no_preemption=false`（§8.14–§8.16） | 4E∩4H 均值 +9.8% 可复现；PR 描述与提交（push 403 需用户/有权限账号） |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
