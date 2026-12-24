@@ -51,6 +51,16 @@ BIG_SLOT3 = dict(SLOT3, budget=8192)
 BIG_FREE2 = dict(FREE2, budget=8192)
 BIG_FREE3 = dict(FREE3, budget=8192)
 BIG_DRAIN = dict(DRAIN, budget=8192)
+# Shortest-prompt-first (SRPT) anchors: ``rank="short"`` reorders the pending queue by
+# prompt tokens, so the 8 interactive prompts (~100 tok) of the heterogeneous burst are
+# admitted ahead of the 16 bulk prompts (~1.1k tok).  In round 4A the interactive prompts
+# waited 3.1 s for TTFT vs 1.9 s for bulk (they arrive in the second burst, at t=gap) and
+# mean TTFT is the gate that failed by 0.46%.  ``SORT3`` is the round 4A lock + short,
+# ``SORT2`` slots=2 + short, ``SORT_EAGER`` keeps only the priority order (pack=1 turns
+# the slot gate off) at the 8192 budget.
+SORT3 = dict(BIG_FREE3, rank="short")
+SORT2 = dict(BIG_FREE2, rank="short")
+SORT_EAGER = dict(EAGER, budget=8192, rank="short")
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
@@ -182,7 +192,10 @@ def panel(tried):
     ``BIG`` 8192-token budget anchor and their combination ``BIG_SLOT3``.  ``RSI_PANEL_FREE=1``
     spends panels on the ceiling-free slot anchors: ``BIG_FREE3`` (k=3, wait=0),
     ``BIG_FREE2`` (k=2, wait=0), ``BIG_DRAIN`` (wait for every decoder to finish) and the
-    round 3 lock ``BIG_SLOT3`` as the regression anchor.  Gated so bundled
+    round 3 lock ``BIG_SLOT3`` as the regression anchor.  ``RSI_PANEL_SORT=1`` (together
+    with FREE) spends the panels on the shortest-prompt-first anchors ``SORT3`` (FREE3 +
+    rank short), ``SORT2``, the gate-free ``SORT_EAGER`` and ``BIG_FREE3`` to measure the
+    priority-order effect against the round 4A lock on the same run.  Gated so bundled
     history replays.
     """
     budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
@@ -191,6 +204,10 @@ def panel(tried):
         return [EAGER]
     if os.environ.get("RSI_PANEL_SLOT") == "1":
         for anchor in (SLOT3, BIG, BIG_SLOT3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_SORT") == "1":
+        for anchor in (SORT3, SORT2, SORT_EAGER, BIG_FREE3):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":

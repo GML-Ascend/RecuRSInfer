@@ -546,6 +546,43 @@ class SlotCoalescingTests(unittest.TestCase):
         self.assertEqual(BIG_DRAIN["slots"], 8)
         self.assertEqual((BIG_DRAIN["pack"], BIG_DRAIN["wait"]), (10, 0))
 
+    def test_sort_anchor_panels(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_FREE3,
+            OUTPUTS,
+            SORT2,
+            SORT3,
+            SORT_EAGER,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_SORT": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], SORT3)
+            more = [START] * 4 + [SORT3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], SORT2)
+            more += [SORT2] * 4
+            self.assertEqual(suggest([record], x, more)["action"], SORT_EAGER)
+            more += [SORT_EAGER] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        for action in (SORT3, SORT2, SORT_EAGER):
+            engine_policy(action)
+            self.assertEqual(action["rank"], "short")
+        self.assertEqual((SORT3["slots"], SORT3["wait"], SORT3["budget"]), (3, 0, 8192))
+        self.assertEqual((SORT2["slots"], SORT2["budget"]), (2, 8192))
+        self.assertEqual((SORT_EAGER["pack"], SORT_EAGER["wait"], SORT_EAGER["budget"]), (1, 0, 8192))
+        # Without the SORT gate the FREE panel order is unchanged.
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+
     def test_slot_anchor_panels_and_budget_domain(self):
         import os
         from unittest.mock import patch

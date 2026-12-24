@@ -425,6 +425,55 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 **结论**：8192 进动作空间后，RSI 训练把「相对上一轮锁」推高 +5.7%（7/8 批胜，锁定 `BIG_SLOT3`）；但同预算 native 也涨了 +2.9%，最终 `train` 仍 −7.96% vs native，`passed=false`。下一步候选（未做）：① k=2 锚点（`slots=2`）；② 把 `protected` 从 slot 分支的 `eligible` 里去掉（按用户「去掉 age 硬窗」的原意）；③ `free_slots` 改按 2 条（含短 prompt）估算阈值；④ 扩 KV blocks 再扫。
 
+### 8.12 Round 4：去掉年龄天花板 + 扩 KV + 短优先锚点（`runs/rsi-q4-mix-04/05/06`，2026-12-24）
+
+**改动（`c8ca238` 及后续提交）**
+
+- `recursinfer/level2/scheduling/feedback.py::decide`：slot 分支（`slots >= 2`）的年龄天花板改为读动作的 `wait`：`aged = age > 0 and max(ages) > age`，`eligible = a and a < pack and decode_only and not aged`，`hold = free_slots < slots and gain > 0`；`wait=0` 即无天花板（`gain = n*penalty - a*pure` 已含延迟成本）。legacy 分支与 `protected` 不变。
+- `recursinfer/experience.py`：`GRID["slots"]=(0,2,3,8)`；新锚点 `FREE2/FREE3/DRAIN` 与 8192 版本 `BIG_FREE2/BIG_FREE3/BIG_DRAIN`；`RSI_PANEL_FREE=1` 面板 = `BIG_FREE3 → BIG_FREE2 → BIG_DRAIN → BIG_SLOT3`；新增短优先（SRPT）锚点 `SORT3 = BIG_FREE3 + rank=short`、`SORT2`、`SORT_EAGER = EAGER + budget=8192 + rank=short` 与 `RSI_PANEL_SORT=1` 面板（`SORT3 → SORT2 → SORT_EAGER → BIG_FREE3`）。
+- `recursinfer/graph.py::kv_blocks()` 读 `KV_BLOCKS`（默认 48），驱动 `engine/validate/record/check_trial`、`engine_layout` 与 `capacity` 校验；`experience_trial._replay_stream` 的 `cap <= 47` 硬编码改为 `<= kv_blocks() - 1`（64 blocks 首跑在此 `ValueError` 失败，修后 4B 跑通）。
+- 单测：`test_slot_gate_wait_is_the_age_ceiling_and_zero_removes_it`、`test_drain_anchor_waits_for_every_decoder_to_finish`、`test_free_anchor_panels_and_budget_domain`、`test_sort_anchor_panels`、`test_kv_blocks_env_drives_engine_checks`；本地 117 tests OK（3 skipped）。
+
+**4A（48 blocks，episode 4，`runs/rsi-q4-mix-04`，`RSI_PANEL_FREE=1`，约 14 min）**
+
+| 面板动作（budget 8192） | 几何均值 | min ~ max |
+|---|---:|---|
+| START `p4 w12 s0` | 1.0283 | 0.992 ~ 1.080 |
+| **BIG_FREE3 `p4 w0 s3`** | **1.1643** | 0.935 ~ 1.345 → locked（train/cold） |
+| BIG_FREE2 `p4 w0 s2` | 1.0967 | 0.989 ~ 1.205 |
+| BIG_DRAIN `p10 w0 s8` | 0.8966 | 0.687 ~ 1.079 |
+| BIG_SLOT3 `p4 w22 s3` | 1.0863 | 1.003 ~ 1.126 |
+
+| 臂 | tok/s | 相对 native | goodput | TTFT ms | 最差 TPOT | 平均 ms | correct | preemptions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| native | 139.86 | — | 3.278 | 4194.8 | 56.9 | 3498.7 | 192/192 | 0 |
+| frozen（round 3 锁 BIG_SLOT3） | 122.12 | −12.69% | 2.862 | 5006.7 | 112.6 | 4010.3 | 192/192 | 0 |
+| cold | 148.72 | +6.33% | 3.310 | 4242.0 | 56.6 | 3366.5 | 192/192 | 0 |
+| train（BIG_FREE3） | 149.51 | **+6.90%** | 3.372 | 4214.0 | 54.5 | 3349.2 | 192/192 | 0 |
+
+- gates：`tok_gain ✓ goodput ✓ mean_ms ✓ ttft_ms ✗ worst_tpot_ms ✓ correct ✓ no_preemption ✓ adoption ✗` → `passed=false`，**只差 TTFT**：4214.0 vs 4194.8（+19.3 ms / +0.46%）。
+- 逐批 tok/s：native [131.5, 140.0, 145.9, 143.5, 146.5, 137.6, 135.3, 139.9] vs train [146.6, 149.2, 149.6, 149.8, 150.8, 145.9, 149.0, 155.6] → **8/8 批胜**；对 frozen 8/8 胜 +22.43%，对 cold 7/8 胜 +0.53%。
+
+**4B（64 blocks，episode 5，`runs/rsi-q4-mix-05`，`KV_BLOCKS=64`，约 12 min）**
+
+| 臂 | tok/s | 相对 native | goodput | TTFT ms | 最差 TPOT | 平均 ms | correct | preemptions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| native | 170.09 | — | 4.463 | 3032.6 | 102.0 | 3120.3 | 192/192 | 4 |
+| frozen | 138.90 | −18.34% | 3.317 | 4183.4 | 126.7 | 3825.9 | 192/192 | 0 |
+| cold（DRAIN `p10 w0 s8`） | 173.74 | +2.15% | 4.533 | 2992.3 | 35.2 | 2637.5 | 192/192 | 0 |
+| train（BIG_FREE3，同 4A 锁） | 181.26 | +6.57% | 4.596 | 3230.5 | 63.4 | 2826.0 | 192/192 | 1 |
+
+- 训练面板：START 1.0496、BIG_FREE3 1.2122、BIG_FREE2 0（出现 preemption/质量零分）、BIG_DRAIN 1.2218、BIG_SLOT3 1.1259 → train 锁 BIG_FREE3、cold 锁 BIG_DRAIN。
+- gates：`tok_gain ✓ goodput ✓ mean_ms ✓ ttft_ms ✗ worst_tpot_ms ✓ correct ✓ no_preemption ✗ adoption ✗`。
+- 结论：64 blocks（cap 63 → 10 并发 = 60/63 块）把并发推满：吞吐 +6.57% 但 TTFT +6.5%、并出现 1 次 preemption（native 4 次）→ **64 blocks 不稳**。相反 DRAIN（s8 p10）在 64 blocks 上 TTFT −1.3%、mean −15%、最差 TPOT 35 ms、0 preemption，但 tok_gain +2.15% 不到 5% 门。
+
+**TTFT 归因（4A joint test-train 8 波逐 tag 事件流，到达→首 token）**
+
+- bulk 长请求（16/波）TTFT≈1.85 s；interactive 短请求（8/波，t=gap 到达）TTFT≈3.13 s。等待占 2.4 s、prefill 步内到首 token 仅 ~0.04 s → **均值由排队主导：FIFO 下短请求排在 t=0 到达的 16 条长请求之后**。
+- 4C 因此加 `rank="short"` 短优先锚点（SRPT，`queue_order` 已实现，只是此前面板没设过该锚点），48 blocks、`RSI_PANEL_SORT=1`、episode 6 验证。
+
+**4C（48 blocks，episode 6，`runs/rsi-q4-mix-06`，`RSI_PANEL_FREE=1 RSI_PANEL_SORT=1`）**：见下方「4C 结果」。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |

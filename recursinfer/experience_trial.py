@@ -125,7 +125,7 @@ def _replay_stream(events, obj, base, row, layout):
                     s["budget"] == row["policy"]["budget"]
                     and s["slots"] == row["policy"]["seqs"]
                     and s["guard"] == layout["guard"]
-                    and 0 <= s["cap"] <= 47
+                    and 0 <= s["cap"] <= kv_blocks() - 1
                     and s["sizes"] == layout["sizes"]
                     and len(s["live"]) == e["before"]["R"]
                     and len(s["pending"]) == min(20, e["before"]["Q"])
