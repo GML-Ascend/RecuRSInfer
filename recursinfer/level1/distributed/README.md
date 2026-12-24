@@ -673,6 +673,70 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
   - 批级 +7.76%（sd 7.45%，CI [+5.45,+10.07]，36/40 批胜）需要全量报告，下轮有卡时在远端对 5 份完整 `report.json` 跑 `pool` 复核（独立于 `aud14.sh` 模板）。
 - **单测**：`tests/test_l1_dist_pool.py` 10 个（t 临界值表、describe、精确符号检验 8/8=1/256 与 6/8=37/256、五轮 run 级复现 +7.54%、批级合并与逐 run 批均值、聚合 vs 批均值两种口径可不同、缺/不等长 batches 忽略、CLI 读写）。`discover -s tests -q` → **133 tests OK (skipped=3)**。
 
+### 8.23 Round 4L 真机：`PREDICT`（`BIG_DRAIN` + lookahead 8）@56 blocks（`runs/rsi-q4-mix-15`，2026-12-24 22:37–22:52 CST）→ `passed=true`（+7.56%，8/8 门）——面板最高 geo 的新锚点
+
+- **本轮（22:18 定时轮）开机**：22:18–22:21 三次「开机中 2% → 已关机/资源不足」→ 22:22 平台提示「镜像恢复中：跨区域恢复环境 Qwen4L1Dist」→ 22:30 提示消失后点「开机」→ 22:31 **运行中**（跨区域恢复后新 IP `199.103.54.48`，`/workspace` 数据完好）。上机先探测 md5 → 分片同步 `recursinfer/experience.py`、`recursinfer/level2/scheduling/feedback.py`、`tests/test_experience.py`、`recursinfer/level1/distributed/pool.py`、`tests/test_l1_dist_pool.py`（md5 逐一与本地一致）→ 远端 `python -m unittest tests.test_experience tests.test_repository tests.test_l1_dist_pool -q` → **51 tests OK** → 启动 4L。
+- **命令**：`KV_BLOCKS=56 RSI_WORKLOAD=mixed RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1 python -u -m recursinfer.level1.distributed.rsi_bench --model /workspace/runs/migrate-q4-06/model --out /workspace/runs/rsi-q4-mix-15 --plans tp2 --episode 15 --rounds 20 --test-batches 8 --port 18901`（workspace `launch_mix15.sh`）。
+- **面板（5 锚点 × 8 trial = 40 trials，全部落在 train seed 1001540–59）**：
+
+| 锚点 | 动作要点 | geo(score) | min | max | 备注 |
+|---|---|---:|---:|---:|---|
+| START-like | budget 4096, pack 4, wait 12 | 0.9032 | 0.739 | 1.038 | 8/8 valid |
+| **PREDICT8** | `BIG_DRAIN` + `lookahead=8` | **1.3025** | 1.167 | 1.442 | 0 preempt、0 quality，8 个 trial 全 > 1.16 |
+| PREDICT24 | `BIG_DRAIN` + `lookahead=24` | 1.1983 | 1.085 | 1.326 | 0 preempt、0 quality |
+| BIG_DRAIN | slots 8, 无 lookahead | 1.2753 | 1.133 | 1.557 | 0 preempt、0 quality |
+| BIG_FREE3 | slots 3, pack 4, 无 lookahead | 0.0（2/8 零分） | — | 1.377 | **2 个零分是 `quality` mismatch=1（输出不一致），不是 preempt** → 56 blocks 下 k=3 不安全 |
+
+  `PREDICT8` 的 8 个 score：`[1.169, 1.167, 1.262, 1.263, 1.442, 1.442, 1.351, 1.355]`；`PREDICT24` `[1.085, 1.087, 1.232, 1.223, 1.267, 1.268, 1.124, 1.326]`；`BIG_DRAIN` `[1.14, 1.133, 1.137, 1.134, 1.319, 1.32, 1.557, 1.551]`；`BIG_FREE3` `[0, 0, 1.362, 1.362, 1.245, 1.242, 1.355, 1.377]`。
+- **锁定锚点（train == cold）**：`{"pack":10,"wait":0,"reserve":192,"rank":"fifo","seqs":16,"budget":8192,"watermark":0.0,"coalesce":true,"slots":8,"lookahead":8}` → 学习器选 `PREDICT8`（geo 最高）。
+
+| 臂（test 8 批） | tok/s | goodput | TTFT p95 ms | mean ms | worst TPOT ms | correct | achieved | sec | preempt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| native | 157.54 | 3.948 | 3526.3 | 3320.3 | 89.0 | 192/192 | 170 | 43.06 | **9** |
+| frozen | 131.28 | 3.290 | 4409.4 | 3580.0 | 98.0 | 192/192 | 170 | 51.67 | 0 |
+| cold | 169.65 | 4.326 | 2971.8 | 2724.2 | 32.4 | 192/192 | 173 | 39.99 | 0 |
+| **train** | **169.44** | **4.321** | **2971.9** | **2724.9** | **32.4** | 192/192 | 173 | 40.04 | 0 |
+
+- **对比**：train vs native speedup **1.0756（+7.56%）**、wins **8/8**（p=0.0039）、逐批 +7.58% sd 5.72%（t=3.75，min +4.33% max +21.46%）；vs frozen +29.06%（8/8）；vs cold **−0.12%**（5/8，p=0.363，stored `passes=False`）→ 全部增益来自锁定锚点 `PREDICT8`，无「训练 vs 冷启动」差异。逐批 tok/s：native `[161.9,164.8,154.5,158.6,160.3,167.4,154.4,141.4]`；train `[171.4,173.6,162.1,165.5,171.1,174.7,166.1,171.8]`；逐批 TTFT：native `[3870,3663,3394,2693,4022,3665,3731,3172]`、train `[3622,3268,2802,2124,3633,3249,2753,2324]`（**8/8 批更低**）。
+- **gates**：`tok_gain✓ goodput✓ mean_ms✓ ttft_ms✓ worst_tpot_ms✓ correct✓ no_preemption✓ adoption✓` → **`passed=true`**（`RSI_RC=0`）。
+- **审计（`aud15.sh`）**：`batches`→`results` 逐位一致（tok 6784 / sec 40.038 → 169.439）；gates 复算 = verdict；`locked.train==locked.cold`；`trace_hash`/`output_hash` 与 native/frozen/cold 全等；trials 40 个 label 全在 train seed 段无泄漏；0 preempt flag。
+- **解读**：
+  1. **lookahead 的剂量-反应**：8 → geo 1.3025（最高）、24 → 1.1983（低于 DRAIN 1.2753）。提前 8 token（≈210 ms）≈ 恰好一个 prefill 步（275 ms）→ 尾部与下一 prefill 重叠而不抢 KV；提前 24 token（≈640 ms）太早 → 回到 DRAIN 前的并发冲突。p50 预测的 `tail ≤ lookahead` 门目前取 8 为宜。
+  2. **与 DRAIN 的关系**：本轮 +7.56% 落在 DRAIN@56 五轮分布（+1.81~+10.26，run 级均值 +7.54%、3/5 轮 passed）之内，**不能据此说 PREDICT8 显著优于 DRAIN**；但 PREDICT8 原理上少等排空气泡（DRAIN 每波要等最慢 decoder 结束），且本轮 8 个 trial 全 > 1.16 比 DRAIN 的 8 个 trial（min 1.133）更稳 → 值得再复跑 1–2 轮（下一轮 4N：同配置复跑）后再定「PR 推荐默认锚点」。
+  3. **FREE3 的零分是 quality mismatch**（2/8 次输出不一致），不是 preempt：56 blocks 下 k=3 过早开门 → 输出错误才是它的致命问题；这也解释了 4E/4G/4H 的 FREE3/FREE4 锚点低分。
+  4. native 本轮 preempt 9 次（与 DRAIN 系列各轮 8–14 次一致），train 0 次、worst TPOT 32.4 ms（native 89.0）。
+
+### 8.24 Round 4M 真机：`K` 插值（k=6/7/8/3 @56 blocks，`RSI_PANEL_K=1`）（`runs/rsi-q4-mix-16`，2026-12-24 22:49–23:06 CST）→ `passed=true`（+5.63%，8/8 门）——学习器锁定 `BIG_FREE3`，但 k=7 出现 preempt、k=3 有间歇 quality 风险，不作默认锚点
+
+- **命令**：`KV_BLOCKS=56 RSI_WORKLOAD=mixed RSI_PANEL_FREE=1 RSI_PANEL_K=1 python -u -m recursinfer.level1.distributed.rsi_bench --model /workspace/runs/migrate-q4-06/model --out /workspace/runs/rsi-q4-mix-16 --plans tp2 --episode 16 --rounds 20 --test-batches 8 --port 18901`（workspace `launch_mix16.sh`；4L 结束、trim 拉回后紧接着在同一容器启动，容器 23:07 关机）。
+- **面板（5 锚点 × 8 trial = 40 trials，全部落在 train seed 1001640–59）**：
+
+| 锚点 | 动作要点 | geo(score) | min | max | 备注 |
+|---|---|---:|---:|---:|---|
+| START-like | budget 4096, pack 4, wait 12 | 0.9771 | 0.867 | 1.094 | 0 zeros、0 preempt |
+| FREE6 | slots 6, pack 4, budget 8192 | 1.2161 | 1.100 | 1.350 | 0 zeros、0 preempt |
+| FREE7 | slots 7, pack 4, budget 8192 | 0.0（2/8 零分） | — | 1.279 | **2 个零分是 preemption（preflags=2）** → k=7 仍偶发 preempt |
+| BIG_DRAIN | slots 8, pack 10, budget 8192 | 1.2043 | 1.021 | 1.517 | 0 zeros、0 preempt |
+| **BIG_FREE3** | slots 3, pack 4, budget 8192 | **1.2753** | 1.115 | 1.392 | 0 zeros、0 preempt（本轮 clean） |
+
+- **锁定锚点（train == cold）**：`{"pack":4,"wait":0,"reserve":192,"rank":"fifo","seqs":16,"budget":8192,"watermark":0.0,"coalesce":true,"slots":3}` → 学习器选 **`BIG_FREE3`（k=3）**（geo 1.2753 最高）。
+
+| 臂（test 8 批） | tok/s | goodput | TTFT p95 ms | mean ms | worst TPOT ms | correct | achieved | sec | preempt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| native | 155.78 | 3.858 | 3585.0 | 3368.3 | 77.4 | 192/192 | 168 | 43.55 | **11** |
+| frozen | 127.22 | 3.169 | 4703.9 | 3779.3 | 83.8 | 192/192 | 169 | 53.33 | 0 |
+| cold | 164.10 | 4.257 | 3305.7 | 2925.8 | 53.4 | 192/192 | 176 | 41.34 | 0 |
+| **train** | **164.55** | **4.269** | **3312.1** | **2920.7** | **56.9** | 192/192 | 176 | 41.23 | 0 |
+
+- **对比**：train vs native speedup **1.0563（+5.63%）**、wins **7/8**（p=0.0352）、逐批 +5.64% sd 2.97%（t=5.36，min −0.56% max +9.63%）；vs frozen +29.35%（8/8）；vs cold **+0.28%**（4/8，p=0.637，stored `passes=False` failed `majority`/`latency`）→ 增益全部来自锁定锚点。逐批 tok/s：native `[152.7,152.4,158.4,157.8,157.8,162.3,158.1,147.8]`；train `[159.9,164.3,166.1,168.1,167.6,161.4,167.4,162.0]`（第 6 批 161.4 < 162.3 → 7/8）；逐批 TTFT：native `[4290,3894,3526,2805,3834,3938,3294,3100]`、train `[3750,3871,2943,2546,3937,3749,3070,2632]`（7/8 批更低，第 5 批 3937 vs 3834）。
+- **gates**：8/8 ✓ → **`passed=true`**（`RSI_RC=0`）。
+- **审计（`aud16.sh`）**：`batches`→`results` 逐位一致（tok 6784 / sec 41.227 → 164.553）；gates 复算 = verdict；`locked.train==locked.cold`；`trace_hash`/`output_hash` 与 native/frozen/cold 全等；trials 40 个 label 全在 train seed 段无泄漏；FREE7 的 2 个零分为 preemption flag。
+- **解读**：
+  1. **k 剂量-反应（56 blocks，三轮 FREE 锚点汇总）**：k=3 → 4L 2/8 `quality` mismatch、4M 8/8 clean（geo 1.2753）；k=4 → 4G 1 次 preempt；k=6 → 4M 8/8 clean（geo 1.2161）；k=7 → 4M 2/8 preempt；k=8（`BIG_DRAIN`）→ 4E/4G/4H/4I/4J 88 + 4L 8 + 4M 8 = **104 个 trial 0 preempt、0 quality**。**k 与安全性非单调**（k=3 是 quality 风险、k=7 是 preempt 风险、k=8 最稳），不能外推「k 越大越安全」。
+  2. **k=3 的正确性风险是间歇性的**：4L 面板同锚点 2/8 trial `mismatch=1`（`flags=["quality"]`），4M 面板 8/8 与验证臂 192/192 全对 → 不能因一轮 clean 就当安全；若要用 k=3 必须多轮重复验证 quality。
+  3. **4M 的 +5.63% 只是勉强过线**（逐批 min −0.56%、7/8 胜、sign p=0.035，弱于 4L 的 8/8、p=0.0039）→ **不作为 PR 推荐默认锚点**。
+  4. **PR 推荐口径更新**：主推荐 `PREDICT8`（4L：+7.56%，8/8 批胜，p=0.0039，面板 geo 1.3025，0 preempt/0 quality）；保守备选 `BIG_DRAIN`（104 trials 0 preempt，四轮 passed +1.81~+10.26%）；`BIG_FREE3` 不作默认。下一步 **4N**：同 4L 配置复跑一轮（`RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1 --episode 17`）确认 PREDICT8 的可复现性。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -689,14 +753,14 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **7 个真机 run 判定 `passed` 4/7**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`；4K（48 blocks DRAIN 负对照）**−6.58%** → `tok_gain/goodput/mean/ttft=false`（§8.14–§8.20）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；48 blocks 干净基线（4K native 139.86 tok/s、0 preempt）；审计见 §8.17、§8.20；`pool.py` 复算（§8.22）run 级（存储聚合 speedup）均值 **+7.54%**（sd 3.58%，t-CI [+3.09,+11.98]，3/5 通过），此前「+7.76%」为逐 run 批均值口径 | 可提 PR（主证据 4F + 4J + 4E/4H，4K 作负对照与机制边界如实披露）；push 403 需用户/有权限账号；下一候选已代码就绪（§8.21）：4L `PREDICT@56`（`RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1`，episode 15）与 4M `k=6/7@56`（`RSI_PANEL_FREE=1 RSI_PANEL_K=1`，episode 16），有卡即跑 |
+| ① | RSI 收益（最优先） | **9 个真机 run 判定 `passed` 6/9**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `BIG_FREE3`）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1` 锚点确认）**+10.00%**；4G（锁定 FREE4）**+6.25%** 但 preempt 1 → `no_preemption=false`；4I（DRAIN@56）**+1.81%** → `tok_gain/goodput=false`；4K（48 blocks DRAIN 负对照）**−6.58%** → `tok_gain/goodput/mean/ttft=false`（§8.14–§8.20）。**4L（56 blocks，`PREDICT8` = `BIG_DRAIN`+`lookahead=8`）+7.56%**、8/8 门 → `passed=true`（§8.23；面板 geo 1.3025 最高，8/8 批胜 p=0.0039，新主推荐锚点）；**4M（56 blocks，`RSI_PANEL_K=1`，锁定 `BIG_FREE3` k=3）+5.63%**、8/8 门 → `passed=true`（§8.24；但 k=7 出现 2/8 preempt、k=3 在 4L 有 2/8 `quality` mismatch → 不作默认锚点）。DRAIN@56 五轮 40 批合并 **+7.76%（CI [+5.45,+10.07]，36/40 批胜）**；48 blocks 干净基线（4K native 139.86 tok/s、0 preempt）；审计见 §8.17、§8.20；`pool.py` 复算（§8.22）run 级（存储聚合 speedup）均值 **+7.54%**（sd 3.58%，t-CI [+3.09,+11.98]，3/5 通过），此前「+7.76%」为逐 run 批均值口径 | 可提 PR（主证据 4F + 4J + 4E/4H，4K 作负对照与机制边界如实披露）；push 403 需用户/有权限账号；4L/4M 已跑完（§8.23/§8.24）；下一步 4N：同 4L 配置复跑一轮（`RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1 --episode 17`）确认 PREDICT8 可复现性（4L 是单轮 +7.56%） |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
 | ⑤ | Qwen4 专家路由统计 / EPLB | 未做：只做代码探查（§8.10）；`--enable-eplb` 与 dp>1 的 phase 互斥 | 单卡 tp2 起 `--enable-eplb`，读 `expert_load_pass/window` 命中分布，失衡再上冗余专家 |
 | ⑥ | G3 HF 小样本 logits 对齐 | 不可做：transformers 无 `qwen4_moe` modeling（§8.10） | 拿 Qwen4 官方 modeling 或改用引擎内部 teacher-forcing logits 作参考 |
 | ⑦ | 多卡 / 多负载扩展 | 容器只有 1 卡（2 davinci）：4/8 卡、dp4-ep4、dp2-ep2+tp2、PD 分离**资源不可行**；长上下文 SLO 拐点未做 | 申请多卡环境后按 §8.8 的 `chunk_sweep` + `bench` 直接扫 |
-| ⑧ | 文档 / patch | 本节 + §8.6–§8.22 已补；38 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
+| ⑧ | 文档 / patch | 本节 + §8.6–§8.24 已补；40 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
 
 ### 10.1 把 RSI 收益做出来的三条最可能路径（按性价比）
 > **2026-12-24 round 3 已试路径 1 + 路径 2（§8.11）**：k-slot 规则生效（343 次 slots 判定 / 328 hold）但 KV `free_slots` 多数为 0–2，`protected` 兜底后仍回落 `optimize` → prefill 仍 14 步/wave；8192 进动作空间后锁定 `BIG_SLOT3`、相对上轮锁 +5.72%，但 native 同预算 137.19 tok/s 仍领先 → `train` −7.96%。下面三条保留原推算供对照；新候选见 §8.11 末尾。
