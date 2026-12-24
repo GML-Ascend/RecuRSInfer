@@ -770,6 +770,17 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
   4. **失败样本如实披露**：DRAIN@56 六轮中 4G（锁 FREE4，1 次 preempt，+6.25%）、4I（+1.81%）两轮不通过；4N 自身第 6 批 −3.24%（7/8 胜）。
   5. **下一步**：4O = `PREDICT` 面板第 3 轮复跑（episode 18）继续加厚 DRAIN@56 样本；或实现 `paper-ideas-20261224.md` §五 的 P10（URGENCY slack 校准）/P12（KV 余量门，压 k=4/k=7 偶发 preempt）。
 
+### 8.26 候选代码（round 4Q 预留，未上机；2026-12-25 00:35 CST）：`k=5` 插值锚点 + `kv_reserve` 块余量门
+
+- **动机**：4M 的 k 插值（k=3/4/6/7/8 @56 blocks）里 k=4、k=7 各出现 1–2 次 preempt，k=6 一轮干净；`k=5` 是缺的那个点。另外 `BIG_FREE3` 在 4L/4N 两轮共 4/16 零分（2 `quality` + 2 `preemption`）说明 k≤4 时峰值 KV 预测偶发低估——需要一个比「多开一个整槽位」更细的安全余量旋钮。
+- **改动**（`recursinfer/experience.py`、`recursinfer/level2/scheduling/feedback.py`、`tests/test_experience.py`）：
+  - `GRID["slots"]` 增 `5`：`FREE5 = dict(START, slots=5, wait=0)`、`BIG_FREE5 = dict(FREE5, budget=8192)`。
+  - 新可选动作键 `kv_reserve ∈ (0, 3, 6)`（单位 KV blocks，`engine_policy` 的 optional 集合 + `GRID`）：`Feedback.decide` 的 slot 门把空闲槽位改成 `max(0, cap - guard - kv_reserve - occupied) // per`（`Feedback.free_slots(s, out, reserve=0)`），即要「`slots` 个整 prompt 槽位 **+** `kv_reserve` 个额外空块」才开门；默认 0 与旧动作逐位一致。
+  - 锚点 `SAFE3 = dict(BIG_FREE3, kv_reserve=6)`、`SAFE4 = dict(BIG_FREE4, kv_reserve=6)`（≈ 多留一个 prompt 的块数；mock 快照里每个 decoder 占 6 块）。
+  - 面板：`RSI_PANEL_FREE=1 RSI_PANEL_K5=1` → `(BIG_FREE5, BIG_FREE4, BIG_DRAIN, BIG_FREE3)`；`RSI_PANEL_FREE=1 RSI_PANEL_KV=1` → `(SAFE4, SAFE3, BIG_DRAIN, BIG_FREE3)`；其它面板顺序不变。
+  - 单测 `SlotCoalescingTests.test_k5_anchor_panel_and_block_reserve_gate`：`BIG_FREE5` n=2 开（free_slots 5）/ n=3 持（4）；`SAFE3` 在 n=4 持（free_slots 2，而 `BIG_FREE3` 为 3 → 开）、n=3 开；`SAFE4` n=3 持（3）、n=2 开（4）；`engine_policy(dict(START, kv_reserve=1))` 抛 `ValueError`；旧断言 `slots=5` 非法改为 `slots=1`。本地 `python -m unittest discover -s tests -q` → **135 tests OK (skipped=3)**。
+- **上机计划**：先跑 **4O** = `PREDICT` 面板第 3 轮复跑（不变代码，`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_PREDICT=1 --episode 18 --out /workspace/runs/rsi-q4-mix-18`，workspace 已备 `launch_mix18.sh` / `sum18.sh` / `chk18.sh` / `aud18.sh` / `mix18trim.sh` / `pull18_0..5.sh` / `pool18.sh`（7 份 report））把 DRAIN@56 加到 7 轮；再跑 **4P**（`RSI_PANEL_K5=1`）与 **4Q**（`RSI_PANEL_KV=1`），跑前用 `l1sync.ps1` 同步 3 个改动文件。若 k=5 干净且吞吐 ≥ DRAIN，可望在 0 preempt 下把 +8% 再提高；若 `SAFE3/SAFE4` 消掉 preempt 且吞吐不降，则作为「k<8 安全版」备选。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -786,14 +797,14 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 | 编号 | 事项 | 现状 | 下一步（可直接执行） |
 |---|---|---|---|
-| ① | RSI 收益（最优先） | **10 个真机 run 判定 `passed` 7/10**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `SLACK3`，干净 native 0 preempt）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1`）**+10.01%**、4L（56 blocks，`PREDICT8`）+7.56%、4M（56 blocks，`BIG_FREE3`）+5.63%、4N（56 blocks，`PREDICT` 面板复跑，锁定 `BIG_DRAIN`）**+9.01%**；失败 3 轮：4G（锁 FREE4，1 次 preempt）+6.25%、4I（DRAIN@56）+1.81%、4K（48 blocks DRAIN 负对照）−6.58%（§8.14–§8.25）。**DRAIN@56 六轮合并（`pool.py`，远端 6 份全量）**：run 级 **+7.78%**（sd 3.26%，t-CI [+4.36,+11.20]，4/6 通过）；批级 48 对 **+8.00%**（CI [+5.88,+10.11]，43/48 胜，p=6.84e-09）；逐 run 批均值 +8.00%（CI [+4.74,+11.26]）。**PR 默认锚点 `BIG_DRAIN`**（slots 8 / pack 10 / wait 0 / budget 8192，`KV_BLOCKS=56`），`PREDICT8` 为等价变体（两轮面板 geo 1.3025/1.2989 vs DRAIN 1.2753/1.3084，16/16 trial 有效），`BIG_FREE3` 不作默认（两轮 4/16 零分：2 `quality` + 2 `preemption`）；`PREDICT8`/`BIG_FREE3`/`FREE6/FREE7` 留在动作空间由学习器按轮选 | 可提 PR（主证据 4E/4H/4J/4L/4M/4N 六轮 passed + 4F 48 blocks 干净基线 + 4K 负对照，全量披露）；push 403 需用户/有权限账号；下一步 4O：`PREDICT` 面板第 3 轮复跑（episode 18）或实现 P10（URGENCY slack 校准）/P12（KV 余量门），见 `paper-ideas-20261224.md` §五 |
+| ① | RSI 收益（最优先） | **10 个真机 run 判定 `passed` 7/10**：4E（56 blocks + `BIG_DRAIN`）**+10.26%**、4F（48 blocks + `SLACK3`，干净 native 0 preempt）**+6.26%**、4H（56 blocks + `BIG_DRAIN` 复跑）**+9.35%**、4J（56 blocks `RSI_PANEL_DRAIN=1`）**+10.01%**、4L（56 blocks，`PREDICT8`）+7.56%、4M（56 blocks，`BIG_FREE3`）+5.63%、4N（56 blocks，`PREDICT` 面板复跑，锁定 `BIG_DRAIN`）**+9.01%**；失败 3 轮：4G（锁 FREE4，1 次 preempt）+6.25%、4I（DRAIN@56）+1.81%、4K（48 blocks DRAIN 负对照）−6.58%（§8.14–§8.25）。**DRAIN@56 六轮合并（`pool.py`，远端 6 份全量）**：run 级 **+7.78%**（sd 3.26%，t-CI [+4.36,+11.20]，4/6 通过）；批级 48 对 **+8.00%**（CI [+5.88,+10.11]，43/48 胜，p=6.84e-09）；逐 run 批均值 +8.00%（CI [+4.74,+11.26]）。**PR 默认锚点 `BIG_DRAIN`**（slots 8 / pack 10 / wait 0 / budget 8192，`KV_BLOCKS=56`），`PREDICT8` 为等价变体（两轮面板 geo 1.3025/1.2989 vs DRAIN 1.2753/1.3084，16/16 trial 有效），`BIG_FREE3` 不作默认（两轮 4/16 零分：2 `quality` + 2 `preemption`）；`PREDICT8`/`BIG_FREE3`/`FREE6/FREE7` 留在动作空间由学习器按轮选 | 可提 PR（主证据 4E/4H/4J/4L/4M/4N 六轮 passed + 4F 48 blocks 干净基线 + 4K 负对照，全量披露）；push 403 需用户/有权限账号；下一步 4O：`PREDICT` 面板第 3 轮复跑（episode 18，`launch_mix18.sh` 等脚本已备）；随后 4P/4Q：k=5 插值 / `kv_reserve` 块余量门（§8.26，代码+135 单测已过，待 `l1sync.ps1` 同步上机）；P10（URGENCY slack 校准）见 `paper-ideas-20261224.md` §五 |
 | ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
 | ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
 | ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
 | ⑤ | Qwen4 专家路由统计 / EPLB | 未做：只做代码探查（§8.10）；`--enable-eplb` 与 dp>1 的 phase 互斥 | 单卡 tp2 起 `--enable-eplb`，读 `expert_load_pass/window` 命中分布，失衡再上冗余专家 |
 | ⑥ | G3 HF 小样本 logits 对齐 | 不可做：transformers 无 `qwen4_moe` modeling（§8.10） | 拿 Qwen4 官方 modeling 或改用引擎内部 teacher-forcing logits 作参考 |
 | ⑦ | 多卡 / 多负载扩展 | 容器只有 1 卡（2 davinci）：4/8 卡、dp4-ep4、dp2-ep2+tp2、PD 分离**资源不可行**；长上下文 SLO 拐点未做 | 申请多卡环境后按 §8.8 的 `chunk_sweep` + `bench` 直接扫 |
-| ⑧ | 文档 / patch | 本节 + §8.6–§8.25 已补；41 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
+| ⑧ | 文档 / patch | 本节 + §8.6–§8.26 已补（§8.26 为 4Q 候选代码）；42 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
 
 ### 10.1 把 RSI 收益做出来的三条最可能路径（按性价比）
 > **2026-12-24 round 3 已试路径 1 + 路径 2（§8.11）**：k-slot 规则生效（343 次 slots 判定 / 328 hold）但 KV `free_slots` 多数为 0–2，`protected` 兜底后仍回落 `optimize` → prefill 仍 14 步/wave；8192 进动作空间后锁定 `BIG_SLOT3`、相对上轮锁 +5.72%，但 native 同预算 137.19 tok/s 仍领先 → `train` −7.96%。下面三条保留原推算供对照；新候选见 §8.11 末尾。

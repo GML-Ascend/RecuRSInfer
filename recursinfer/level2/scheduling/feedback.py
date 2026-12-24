@@ -140,6 +140,7 @@ class Feedback:
         coalesce = bool(candidate and candidate.get("coalesce"))
         slots = int(candidate.get("slots", 0)) if candidate is not None else 0
         lookahead = int(candidate.get("lookahead", 0)) if candidate is not None else 0
+        reserve_kv = int(candidate.get("kv_reserve", 0)) if candidate is not None else 0
         out = optimize(s, self.base, estimator=duration, priority=priority, whole=coalesce)
         plan = out["plan"]
         n = len(s["live"])
@@ -169,7 +170,7 @@ class Feedback:
             # ``protected`` gate only applies to the age-window rule below.
             aged = bool(age > 0 and max(s["ages"]) > age)
             eligible = bool(a and a < pack and decode_only and not aged)
-            free_slots = self.free_slots(s, out) if eligible else None
+            free_slots = self.free_slots(s, out, reserve_kv) if eligible else None
             if eligible:
                 delay = pure
                 gain = round(n * penalty - a * pure, 4)
@@ -247,10 +248,14 @@ class Feedback:
         return out
 
     @staticmethod
-    def free_slots(s, out):
-        """How many further prompts the free KV blocks can hold, at the peak-growth model."""
+    def free_slots(s, out, reserve=0):
+        """How many further prompts the free KV blocks can hold, at the peak-growth model.
+
+        ``reserve`` blocks (the action's ``kv_reserve``) are held back as extra headroom
+        before the remaining blocks are divided into prompt slots.
+        """
         sizes = tuple(s["sizes"])
         active = [(r[0], out["predictions"][j]["p90"]) for j, r in enumerate(s["live"])]
         occupied = peak_blocks(active, sizes)
         per = max(1, blocks(sizes, max(1, s["pending"][out["order"][0]][0])))
-        return max(0, s["cap"] - s["guard"] - occupied) // per
+        return max(0, s["cap"] - s["guard"] - reserve - occupied) // per

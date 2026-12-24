@@ -23,7 +23,13 @@ GRID = dict(
     # hold admission until ``slots`` KV slots are free so one fixed-cost prefill step can
     # admit a whole batch (see Feedback.decide).  It is an optional action key so action
     # dicts recorded before it existed stay valid.
-    slots=(0, 2, 3, 4, 6, 7, 8),
+    slots=(0, 2, 3, 4, 5, 6, 7, 8),
+    # Extra KV headroom (blocks) held back by the slot gate: free_slots subtracts it from
+    # cap - guard - peak growth before dividing by the blocks one prompt needs, so the gate
+    # waits for ``slots`` whole prompt slots *plus* ``kv_reserve`` spare blocks.  Finer than
+    # a whole extra slot: targets the occasional preemption of k=3/k=4 at 56 blocks.
+    # Optional like ``slots``.
+    kv_reserve=(0, 3, 6),
     # Deadline slack (ms) for the urgency rule in Feedback.decide: 0 disables it.  Optional
     # like ``slots`` so actions recorded before it existed stay valid.
     slack=(0, 1500),
@@ -92,12 +98,20 @@ BIG_FREE7 = dict(FREE7, budget=8192)
 # decode at 26 ms/token ~ one prefill step; 24 ~ 640 ms, a deliberately aggressive step).
 PREDICT8 = dict(BIG_DRAIN, lookahead=8)
 PREDICT24 = dict(BIG_DRAIN, lookahead=24)
+# Round 4Q: fill the k=5 gap of the slot-gate dose-response (k=3/4/6/7/8 measured; k=6 was
+# clean in 4M while both neighbours k=4 and k=7 preempted once) and price the block reserve
+# that the k=3 / k=4 preemptions suggest.  ``SAFE3`` / ``SAFE4`` are the same gates holding
+# back 6 extra KV blocks (~one prompt's worth) as headroom.
+FREE5 = dict(START, slots=5, wait=0)
+BIG_FREE5 = dict(FREE5, budget=8192)
+SAFE3 = dict(BIG_FREE3, kv_reserve=6)
+SAFE4 = dict(BIG_FREE4, kv_reserve=6)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
 
 def engine_policy(a):
-    required = GRID.keys() - {"slots", "slack", "lookahead"}
+    required = GRID.keys() - {"slots", "slack", "lookahead", "kv_reserve"}
     check(
         required <= a.keys() <= GRID.keys() | {"coalesce"}
         and ("coalesce" not in a or a["coalesce"] is True)
@@ -237,7 +251,10 @@ def panel(tried):
     ``BIG_FREE7`` with ``BIG_DRAIN`` and ``BIG_FREE3`` as references.  ``RSI_PANEL_PREDICT=1``
     (with FREE) spends them on the drain-tail look-ahead anchors ``PREDICT8`` (gate opens
     when the slowest decoder is predicted to have <= 8 tokens left), ``PREDICT24``,
-    ``BIG_DRAIN`` and ``BIG_FREE3``.  Gated so bundled
+    ``BIG_DRAIN`` and ``BIG_FREE3``.  ``RSI_PANEL_K5=1`` (with FREE) fills the k=5 slot-gate
+    gap with ``BIG_FREE5``, ``BIG_FREE4``, ``BIG_DRAIN`` and ``BIG_FREE3``.  ``RSI_PANEL_KV=1``
+    (with FREE) spends the panels on the KV block-reserve anchors ``SAFE4`` / ``SAFE3``
+    (``kv_reserve=6`` blocks of extra headroom at k=4 / k=3), ``BIG_DRAIN`` and ``BIG_FREE3``.  Gated so bundled
     history replays.
     """
     if os.environ.get("RSI_PANEL_DRAIN") == "1":
@@ -268,6 +285,14 @@ def panel(tried):
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_PREDICT") == "1":
         for anchor in (PREDICT8, PREDICT24, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_K5") == "1":
+        for anchor in (BIG_FREE5, BIG_FREE4, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_KV") == "1":
+        for anchor in (SAFE4, SAFE3, BIG_DRAIN, BIG_FREE3):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":

@@ -783,6 +783,83 @@ class SlotCoalescingTests(unittest.TestCase):
         self.assertEqual((SLACK3["slots"], SLACK3["slack"], SLACK3["budget"]), (3, 1500, 8192))
         self.assertEqual((SLACK2["slots"], SLACK2["slack"]), (2, 1500))
 
+    def test_k5_anchor_panel_and_block_reserve_gate(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE3,
+            BIG_FREE4,
+            BIG_FREE5,
+            GRID,
+            OUTPUTS,
+            SAFE3,
+            SAFE4,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        for action in (BIG_FREE5, SAFE3, SAFE4):
+            engine_policy(action)
+        self.assertIn(5, GRID["slots"])
+        self.assertEqual(GRID["kv_reserve"], (0, 3, 6))
+        self.assertEqual((BIG_FREE5["slots"], BIG_FREE5["wait"], BIG_FREE5["budget"]), (5, 0, 8192))
+        self.assertEqual((SAFE3["slots"], SAFE3["kv_reserve"], SAFE3["budget"]), (3, 6, 8192))
+        self.assertEqual((SAFE4["slots"], SAFE4["kv_reserve"]), (4, 6))
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, kv_reserve=1))
+        # The mock snapshot frees 6 blocks per decoder. k=5 opens with 2 decoders (free_slots
+        # 5) and holds with 3 (4). SAFE3 holds with 4 decoders (free_slots 2) where FREE3
+        # opens (3); SAFE4 only opens with 2 decoders (4) and holds with 3 (3).
+        open5 = self.model.decide(self.snap(2), [0], 0, BIG_FREE5)
+        self.assertFalse(open5["feedback"]["hold"])
+        self.assertEqual(open5["feedback"]["free_slots"], 5)
+        hold5 = self.model.decide(self.snap(3), [0], 0, BIG_FREE5)
+        self.assertTrue(hold5["feedback"]["hold"])
+        self.assertEqual(hold5["feedback"]["free_slots"], 4)
+        self.assertEqual(hold5["plan"]["admit"], 0)
+        plain3 = self.model.decide(self.snap(4), [0], 0, BIG_FREE3)
+        self.assertFalse(plain3["feedback"]["hold"])
+        self.assertEqual(plain3["feedback"]["free_slots"], 3)
+        safe3 = self.model.decide(self.snap(4), [0], 0, SAFE3)
+        self.assertTrue(safe3["feedback"]["hold"])
+        self.assertEqual(safe3["feedback"]["free_slots"], 2)
+        self.assertFalse(self.model.decide(self.snap(3), [0], 0, SAFE3)["feedback"]["hold"])
+        safe4 = self.model.decide(self.snap(3), [0], 0, SAFE4)
+        self.assertTrue(safe4["feedback"]["hold"])
+        self.assertEqual(safe4["feedback"]["free_slots"], 3)
+        open4 = self.model.decide(self.snap(2), [0], 0, SAFE4)
+        self.assertFalse(open4["feedback"]["hold"])
+        self.assertEqual(open4["feedback"]["free_slots"], 4)
+        # Actions without the key keep the unreserved free_slots (regression).
+        self.assertEqual(self.model.decide(self.snap(2), [0], 0, BIG_FREE4)["feedback"]["free_slots"], 5)
+        # Panels: K5 fills the k=5 gap; KV prices the 6-block reserve at k=4 / k=3.
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_K5": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE5)
+            more = [START] * 4 + [BIG_FREE5] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE4)
+            more += [BIG_FREE4] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_KV": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], SAFE4)
+            more = [START] * 4 + [SAFE4] * 4
+            self.assertEqual(suggest([record], x, more)["action"], SAFE3)
+            more += [SAFE3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        # Without the new flags the FREE panel order is unchanged (BIG_FREE3 first).
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+
     def test_slot_anchor_panels_and_budget_domain(self):
         import os
         from unittest.mock import patch
@@ -811,7 +888,8 @@ class SlotCoalescingTests(unittest.TestCase):
         self.assertEqual(BIG["budget"], 8192)
         self.assertEqual(BIG_SLOT3["slots"], 3)
         with self.assertRaises(ValueError):
-            engine_policy(dict(START, slots=5))
+            # k=5 joined the grid in round 4Q; 1 is still outside the action domain.
+            engine_policy(dict(START, slots=1))
         with self.assertRaises(ValueError):
             engine_policy(dict(START, budget=32768))
 
