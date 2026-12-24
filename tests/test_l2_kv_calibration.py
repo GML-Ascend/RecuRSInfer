@@ -1,0 +1,26 @@
+from unittest import TestCase
+
+from recursinfer.level2.kv.calibration import calibrate_prefix_policy, estimate_batch_prefix_overlap
+
+
+class PrefixCalibrationTests(TestCase):
+    def test_short_copy_workload_disables_prefix_mode(self):
+        # Simulate RecuRSInfer short digit-copy (mostly ~60 tok unique prompts)
+        seqs = [list(range(i * 100, i * 100 + 64)) for i in range(12)]
+        cfg = calibrate_prefix_policy(seqs, block_size=1152, match_unit=128, dp_size=1)
+        self.assertFalse(cfg["enable_prefix_mode"])
+        self.assertEqual(cfg["stats"]["estimated_hit_ratio"], 0.0)
+
+    def test_multiturn_agent_subblock_workload_enables_full_stack(self):
+        # 4 turns sharing a 768-token system prompt + unique 128-token suffixes
+        sys_prompt = list(range(1000, 1768))
+        seqs = [sys_prompt + list(range(5000 + t * 200, 5000 + t * 200 + 128)) for t in range(4)]
+        stats = estimate_batch_prefix_overlap(seqs, match_unit=128)
+        self.assertEqual(stats["subblock_hit_count"], 3)
+        self.assertGreater(stats["estimated_hit_ratio"], 0.6)
+
+        cfg = calibrate_prefix_policy(seqs, block_size=1152, match_unit=128, dp_size=4)
+        self.assertTrue(cfg["enable_prefix_mode"])
+        self.assertTrue(cfg["enable_subblock_checkpoint"])
+        self.assertTrue(cfg["enable_dp_prefix_route"])
+        self.assertEqual((cfg["instant_min"], cfg["low_min"], cfg["low_hits"]), (768, 512, 3))
