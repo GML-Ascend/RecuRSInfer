@@ -64,3 +64,32 @@ class GraphFlagTests(TestCase):
         validate_execution(base + ["--disable-prefix-caching"], obj)
         with self.assertRaises(ValueError):
             validate_execution(base, obj)
+
+
+class MixedWorkloadTests(TestCase):
+    def test_mixed_trace_shape_and_slo(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience_io import trace
+
+        with patch.dict(os.environ, {"RSI_WORKLOAD": "mixed"}):
+            rows = trace(20000100)
+            self.assertEqual(rows, trace(20000100))
+        self.assertEqual(len(rows), 24)
+        self.assertEqual([r["id"] for r in rows], list(range(24)))
+        self.assertEqual({tuple(r["slo"]) for r in rows}, {(3000, 120), (9000, 500)})
+        self.assertEqual(sum(r["max_tokens"] == 64 for r in rows), 8)
+        self.assertTrue(all(r["at_ms"] >= 0 for r in rows))
+        self.assertTrue(all(len(r["prompt"]) > 2000 for r in rows[:12]))
+
+    def test_summary_uses_row_slo(self):
+        from recursinfer.replay import summary
+
+        rows = [
+            dict(end_ms=1000, correct=True, ttft=50, tpot=10, slo=[100, 20], ids=[1, 2]),
+            dict(end_ms=1000, correct=True, ttft=500, tpot=10, slo=[100, 20], ids=[1, 2]),
+        ]
+        result = summary(rows, (6000, 700))
+        self.assertEqual(result["achieved"], 1)
+        self.assertEqual(result["total"], 2)

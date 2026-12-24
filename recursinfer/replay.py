@@ -157,6 +157,7 @@ def stream(url, item, start):
         times_ms=times,
         text=text,
         correct=text == item["answer"],
+        slo=item.get("slo"),
     )
 
 
@@ -166,7 +167,12 @@ def percentile(values, q=0.95):
 
 def summary(rows, slo):
     elapsed = max(r["end_ms"] for r in rows) / 1000
-    ok = sum(r["correct"] and r["ttft"] <= slo[0] and r["tpot"] <= slo[1] for r in rows)
+
+    def met(r):
+        limit = r.get("slo") or slo
+        return r["ttft"] <= limit[0] and r["tpot"] <= limit[1]
+
+    ok = sum(r["correct"] and met(r) for r in rows)
     return dict(
         goodput=ok / elapsed,
         achieved=ok,
