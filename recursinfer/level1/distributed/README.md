@@ -97,7 +97,16 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 | 正确数 | ≥ 原生，且无 preemption |
 | 单次运行时长 | 软约束 ≤ 60 min / plan（1 卡时配额，可配 `--max-hours`） |
 
-退出码：0 = 达标，2 = 任一 KPI 不达标。`rsi_bench` 的在线回放校验（`experience_trial.replay_decisions`）要求单调度器（`dp=1`，即 `tp2` / `tp2-ep`）；`dp2-ep2` 等 DP 方案用 §4.1 的 `bench.py` 对比（脚本会对 `dp>1` 直接报错提示）。
+退出码：0 = 达标，2 = 任一 KPI 不达标。在线回放校验（`experience_trial.replay_decisions`）原先要求单调度器，`dp>1` 方案（`dp2-ep2`）会被 `rsi_bench.py` 直接拒绝；2026-12-24 起事件流按调度器 `rank` 对齐（`scheduler._data_parallel_rank()` → `emit(rank=…)`，`replay_decisions` 分 rank 重放再合并状态，`experience_verify` 用 min/max 时间窗），`dp2-ep2` 已可进 `rsi_bench`（见 §8.7），`bench.py` 仍可用于纯并行方案扫测（§4.1）。
+
+可配环境变量（全部缺省关闭，不影响既有行为）：
+
+| 变量 | 作用 |
+|---|---|
+| `RSI_WORKLOAD=mixed` | 把 `replay.trace()` 换成「长短混合 + 行级 SLO + 突发到达」负载（§8.6） |
+| `RSI_PANEL_BUDGET=1` | 面板里把 `budget`（2048/4096）也纳入搜索 |
+| `RSI_PANEL_EAGER=1` | 先花一个面板试 hold-free 锚点 `EAGER`（`pack=1, wait=0`），再把 `pack=1`/`wait=0` 的角点开放给后验 |
+| `MAX_NUM_BATCHED_TOKENS` | `serve.sh` 的 `--max-num-batched-tokens`（缺省 4096，`chunk_sweep.py` 用它扫 chunk 预算） |
 
 ### 4.1 并行方案扫测（`bench.py`）
 
@@ -119,7 +128,16 @@ G2 改与「内置黄金答案」比（exact-match ≥ 99.0%），G3 跳过并�
 - `recursinfer/level1/distributed/migrate.py` — 自动迁移工具 CLI；
 - `recursinfer/level1/distributed/rsi_bench.py` — RSI 性能自动化 CLI 与报告；
 - `recursinfer/level1/distributed/bench.py` — 并行方案扫测 CLI 与报告；
+- `recursinfer/level1/distributed/chunk_sweep.py` — `--max-num-batched-tokens` 预算扫描（`decompose`/`summarise`/`sweep`/`markdown`，按 wave 回执拆「纯解码步」与「卡顿（prefill/混批）步」，见 §8.8）；
 - `recursinfer/level1/distributed/README.md` — 本文件。
+
+2026-12-24 新增（分支 `l1-dist/startup-parallel-plan` 上的 8 个提交）：
+
+- `recursinfer/experience_io.py` — `MIX_SLO`（interactive `(3000,120)` / batch `(9000,500)`）、`mix_trace(seed)`，`trace()` 按 `RSI_WORKLOAD=mixed` 门控；启动/验收负载可由环境变量从「同质短批」切到「长短混合 + 行级 SLO + 突发到达」；
+- `recursinfer/replay.py` — summary 读行级 `slo`（`r.get("slo")`）；
+- `recursinfer/scheduler.py`、`recursinfer/experience_trial.py`、`recursinfer/experience_verify.py`、`recursinfer/level1/distributed/rsi_bench.py` — `dp>1` 支持：事件带 `rank`，`replay_decisions` 分 rank 重放后合并状态，时间窗取 min/max，删 `dp!=1` 拒绝闸；
+- `recursinfer/experience.py` — 新增 hold-free 锚点 `EAGER=dict(START, pack=1, wait=0)`，`panel(tried)` 在 `RSI_PANEL_EAGER=1` 时先出 `EAGER` 再把 `pack`/`wait` 角点开放；`RSI_PANEL_BUDGET=1` 时把 `budget` 纳入面板；
+- `serve.sh` — `--max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-4096}"`。
 
 新增测试（集中测试命名）：
 
@@ -268,6 +286,103 @@ KPI gates：`tok_gain=False`（+1.78% < +5%）、`goodput=True`、`mean_ms=True`
 - 收益只有 +1.78%：验收工作负载是满并发（16 seqs）短批，默认 `Policy(seqs=16, budget=4096)` 已接近最优，ReplayScheduler 的准入/组批可调空间很小（Qwen3.6 同一套是 +13.37%）；`frozen`（+1.85%）与 `train`（+1.78%）几乎一致，其余 KPI 门都过，只差吞吐门。
 - 插曲：0.35 栈上 `rsi_bench` 首跑停在 `graph.record → validate_execution`（`ValueError: Graph configuration`）——vLLM 0.35 把 `--no-enable-prefix-caching` 改名 `--disable-prefix-caching`。`level1/graph/execution.py` 已改为两种写法都接受（旧名兼容），`serve.sh` 原本就按 `vllm serve --help` 自动选。
 
+### 8.6 异质负载 RSI（`RSI_WORKLOAD=mixed`）与策略空间扩展（`RSI_PANEL_EAGER=1`）— `runs/rsi-q4-mix-01` / `rsi-q4-mix-02`
+
+**动机**：`rsi-q4-01`（§8.5）在「同质满并发短批」上只拿 +1.78%——默认 `Policy(seqs=16, budget=4096)` 已近最优，调度器没有发挥空间。
+本轮把验收负载换成「长短混合 + 不同 SLO / 优先级 + 突发到达」并在策略空间里加入 coalescing / aging 的角点。
+
+**负载**（`experience_io.mix_trace(seed)`，24 条 / wave）：
+
+- 16 条长：prompt 尾部加 `" x" * 960`（约 950–1100 token），`max_tokens=128`，SLO `(3000 ms, 120 ms)`；
+- 8 条短：原始短 prompt（约 100–130 token），`max_tokens=64`，SLO `(9000 ms, 500 ms)`；
+- 到达：`t=0` 先到 12 长 + 4 短，`t=gap` 再到 4 长 + 4 短，`gap = (120, 400, 800, 1400)[seed % 4]`（突发程度按 seed 变化）。
+
+**两轮结果**（`--plans tp2 --episode 2 --rounds 16 --test-batches 8`，同一组 test seeds 20000200..207）：
+
+| 运行 | 臂 | 吞吐 tok/s | 相对 native | goodput req/s | TTFT ms | 最差 TPOT ms | 平均时延 ms | 正确 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| mix-01 (`RSI_PANEL_BUDGET=1`) | native | 135.84 | +0.00% | 3.144 | 4411.4 | 61.9 | 3680.9 | 192/192 |
+| | frozen | 117.72 | −13.34% | 2.759 | 5184.2 | 107.0 | 4159.7 | 192/192 |
+| | cold | 122.84 | −9.57% | 2.861 | 4967.6 | 73.3 | 4040.2 | 192/192 |
+| | train | 123.59 | −9.02% | 2.897 | 4938.0 | 72.9 | 4025.6 | 192/192 |
+| mix-02 (`+RSI_PANEL_EAGER=1`) | native | 133.29 | +0.00% | 3.065 | 4555.2 | 67.6 | 3756.0 | 192/192 |
+| | frozen | 121.96 | −8.50% | 2.912 | 4962.3 | 109.5 | 3996.2 | 192/192 |
+| | cold | 126.12 | −5.38% | 2.956 | 4835.0 | 74.6 | 3952.2 | 192/192 |
+| | **train** | **128.34** | **−3.71%** | **3.084** | 4678.9 | 71.4 | 3833.5 | 192/192 |
+
+两轮 gates 都 `passed=false`：mix-02 的 `tok_gain=False`（−3.71% < +5%）、`mean_ms=False`、`ttft_ms=False`、`adoption=False`；但 `goodput=True`（3.084 > 3.065，**第一次在 mixed 负载上 goodput 赢过 native**）、`worst_tpot_ms=True`（71.4 ≤ 700）、`correct=True`、`no_preemption=True`。
+两轮锁定策略都是 `START = (pack=4, wait=12, reserve=192, rank=fifo, seqs=16, budget=4096, watermark=0.0, coalesce=true)`。
+
+**面板轨迹（mix-02，score = 相对 frozen 的几何均值，`report.json.trials`）**：
+
+| 面板 | 动作 | train/cold 逐 seed score | 面板几何均值 |
+|---|---|---|---:|
+| P1 | START `p4 w12 fifo b4096` | 1.000 / 1.075 / 1.003 / 1.027（train） | ≈1.03 |
+| P2 | `EAGER` `p1 w0` | 1.053 / 1.037 / 0.986 / 0.979 | ≈1.01 |
+| P3 | `p10 w0 short b4096` | 0.890 / 0.976 / 1.073 / 1.123 | ≈1.01 |
+| P4 | `p1 w22 long b4096` | 1.020 / 0.966 / 1.035 / 0.873 | ≈0.97 |
+
+**归因（engine.jsonl 拆解，8 个 test-train wave）**：
+
+| 量 | 值 |
+|---|---|
+| wave 墙钟 | 6.58 s（147 步：decode 133 步 + prefill/混批 14 步） |
+| decode 步 | 25.5 ms/步 → 3.40 s/wave，均并发 5.7（上限 7） |
+| prefill（卡顿）步 | 227 ms/步 → 3.18 s/wave，**与 token 数几乎无关**：≤500 tok 222 ms，500–1500 tok 215 ms，1500–2500 tok 252 ms，2500–5000 tok 251 ms |
+| 每 wave prefill 步数 | 14 步（26 次准入；理论最少 ~6 步：4096 预算一次最多 3 条长 prompt 3.3k tok，7 个 KV 槽位需要 3 步装完） |
+| 单步 token | 1×长 ≈1.1k（53 次）、短 ≈0.1k（27 次）、2×长 ≈2.2k（21 次）、3×长 ≈3.3k（11 次） |
+
+- 即 **瓶颈不是 token 吞吐、是「每一步的固定开销」**：每次 prefill 步 ~227 ms，14 步/wave 占 3.18 s（48%）。
+- `Feedback.decide` 的 coalesce hold（`gain>0 and used<0.75*room and n>=a`）要求 `max(ages) <= wait`：16 条在 t=0 一起到达，等槽位时 age 很快超过 12 → hold 失效，退化成「一有槽位就准入」；且 `used<0.75*room` 在 running 偏低时才会成立。想真正合并准入，需要更大的 `wait` 窗口或者「等到 ≥k 个槽位空出来再一次准入」的新规则，本轮面板里 `p10/w22` 等角点均未在 lock 上赢过 START。
+- `EAGER` 锚点（`pack=1, wait=0`，永 hold）把 train 从 −9.02% 拉到 −3.71%——同机跨运行噪声约 ±3%（native 135.84 vs 133.29，same seeds），所以两者差距大部份来自 hold 的拖累；但 EAGER 面板自身在 lock 时没有赢过 START。
+
+### 8.7 `dp2-ep2` 进 `rsi_bench`（`runs/rsi-q4-dp2-01`，`--plans dp2-ep2 --episode 3 --rounds 4 --test-batches 4`）
+
+| 策略 | 吞吐 tok/s | 相对 native | goodput req/s | TTFT ms | 最差 TPOT ms | 平均时延 ms | 正确 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| native | 152.23 | +0.00% | 5.341 | 1032.7 | 153.8 | 1787.0 | 64/64 |
+| frozen | 139.99 | −8.04% | 4.912 | 1550.9 | 117.0 | 2047.1 | 64/64 |
+| cold | 147.82 | −2.90% | 5.187 | 1218.4 | 114.7 | 1865.8 | 64/64 |
+| train | 142.59 | −6.34% | 5.003 | 1238.5 | 101.6 | 1964.0 | 64/64 |
+
+gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot_ms=True, correct=True, no_preemption=True, adoption=False` → `passed=false`。
+`locked`（train/cold 同）= `{pack:4, wait:12, reserve:192, rank:"fifo", seqs:16, budget:4096, watermark:0.0, coalesce:true}`。
+
+- **dp>1 事件流对齐验证通过**：`runs/rsi-q4-dp2-01/plan-dp2-ep2/runs/joint/engine.jsonl` 3773 行，`rank` 事件数 `{1: 1918, 0: 1855}`，`replay_decisions` 分 rank 重放 + `merged_state` 校验、`experience_verify` 时间窗 min/max 全流程无报错。
+- 结论：dp2-ep2 下 RSI 的训练/验收流程跑通；但调度策略仍输给原生 vLLM（−6.34%），与 tp2 同因（同质短批 + coalesce hold 拖累）。
+
+### 8.8 chunk 预算扫描（`chunk_sweep.py`，dp2-ep2，native 臂，6 wave + 1 warmup，seed 20261223）
+
+命令：`python -m recursinfer.level1.distributed.chunk_sweep --model <staged> --out runs/chunk-q4-0X --spec dp2-ep2 --budgets 4096,2048,1024,512`（第二轮 `--budgets 8192,16384`）
+`MAX_NUM_BATCHED_TOKENS` → `serve.sh --max-num-batched-tokens`；每档起一次服务，跑同一组 wave，按回执拆 `纯解码步`（tokens ≤ running）与 `卡顿（prefill/混批）步`（tokens > running，间隔 ≥100 ms）。
+
+| chunk | tok/s | goodput | TTFT p95 ms | TPOT p95 ms | 纯解码步中位 ms | 卡顿次数 | 卡顿均值 ms | 卡顿占比 | 正确 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 95.83 | 11.853 | 1145.1 | 74.7 | 28.3 | 90 | 226.3 | 55.6% | 95/96 |
+| 2048 | 85.72 | 10.715 | 1307.9 | 94.3 | 28.7 | 174 | 227.7 | 73.8% | 96/96 |
+| 1024 | 69.67 | 8.618 | 1747.2 | 152.0 | 28.7 | 244 | 232.9 | 82.4% | 95/96 |
+| 512 | 52.16 | 6.520 | 2410.4 | 252.7 | 28.5 | 389 | 228.2 | 91.8% | 96/96 |
+| 8192 | 95.81 | 11.976 | 1197.3 | 79.6 | 28.4 | 90 | 219.9 | 54.5% | 96/96 |
+| 16384 | 94.81 | 11.728 | 1224.3 | 75.9 | 28.6 | 89 | 246.5 | 57.0% | 95/96 |
+
+结论（存档 `l1-dist-runs/chunk-budget-sweep-20261224.md`）：
+
+1. 4096–16384 是平台期（~95 tok/s），调大预算不再涨；调小必亏（512 → 52.16 tok/s，−45.6%），卡顿次数线性增（90 → 174 → 244 → 389）。
+2. **单次卡顿成本恒定 ≈220–250 ms，与 chunk 大小无关**（512 一档 228 ms，16384 一档 246 ms）；纯解码步中位 28.3–28.7 ms 也不变。
+3. 卡顿次数 ≈15 次/wave ≈ 每准入 1 个请求 1 次（48 KV blocks / 每请求 6 blocks〔1 ring + 1 attention（n≤1152）+ 4 固定〕 → 并发上限 7）。
+4. **要 TPOT p95 ≤ 70 ms 只能减少卡顿次数（合并准入 / prefill 批处理）或降单次卡顿（prefill/decode 解耦、PD 分离）——调 chunk 无用**。本轮 dp2-ep2 的 TPOT p95 最好 74.7 ms（4096），距 70 还差 4.7 ms。
+
+### 8.9 阶段感知并行上限（`l1-dist-runs/stage-aware-20261224.md`）
+
+- 实测强项：prefill 看 dp2-ep2（TTFT p95 1270.6 ms），decode 看 tp2（TPOT p95 62.3 ms）。
+- 以两方案各自最好的阶段数据做合成上限：`1 / (1/1270.6 + ...)` 类估算只给出 **+0.7% ~ +0.9%** 的理论增益（远小于 noise），且需要运行时切换并行（Moebius 式），本模块只做启动期计划 → **不做**，只留档。
+
+### 8.10 G3 / EPLB 现状（未完成项的证据）
+
+- **G3（HF 参考 logits 对齐）**：模型 `config.json` 是 `architectures=['Qwen4MoeForConditionalGeneration']` / `model_type='qwen4_moe'`（`migrate.prepare()` 后为 `Qwen4ExpForConditionalGeneration` / `qwen4_exp`），venv 里 transformers 5.25.1 只有 `qwen4_exp` 相关配置类、没有 `qwen4_moe` 的 modeling 实现，模型目录也没有 `modeling_*.py` → **HF 参考拿不到**，G3 维持 `reference=unavailable`。本轮 `migrate-q4-08` 已通过其他闸门（G0/G1/G2/G4）`passed=true`。
+- **EPLB**：vllm_ascend 0.35 有 `EplbConfig(load_collection_phase='all', mode='dynamic')`、`--enable-eplb`、`PlacementExporter`（`min_peak_to_mean_ratio`）与 `expert_load_pass/window` 统计；但 `load_collection_phase != 'all'` 与 `dp>1` 互斥（会被强制回 `'all'`）、`expert_placement_path` 需 static 模式，`serve.sh` 目前没有 EPLB 开关 → **本轮未启用，未统计 Qwen4 256 专家（top-8 / 40 层，hidden 2048）的路由命中分布**。
+- 模型 config 关键值（留档）：`text_config`: `num_experts=256, num_experts_per_tok=8, num_hidden_layers=40, hidden_size=2048, moe_intermediate_size=512, shared_expert_intermediate_size=512, vocab_size=248320`；`vision_config.hidden_size=1152`。
+
 ## 9. 论文依据（方法 → 本模块落点）
 
 | 论文 / 系统 | 核心方法 | 本模块落点 |
@@ -279,3 +394,22 @@ KPI gates：`tok_gain=False`（+1.78% < +5%）、`goodput=True`、`mean_ms=True`
 | DeepSpeed-MoE / PR-MoE (ICML'22)、DeepSeek-V3 (arXiv:2412.19437) | 专家并行（EP）替代张量并行（TP）削减每卡参数与通信；EP 通信开销主导的分析 | `tp2-ep`（−25.9% / −28.9%）与 `dp2-ep2`（+47.7% / +108.0%）的量化对照：TP 逐层 all-reduce 叠加 EP all-to-all 是负收益；结论是把注意力层留为 DP、只把 256 个 MoE 专家按 EP=2 切分 |
 | vLLM / PagedAttention (SOSP'23) | 分页 KV cache 与前缀缓存复用 | `serve.sh` 显式关闭前缀缓存（0.30 用 `--no-enable-prefix-caching`，0.35 自适应为 `--disable-prefix-caching`）、`KV_BLOCKS → --num-gpu-blocks-override`，避免跨批前缀命中污染性能对照 |
 | Llumnix (OSDI'24) | 运行期动态重调度与负载迁移 | 范围边界：L1-DIST 只在启动期确定并行度/分片/通信域（`plan.validate` 做拓扑检查）；运行期动态重调度属上层 RSI 实验（EWSJF、Chunked-Prefill Aging+APC、P-PAS、VelServe），不在本模块 |
+
+## 10. 未完成事项与下一步（2026-12-24 收尾，容器已关机）
+
+| 编号 | 事项 | 现状 | 下一步（可直接执行） |
+|---|---|---|---|
+| ① | RSI 收益（最优先） | tp2 标准负载 +1.78%（门 +5%）；mixed −9.02% → −3.71%；dp2-ep2 −6.34%；均 `passed=false` | 见下 3 条 |
+| ② | `rsi_bench` dp>1 | **已完成**：按 rank 对齐 + 真机 dp2-ep2 跑通（§8.7） | 无 |
+| ③ | dp2-ep2 TPOT 拆解 + chunk 扫描 | **已完成**（§8.8）：chunk 4096→16384 平台期，单次卡顿 220–250 ms 与 chunk 无关；TPOT p95 74.7 距 70 差 4.7 ms；吞吐 +15% 未达 | 降卡顿次数（合并准入）或 PD 分离 |
+| ④ | 阶段感知并行上限 | 已算：上限 +0.7~0.9% → 不做（§8.9） | — |
+| ⑤ | Qwen4 专家路由统计 / EPLB | 未做：只做代码探查（§8.10）；`--enable-eplb` 与 dp>1 的 phase 互斥 | 单卡 tp2 起 `--enable-eplb`，读 `expert_load_pass/window` 命中分布，失衡再上冗余专家 |
+| ⑥ | G3 HF 小样本 logits 对齐 | 不可做：transformers 无 `qwen4_moe` modeling（§8.10） | 拿 Qwen4 官方 modeling 或改用引擎内部 teacher-forcing logits 作参考 |
+| ⑦ | 多卡 / 多负载扩展 | 容器只有 1 卡（2 davinci）：4/8 卡、dp4-ep4、dp2-ep2+tp2、PD 分离**资源不可行**；长上下文 SLO 拐点未做 | 申请多卡环境后按 §8.8 的 `chunk_sweep` + `bench` 直接扫 |
+| ⑧ | 文档 / patch | 本节 + §8.6–8.10 已补；22 提交 patch 在 `E:\year_program\l1-dist-startup-parallel-plan.patch` | 有提升证据后再 PR |
+
+### 10.1 把 RSI 收益做出来的三条最可能路径（按性价比）
+
+1. **让「合并准入」真正生效**：现在 `Feedback.decide` 的 coalesce hold 受 `max(ages) <= wait` 限制（16 条同时到达→age 很快超窗→hold 失效→一有空槽就准入→14 个 prefill 步/wave）。新规则应是「等到 ≥k 个槽位空出来再一次准入」（k=2–3），并允许 age 超过 wait（用 `gain = n*penalty - a*pure` 判定已经含了 delay 成本）。预计 prefill 步 14 → 6–8 → wave 6.58 s → 4.9–5.4 s（**+22%~+34%**）。
+2. **把预算（`max_num_batched_tokens`）从 4096 放到 8192 并让它进 RSI 的动作空间**：4096 时一步最多 3 条长 prompt（3.3k tok），7 槽位需 3 步；8192 可一步装满 7 条（7.7k tok）→ 4 批 × 1 步 = 4 个 prefill 步/wave。注意 native 是同引擎同预算，所以这属于「控制器选配置」的收益，需要同时给 native 相同预算基线才算公平对照（`replay.Policy` 的 `budget <= 4096` 需同时放开）。
+3. **降单次卡顿**：227 ms/步是 aclnn 调度固定开销，policy 层动不了；只能靠 prefill/decode 解耦（PD 分离，需第二张卡）或更少的 prefill 步（即路径 1）。
