@@ -168,3 +168,96 @@ python -m recursinfer.operator_run check \
 python -m recursinfer.operator_audit --source runs/profile \
   --root runs/operator-check --output runs/operator-summary.json
 ```
+
+## 按需采样新负载或退化批次
+
+### 离线验证触发策略
+
+在仓库根目录运行下列命令。单元测试使用模拟时钟和模拟服务，无需设备或模型。
+
+```bash
+python -m unittest discover -s tests -p 'test_l0_verify_*.py' -v
+```
+
+保持默认三请求采样入口。也可由隔离实验的控制程序显式接入
+[CapturePolicy](../recursinfer/operator_monitor.py)。每个部署保留一个实例，串行输入
+未开启 Profiler 时生成的可信本地 `waves/*.json` 记录，按可比较的负载分组。
+下面的离线示例用合成指标演示一次触发。实际使用时由控制程序把批次文件路径和触发原因
+交给独立工作进程，避免阻塞推理。
+
+```python
+from recursinfer.operator_monitor import CapturePolicy
+
+monitor = CapturePolicy(clock=lambda: 0)
+bucket = (16, "short", 256, "default")
+baseline = {"tok_s": 100, "ttft": 200, "tpot": 10, "correct": 16, "total": 16}
+monitor.register(bucket, baseline)
+pending = []
+for i, latency in enumerate([10, 11, 11, 11, 11]):
+    wave = dict(baseline, wave=f"example-{i}", tpot=latency)
+    print(monitor.observe(bucket, wave, lambda reason, row: pending.append((reason, row["wave"]))))
+print(pending)
+```
+
+依次输出 `stable`、`watch`、`watch`、`tpot`、`cooldown`，仅提交
+`[('tpot', 'example-3')]`。固定时钟用于复现冷却期，实际监测使用默认的 `CapturePolicy()`。
+
+建议用并发档、输入输出长度档和调度配置组成 bucket。已知负载可用
+`monitor.register(bucket, baseline)` 预先登记。新负载第一次触发，成功提交后以当前
+指标为基准。已知负载在同一指标连续三次退化超过 5% 时触发，指标包括输出吞吐、
+P95 TTFT 和 P95 TPOT。默认全局冷却 300 秒，提交失败也限频。冷却期的观测不累计，
+未登记的负载需在冷却结束后再次出现。状态保存在内存中，服务不会默认启动监控线程。
+
+### 隔离回放真实批次
+
+按[运行指南](RUNNING.md#真机环境)设置模型和两个空闲设备。将 `WAVE_FILE` 指向原实验的
+`waves/<wave>.json` 完整文件。上面的合成指标无法用于真实重放。每次使用新目录和空闲端口。
+
+```bash
+python -m recursinfer.operator_run capture \
+  --model "$MODEL" --devices "$ASCEND_RT_VISIBLE_DEVICES" \
+  --root runs/l0-verify/resample-001 --port 18149 --wave "$WAVE_FILE" --reason tpot
+```
+
+可选原因包括 `new_load`、`throughput`、`ttft` 和 `tpot`。`--wave` 和 `--reason` 须成对使用。
+启动前核对请求摘要、输出摘要和调度参数。有逐请求记录时，用 Token ID 重算输出摘要。
+先关闭 Profiler 按原策略重放，输出不符时停止。采样期间回放异常也会请求关闭 Profiler。
+两轮的请求、策略、输出及正确性检查通过后才写入 `profile-run.json`，其中 `reason` 标明
+触发原因。等到 `PROFILE_READY` 再发布任务。失败后保留日志，排查原因后换新目录重试。
+
+正式验收关闭 Profiler。原请求对照核对采样时的调度策略，独立留出测试使用默认策略。
+队列与拓扑沿用现有 TP2 约束。
+监控只识别负载档变化，并未从服务指标推断新算子 Shape。单算子数据另见
+[本地回放与切换接口](../recursinfer/level0/operators/README.md)。
+
+### 按顺序处理一组批次
+
+[独立控制程序](../recursinfer/operator_control.py)按命令行顺序读取同一部署下的完整批次文件。
+使用 `peak_running`、批内最长输入和实际输出 Token 数各自向上取整到 2 的幂、规范化调度策略摘要分组。
+输入须来自未开启 Profiler 的自定义调度服务，包含逐请求 `rows`。原生服务及采样批次不参与监测。
+
+```bash
+python -m recursinfer.operator_control --root runs/l0-verify/decisions-01 \
+  --interval 60 "$WAVE_A" "$WAVE_B"
+```
+
+默认仅在逻辑时钟上推演，`--interval` 表示相邻观测间隔秒数。不启动服务。
+`decisions.json` 给出顺序、批次编号、分组、决定和是否执行。可用 `--threshold`、
+`--consecutive`、`--cooldown` 调整阈值、持续次数和冷却秒数。
+
+```bash
+python -m recursinfer.operator_control --root runs/l0-verify/controller-01 \
+  --execute --devices "$ASCEND_RT_VISIBLE_DEVICES" --model "$MODEL" --port 18149 \
+  "$WAVE_A" "$WAVE_B"
+```
+
+显式执行使用单调时钟。控制程序在新目录保存触发批次副本，逐个启动隔离的 capture 子进程，
+等待该进程退出并释放两台逻辑设备后才处理下一批。不要在推理线程内运行控制程序。
+子进程异常时将失败原因写入决定文件并退出。排查日志后使用新目录重试。每次启动都重新建立基线。
+
+### 核对候选回执和最终判定
+
+沿用前文的 receive 和 verify。配对完成后 `verdicts/<receipt_sha256>.json` 的
+`rejections` 列出质量、达标吞吐、加速比或演练限制。基线输出不稳定等导致验收提前终止时，
+检查 `verdicts/failure-*.json`。[离线联调测试](../tests/test_l0_verify_control.py)用模拟服务
+串联快照重读、回执、服务判定及进程内回滚。模拟时钟和模拟服务的结果不能用于部署。

@@ -1,17 +1,25 @@
 """Read-only operator profiling on an isolated loopback test service."""
 
 import argparse
-import fcntl
+from dataclasses import asdict
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+from .acceptance import compatible
 from .operator_graph import inspect_service
-from .replay import Policy, Replay, save, workload
+from .records import check
+from .replay import SLO, Policy, Replay, digest, save, workload
 
 
-def capture(root, port, seed=401):
-    service = Replay(root, port, (6000, 700))
-    trace = workload(seed, 3, 8, 8, 420)
+def capture(root, port, seed=401, *, trace=None, policy=None, reason="manual", expected_hash=None):
+    """Record one wave only after both runs match the requested workload."""
+    import fcntl
+
+    service = Replay(root, port, SLO)
+    if trace is None:
+        trace = workload(seed, 3, 8, 8, 420)
+    if policy is None:
+        policy = Policy()
 
     def rpc(action):
         req = Request(f"http://127.0.0.1:{port}/{action}_profile", data=b"", method="POST")
@@ -20,18 +28,29 @@ def capture(root, port, seed=401):
 
     with (root / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if (root / "profile-run.json").exists() or list((root / "profile").rglob("kernel_details.csv")):
+        if (root / "profile-run.json").exists() or list(
+            (root / "profile").rglob("kernel_details.csv")
+        ):
             raise ValueError("Use a fresh profile directory")
         runtime = inspect_service(root, port, profiling=True)
-        anchor = service.run(Policy(), trace, "operator-reference")
+        anchor = service.run(policy, trace, "operator-reference")
+        check(
+            anchor["correct"] == anchor["total"] == len(trace) > 0
+            and anchor["trace_hash"] == digest(trace)
+            and anchor["policy"] == asdict(policy)
+            and (expected_hash is None or anchor["output_hash"] == expected_hash),
+            "Unprofiled reference differs from source wave",
+        )
         rpc("start")
         try:
-            profile = service.run(Policy(), trace, "operator-profile")
+            profile = service.run(policy, trace, "operator-profile")
         finally:
             rpc("stop")
-        if anchor["output_hash"] != profile["output_hash"] or profile["correct"] != len(trace):
-            raise ValueError("Profiled outputs changed")
-        save(root / "profile-run.json", dict(reference=anchor, profile=profile, runtime=runtime))
+        check(compatible(profile, anchor), "Profiled wave differs from reference")
+        save(
+            root / "profile-run.json",
+            {"reference": anchor, "profile": profile, "runtime": runtime, "reason": reason},
+        )
 
 
 if __name__ == "__main__":

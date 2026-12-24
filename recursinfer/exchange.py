@@ -9,12 +9,30 @@ from statistics import median
 from uuid import uuid4
 
 from .acceptance import compatible, gate
-from .level0.bridge.queue import profile_rows as profile_rows
-from .level0.bridge.queue import publish, publish_once, receive, validate, wait_one
+from .level0.bridge.queue import (
+    profile_rows,
+    publish,
+    publish_once,
+    receive,
+    validate,
+    wait_one,
+)
 from .operator_graph import MODE, inspect_service, signature
 from .records import check as demand
 from .records import read
-from .replay import Policy, Replay, digest, save, workload
+from .replay import SLO, Policy, Replay, digest, save, workload
+
+__all__ = [
+    "main",
+    "profile_rows",
+    "publish",
+    "publish_once",
+    "receive",
+    "replay_check",
+    "validate",
+    "verify_candidate",
+    "wait_one",
+]
 
 
 def verify_candidate(root, queue, sha, deployment, pairs=5, dry=False):
@@ -81,20 +99,35 @@ def verify_candidate(root, queue, sha, deployment, pairs=5, dry=False):
             all(signature(s, profiling=False) == launch for s in services),
             "Unmatched engine settings",
         )
-        clients = [Replay(path, port, (6000, 700)) for path, port in zip(roots, ports)]
-        return replay_check(root, queue, sha, pairs, dry, task, clients, services=services)
+        clients = [Replay(path, port, SLO) for path, port in zip(roots, ports)]
+        return replay_check(
+            root,
+            queue,
+            sha,
+            pairs,
+            dry,
+            task,
+            clients,
+            services=services,
+            sample=profile["profile"],
+        )
 
 
-def replay_check(root, queue, sha, pairs, dry, task, clients, *, services=None):
+def replay_check(root, queue, sha, pairs, dry, task, clients, *, services=None, sample=None):
     demand(
         clients[0].identity and clients[0].identity == clients[1].identity,
         "Cache or engine limits differ",
     )
-    workload0 = read(root / "waves" / (task["profile_wave"] + ".json"))["trace"]
+    source = read(root / "waves" / (task["profile_wave"] + ".json"))
+    if sample is not None:
+        demand(source.get("policy") == sample.get("policy"), "Original policy changed")
+    workload0 = source["trace"]
+    policy = Policy(**source.get("policy", {}))
     demand(digest(workload0) == task["trace_hash"], "Wrong original trace")
-    originals = [c.run(Policy(), workload0, "operator-parity") for c in clients]
+    originals = [c.run(policy, workload0, "operator-parity") for c in clients]
     demand(
         compatible(originals[1], originals[0])
+        and (sample is None or compatible(originals[0], sample))
         and originals[0]["output_hash"] == task["output_hash"],
         "Original request parity failed",
     )
@@ -110,26 +143,27 @@ def replay_check(root, queue, sha, pairs, dry, task, clients, *, services=None):
             for k in ([0, 1] if j % 2 == 0 else [1, 0])
         }
         results.append([rows[0], rows[1]])
-    passed, reason = gate(results, task["constraints"]["minimum_gain"], noise)
+    floor = task["constraints"]["minimum_gain"]
+    passed, reason = gate(results, floor, noise)
     speed = median(a["seconds"] / b["seconds"] for a, b in results)
-    passed = (
-        passed
-        and speed > 1 + task["constraints"]["minimum_gain"]
-        and sum(a["seconds"] > b["seconds"] for a, b in results) > pairs / 2
-        and not dry
-    )
-    result = dict(
-        task_id=task["task_id"],
-        receipt_sha256=sha,
-        passed=passed,
-        dry_run=dry,
-        original=originals,
-        pairs=results,
-        controls=checks,
-        noise=noise,
-        goodput_gate=reason,
-        speedup=speed,
-    )
+    failures = [] if passed else [reason]
+    if not (speed > 1 + floor and sum(a["seconds"] > b["seconds"] for a, b in results) > pairs / 2):
+        failures.append("insufficient paired speedup")
+    if dry:
+        failures.append("dry run")
+    result = {
+        "task_id": task["task_id"],
+        "receipt_sha256": sha,
+        "passed": not failures,
+        "rejections": failures,
+        "dry_run": dry,
+        "original": originals,
+        "pairs": results,
+        "controls": checks,
+        "noise": noise,
+        "goodput_gate": reason,
+        "speedup": speed,
+    }
     if services:
         result.update(services=services, graph_signature=task["constraints"]["graph_signature"])
     publish_once(queue / "verdicts" / (sha + ".json"), result)
@@ -168,7 +202,7 @@ def main():
         except Exception as error:
             save(
                 a.queue / "verdicts" / ("failure-" + uuid4().hex + ".json"),
-                dict(passed=False, reason=str(error), receipt=a.receipt_sha),
+                {"passed": False, "reason": str(error), "receipt": a.receipt_sha},
             )
             raise
         print("PASS" if result["passed"] else "NOT_ACCEPTED")
