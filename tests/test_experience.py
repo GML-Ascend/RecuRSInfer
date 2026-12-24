@@ -511,6 +511,90 @@ class SlotCoalescingTests(unittest.TestCase):
         self.assertFalse(idle["feedback"]["hold"])
         self.assertGreaterEqual(idle["plan"]["admit"], 3)
         self.assertEqual(BIG_DRAIN["budget"], 8192)
+        self.assertIsNone(idle["feedback"]["tail"])
+
+    def test_k_anchor_panel_interpolates_between_free4_and_drain(self):
+        import os
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE3,
+            BIG_FREE6,
+            BIG_FREE7,
+            GRID,
+            OUTPUTS,
+            suggest,
+        )
+
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_K": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE6)
+            more = [START] * 4 + [BIG_FREE6] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE7)
+            more += [BIG_FREE7] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        for action in (BIG_FREE6, BIG_FREE7, BIG_DRAIN, BIG_FREE3):
+            engine_policy(action)
+        self.assertIn(6, GRID["slots"])
+        self.assertIn(7, GRID["slots"])
+        self.assertEqual((BIG_FREE6["slots"], BIG_FREE6["wait"], BIG_FREE6["budget"]), (6, 0, 8192))
+        self.assertEqual((BIG_FREE7["slots"], BIG_FREE7["wait"], BIG_FREE7["budget"]), (7, 0, 8192))
+        # One decoder left: free_slots=6 -> k=6 opens, k=7 and DRAIN still wait.
+        one = self.model.decide(self.snap(1), [0], 0, BIG_FREE6)
+        self.assertFalse(one["feedback"]["hold"])
+        self.assertEqual(one["feedback"]["free_slots"], 6)
+        self.assertTrue(self.model.decide(self.snap(1), [0], 0, BIG_FREE7)["feedback"]["hold"])
+        # Two decoders left: free_slots=5 -> k=6 waits too.
+        two = self.model.decide(self.snap(2), [0], 0, BIG_FREE6)
+        self.assertTrue(two["feedback"]["hold"])
+        self.assertEqual(two["feedback"]["free_slots"], 5)
+
+    def test_predict_anchor_opens_drain_gate_on_short_predicted_tail(self):
+        import os
+
+        from recursinfer.experience import BIG_DRAIN, BIG_FREE3, OUTPUTS, PREDICT8, PREDICT24, suggest
+
+        # DRAIN holds with 3 decoders; the snapshot's predicted tail (p50 remaining) is 1 token,
+        # so PREDICT opens the same drain gate early (the tail overlaps the next prefill step).
+        held = self.model.decide(self.snap(3), [0], 0, BIG_DRAIN)
+        self.assertTrue(held["feedback"]["hold"])
+        early = self.model.decide(self.snap(3), [0], 0, PREDICT8)
+        self.assertFalse(early["feedback"]["hold"])
+        self.assertEqual(early["feedback"]["reason"], "predict")
+        self.assertEqual(early["feedback"]["tail"], 1)
+        self.assertGreaterEqual(early["plan"]["admit"], 1)
+        # Long predicted tail (median remaining 128 tokens): the gate stays closed.
+        far = self.snap(3, live=[[1100, 1099, 128, 1100, 10, i] for i in range(3)])
+        self.assertTrue(self.model.decide(far, [0], 0, PREDICT8)["feedback"]["hold"])
+        self.assertTrue(self.model.decide(far, [0], 0, PREDICT24)["feedback"]["hold"])
+        self.assertEqual(self.model.decide(far, [0], 0, PREDICT24)["feedback"]["tail"], 128)
+        # Near the end (predicted remaining 20 tokens): PREDICT24 opens, PREDICT8 still waits.
+        near = self.snap(3, live=[[1100, 1099, 20, 1100, 100, i] for i in range(3)])
+        self.assertTrue(self.model.decide(near, [0], 0, PREDICT8)["feedback"]["hold"])
+        opened = self.model.decide(near, [0], 0, PREDICT24)
+        self.assertFalse(opened["feedback"]["hold"])
+        self.assertEqual(opened["feedback"]["reason"], "predict")
+        self.assertEqual(opened["feedback"]["tail"], 20)
+        for action in (PREDICT8, PREDICT24, BIG_DRAIN):
+            engine_policy(action)
+        self.assertEqual((PREDICT8["slots"], PREDICT8["lookahead"], PREDICT8["budget"]), (8, 8, 8192))
+        self.assertEqual((PREDICT24["slots"], PREDICT24["lookahead"]), (8, 24))
+        # Actions without ``lookahead`` keep the plain drain gate (tail stays None).
+        self.assertIsNone(held["feedback"]["tail"])
+        # Panel: PREDICT8 -> PREDICT24 -> BIG_DRAIN -> BIG_FREE3.
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_PREDICT": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], PREDICT8)
+            more = [START] * 4 + [PREDICT8] * 4
+            self.assertEqual(suggest([record], x, more)["action"], PREDICT24)
+            more += [PREDICT24] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
 
     def test_free_anchor_panels_and_budget_domain(self):
         import os

@@ -139,6 +139,7 @@ class Feedback:
 
         coalesce = bool(candidate and candidate.get("coalesce"))
         slots = int(candidate.get("slots", 0)) if candidate is not None else 0
+        lookahead = int(candidate.get("lookahead", 0)) if candidate is not None else 0
         out = optimize(s, self.base, estimator=duration, priority=priority, whole=coalesce)
         plan = out["plan"]
         n = len(s["live"])
@@ -153,6 +154,7 @@ class Feedback:
         penalty = max(0, mixed - pure)
         decode_only = bool(n and all(r[0] - r[1] == 1 and r[4] > 0 for r in s["live"]))
         free_slots = None
+        tail = None
         reason = "guard"
         # Reconsider on every tick, including when only a few KV slots can be freed.
         eligible = bool(a and a < pack and decode_only and not s["protected"])
@@ -173,6 +175,16 @@ class Feedback:
                 gain = round(n * penalty - a * pure, 4)
                 reason = "slots"
                 hold = bool(free_slots < slots and gain > 0 and not due_now)
+                if hold and lookahead > 0:
+                    # PREDICT (PKAS-style look-ahead): ``p50`` is the predicted *remaining*
+                    # output tokens of each live decoder.  Once the slowest decoder is within
+                    # ``lookahead`` tokens of finishing, waiting for the drain only idles
+                    # slots while a prefill step would be starting anyway: open the gate now
+                    # so the tail's last decode steps overlap the next prefill.
+                    tail = max(out["predictions"][j]["p50"] for j in range(n))
+                    if tail <= lookahead:
+                        hold = False
+                        reason = "predict"
         elif eligible:
             stamps = sorted(seen[-9:])
             gap = quiet = 0.0
@@ -229,6 +241,7 @@ class Feedback:
             gain_ms=gain,
             hold=hold,
             free_slots=free_slots,
+            tail=tail,
             due=due_now,
         )
         return out

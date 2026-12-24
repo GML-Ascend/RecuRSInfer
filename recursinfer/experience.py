@@ -23,10 +23,13 @@ GRID = dict(
     # hold admission until ``slots`` KV slots are free so one fixed-cost prefill step can
     # admit a whole batch (see Feedback.decide).  It is an optional action key so action
     # dicts recorded before it existed stay valid.
-    slots=(0, 2, 3, 4, 8),
+    slots=(0, 2, 3, 4, 6, 7, 8),
     # Deadline slack (ms) for the urgency rule in Feedback.decide: 0 disables it.  Optional
     # like ``slots`` so actions recorded before it existed stay valid.
     slack=(0, 1500),
+    # Drain-tail look-ahead (remaining output tokens of the slowest live decoder at which the
+    # drain gate may open early; 0 disables it).  Optional like ``slots``.
+    lookahead=(0, 8, 24),
 )
 START = dict(
     pack=4, wait=12, reserve=192, rank="fifo", seqs=16, budget=4096, watermark=0.0, coalesce=True
@@ -75,12 +78,26 @@ SORT_EAGER = dict(EAGER, budget=8192, rank="short")
 # wave missed their 3000 ms deadline) without SORT3's early short-first congestion.
 SLACK3 = dict(BIG_FREE3, slack=1500)
 SLACK2 = dict(BIG_FREE2, slack=1500)
+# Round 4L: interpolate the slot gate between FREE4 (k=4, occasional preemption at 56 blocks)
+# and DRAIN (k=8, 0 preemption in 88 trials).  k=6 opens with <=2 decoders still decoding and
+# k=7 with <=1, so the dose-response curve locates the smallest gate that never preempts.
+FREE6 = dict(START, slots=6, wait=0)
+FREE7 = dict(START, slots=7, wait=0)
+BIG_FREE6 = dict(FREE6, budget=8192)
+BIG_FREE7 = dict(FREE7, budget=8192)
+# Round 4M: PREDICT (PKAS-style look-ahead).  DRAIN holds until every decoder finished, so the
+# last decoder's tail idles slots while the next prefill step (275 ms) is not started yet.
+# ``lookahead`` opens the same drain gate early once the slowest live decoder's predicted
+# *remaining* tokens (p50 from Feedback.estimate) fit in ``lookahead`` tokens (8 ~ 210 ms of
+# decode at 26 ms/token ~ one prefill step; 24 ~ 640 ms, a deliberately aggressive step).
+PREDICT8 = dict(BIG_DRAIN, lookahead=8)
+PREDICT24 = dict(BIG_DRAIN, lookahead=24)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
 
 def engine_policy(a):
-    required = GRID.keys() - {"slots", "slack"}
+    required = GRID.keys() - {"slots", "slack", "lookahead"}
     check(
         required <= a.keys() <= GRID.keys() | {"coalesce"}
         and ("coalesce" not in a or a["coalesce"] is True)
@@ -215,7 +232,12 @@ def panel(tried):
     the panels on the deadline-aware anchors ``SLACK3`` (FREE3 + slack 1500 ms), ``SLACK2``,
     ``BIG_FREE3`` and ``BIG_FREE2``.  ``RSI_PANEL_DRAIN=1`` pins the panel to ``BIG_DRAIN``
     alone (anchor-confirmation run: the four arrival rates still rotate, every panel is the
-    same action, so the lock can only pick ``BIG_DRAIN``).  Gated so bundled
+    same action, so the lock can only pick ``BIG_DRAIN``).  ``RSI_PANEL_K=1`` (with FREE)
+    spends the panels on the k=6 / k=7 slot-gate interpolation anchors ``BIG_FREE6``,
+    ``BIG_FREE7`` with ``BIG_DRAIN`` and ``BIG_FREE3`` as references.  ``RSI_PANEL_PREDICT=1``
+    (with FREE) spends them on the drain-tail look-ahead anchors ``PREDICT8`` (gate opens
+    when the slowest decoder is predicted to have <= 8 tokens left), ``PREDICT24``,
+    ``BIG_DRAIN`` and ``BIG_FREE3``.  Gated so bundled
     history replays.
     """
     if os.environ.get("RSI_PANEL_DRAIN") == "1":
@@ -238,6 +260,14 @@ def panel(tried):
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_FREE4") == "1":
         for anchor in (BIG_FREE4, BIG_FREE3, BIG_FREE2, BIG_DRAIN):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_K") == "1":
+        for anchor in (BIG_FREE6, BIG_FREE7, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_PREDICT") == "1":
+        for anchor in (PREDICT8, PREDICT24, BIG_DRAIN, BIG_FREE3):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":
