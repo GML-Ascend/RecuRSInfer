@@ -153,6 +153,25 @@ class PoolTests(TestCase):
         self.assertIsNone(trimmed["batch_stats"])
         self.assertIsNone(trimmed["runs"][0]["wins"])
 
+    def test_load_names_full_and_trim_reports_by_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for run in ("rsi-q4-mix-13", "rsi-q4-mix-14"):
+                d = Path(tmp) / run / "plan-tp2"
+                d.mkdir(parents=True)
+                f = d / "report.json"
+                f.write_text(json.dumps(fake_report(gain=0.10, episode=int(run[-1]))), encoding="utf-8")
+                paths.append(str(f))
+            trim = Path(tmp) / "rsi-q4-mix-09_report.json"
+            trim.write_text(json.dumps(fake_report(gain=0.06)), encoding="utf-8")
+            paths.append(str(trim))
+            loaded = pool.load(paths)
+            self.assertEqual(list(loaded), ["rsi-q4-mix-13", "rsi-q4-mix-14", "rsi-q4-mix-09"])
+            self.assertEqual(pool.report_name(paths[0]), "rsi-q4-mix-13")
+            merged = pool.pool(loaded)
+            self.assertEqual(merged["run_stats"]["n"], 3)
+            self.assertEqual(merged["batch_stats"], None)
+
     def test_cli_reads_reports_and_writes_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = []

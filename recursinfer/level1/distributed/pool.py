@@ -177,11 +177,23 @@ def markdown(result):
     return "\n".join(out)
 
 
+def report_name(path):
+    """Run name of a report path: ``<run>/plan-tp2/report.json`` -> ``<run>``."""
+    p = Path(path)
+    if p.stem == "report":
+        return p.parent.parent.name
+    if p.stem.endswith("_report"):
+        return p.stem[: -len("_report")]
+    return p.stem
+
+
 def load(paths):
     reports = {}
     for path in paths:
-        p = Path(path)
-        reports[p.stem] = json.loads(p.read_text(encoding="utf-8"))
+        name = report_name(path)
+        if name in reports:
+            name = str(path)
+        reports[name] = json.loads(Path(path).read_text(encoding="utf-8"))
     return reports
 
 
