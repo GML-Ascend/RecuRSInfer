@@ -8,6 +8,8 @@ from time import perf_counter_ns, time_ns
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from .level2.kv.capacity import capacity
+from .level2.scheduling.strategies import order_strategy_from_env, ppas_from_env, vel_from_env
+from .level2.scheduling.strategies.common import env_bool, request_id
 from .replay import Policy, scheduling_limits
 
 
@@ -21,6 +23,11 @@ class ReplayScheduler(Scheduler):
         self._request_tags = {}
         self._model = None
         self._feedback = None
+        self._order_strategy = order_strategy_from_env()
+        self._ppas = ppas_from_env()
+        self._velserve = vel_from_env()
+        self._velserve_combo = env_bool("RSI_PPAS_VELSERVE_COMBO", False)
+        self._strategy_seen_ns = {}
         self.emit(
             "ready",
             limit=self.limit,
@@ -61,6 +68,7 @@ class ReplayScheduler(Scheduler):
                 if not continuing:
                     self._request_tags = {}
                     self._ingress_ns = []
+                    self._strategy_seen_ns = {}
                 if not continuing or p.get("planner") != "experience":
                     self._load_planner(p.get("planner"))
                 self._rsi_age = {}
@@ -74,6 +82,8 @@ class ReplayScheduler(Scheduler):
                     watermark_blocks=blocks,
                     capacity=self.kv_cache_config.num_blocks,
                 )
+        if self._order_strategy is not None:
+            self._strategy_seen_ns.setdefault(request_id(request), time_ns())
         if self._collect and self.seq is not None:
             tag = len(self._request_tags)
             self._request_tags[request.request_id] = tag
@@ -87,6 +97,40 @@ class ReplayScheduler(Scheduler):
                 ingress_ns=ingress,
             )
         return super().add_request(request)
+
+    def _apply_order_strategy(self):
+        """Reorder the FCFS waiting queue when an optional order strategy is enabled."""
+        if self._order_strategy is None or not len(self.waiting):
+            return
+        pending = list(self.waiting)
+        now_s = time_ns() / 1e9
+        seen_s = {rid: stamp / 1e9 for rid, stamp in self._strategy_seen_ns.items()}
+        ordered = self._order_strategy.order(pending, now_s, seen_s)
+        if [id(req) for req in ordered] == [id(req) for req in pending]:
+            return
+        pop_request = getattr(self.waiting, "pop_request", None)
+        add_request = getattr(self.waiting, "add_request", None)
+        if callable(pop_request) and callable(add_request):
+            for _ in pending:
+                pop_request()
+            for req in ordered:
+                add_request(req)
+        else:
+            self.waiting[:] = ordered
+
+    def _adjust_budget(self, policy_budget):
+        """Tighten the active policy token budget using optional strategies."""
+        budget = int(policy_budget)
+        pressure = False
+        if self._ppas is not None:
+            budget, pressure = self._ppas.select(budget, self.running, self.waiting)
+        if self._velserve is not None:
+            vel_budget = self._velserve.budget(policy_budget)
+            if self._ppas is not None and self._velserve_combo and pressure:
+                budget = vel_budget
+            else:
+                budget = min(budget, vel_budget)
+        return max(1, min(int(policy_budget), budget))
 
     def _load_planner(self, planner):
         self._feedback = None
@@ -156,6 +200,8 @@ class ReplayScheduler(Scheduler):
         return dict(**choice, snapshot=snapshot, elapsed_us=(perf_counter_ns() - start) // 1000)
 
     def _free_request_blocks(self, request):
+        if request.is_finished():
+            self._strategy_seen_ns.pop(request_id(request), None)
         if not self._collect or self.seq is None:
             return super()._free_request_blocks(request)
         before = self.kv_cache_manager.block_pool.get_num_free_blocks()
@@ -180,6 +226,7 @@ class ReplayScheduler(Scheduler):
     def schedule(self, *args, **kwargs):
         self._decision_ns = time_ns()
         lookahead = None
+        effective_budget = None
         reserve_full = getattr(self, "scheduler_reserve_full_isl", True)
         if self.seq is not None:
             before = dict(
@@ -190,13 +237,23 @@ class ReplayScheduler(Scheduler):
             )
             if self._rsi_policy.get("planner"):
                 lookahead = self._select(action)
+            elif self._order_strategy is not None:
+                self._apply_order_strategy()
             self._set_admission_limit(action["seqs"])
-            self.max_num_scheduled_tokens = action["budget"]
+            effective_budget = self._adjust_budget(action["budget"])
+            self.max_num_scheduled_tokens = effective_budget
             self.kv_cache_manager.watermark_blocks = action["watermark"]
+        started_ns = perf_counter_ns()
         try:
             result = super().schedule(*args, **kwargs)
         finally:
             self.scheduler_reserve_full_isl = reserve_full
+        if (
+            self._velserve is not None
+            and self.seq is not None
+            and any(getattr(r, "num_output_tokens", 0) > 0 for r in self.running)
+        ):
+            self._velserve.observe((perf_counter_ns() - started_ns) / 1e6)
         if self.seq is not None and (self.requests or result.total_num_scheduled_tokens):
             if self._feedback is not None:
                 self._feedback.dispatched(
@@ -207,6 +264,7 @@ class ReplayScheduler(Scheduler):
                 decision_ns=self._decision_ns,
                 before=before,
                 action=action,
+                effective_budget=effective_budget,
                 lookahead=lookahead,
                 running=len(self.running),
                 waiting=len(self.waiting),
