@@ -23,6 +23,11 @@ GRID = dict(
 START = dict(
     pack=4, wait=12, reserve=192, rank="fifo", seqs=16, budget=4096, watermark=0.0, coalesce=True
 )
+# Hold-free anchor: ``pack=1`` makes the coalescing rule ineligible (a < pack is never true
+# for a positive admit count) and ``wait=0`` closes the age window, so every step admits as
+# soon as the KV forecast allows.  Separating it from START lets a bursty, SLO-mixed trace
+# learn whether coalescing releases or eager refill is worth more.
+EAGER = dict(START, pack=1, wait=0)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
@@ -140,6 +145,28 @@ def propose(bank, requests, base, tried):
     return dict(query, history=digest(bank))
 
 
+def panel(tried):
+    """Next four-rate panel candidates.
+
+    Default: coalescing knobs around START.  ``RSI_PANEL_BUDGET=1`` adds the chunked-prefill
+    token budget (2048 / 4096 tokens per step).  ``RSI_PANEL_EAGER=1`` first spends one panel
+    on the hold-free anchor ``EAGER`` and then opens the ``pack=1`` / ``wait=0`` corners
+    (``GRID["pack"]``, ``GRID["wait"]``) to the posterior, so aging and coalescing become
+    searchable instead of being pinned to START's (4, 12).  Gated so bundled history replays.
+    """
+    budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
+    eager = os.environ.get("RSI_PANEL_EAGER") == "1"
+    if eager and EAGER not in tried:
+        return [EAGER]
+    packs = GRID["pack"] if eager else (4, 7, 10)
+    waits = GRID["wait"] if eager else (12, 22)
+    options = (
+        dict(START, pack=b, wait=w, rank=r, budget=g)
+        for b, w, r, g in product(packs, waits, GRID["rank"], budgets)
+    )
+    return [a for a in options if a not in tried]
+
+
 def suggest(history, x, tried):
     """Re-fit from committed pairs; offline reconstruction needs no raw requests."""
     import numpy as np
@@ -152,15 +179,7 @@ def suggest(history, x, tried):
     if len(tried) % 4:
         choices = [tried[-1]]
     else:
-        # Re-select a four-rate panel: coalescing knobs plus, when RSI_PANEL_BUDGET=1,
-        # the chunked-prefill token budget (2048 / 4096 tokens per step), which trades
-        # prefill length against decode stall.  Gated so bundled history still replays.
-        budgets = GRID["budget"] if os.environ.get("RSI_PANEL_BUDGET") == "1" else (START["budget"],)
-        options = (
-            dict(START, pack=b, wait=w, rank=r, budget=g)
-            for b, w, r, g in product((4, 7, 10), (12, 22), GRID["rank"], budgets)
-        )
-        choices = [a for a in options if a not in tried]
+        choices = panel(tried)
     check(choices, "Joint search exhausted")
     train = np.array([r["context"] + features(r["action"]) for r in history])
     y = np.array([[r["outcome"][k] for k in OUTPUTS] for r in history])

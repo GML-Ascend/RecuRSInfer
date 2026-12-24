@@ -408,6 +408,37 @@ class PanelBudgetTests(unittest.TestCase):
         engine_policy(widened)
         engine_policy(default)
 
+    def test_eager_anchor_opens_pack_and_wait_corners(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            EAGER,
+            OUTPUTS,
+            START,
+            context,
+            empty,
+            engine_policy,
+            panel,
+            suggest,
+        )
+
+        base = load_policy(Path(__file__).resolve().parents[1] / "examples", "decode_graph")
+        x = context(trace(1000040), empty("graph", base)["state"], base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        engine_policy(EAGER)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RSI_PANEL_EAGER", None)
+            self.assertNotIn(EAGER, panel([START]))
+            self.assertNotIn(1, [a["pack"] for a in panel([START])])
+        with patch.dict(os.environ, {"RSI_PANEL_EAGER": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], EAGER)
+            widened = panel([START] * 4 + [EAGER] * 4)
+            self.assertNotIn(EAGER, widened)
+            self.assertTrue(any(a["pack"] == 1 for a in widened))
+            self.assertTrue(any(a["wait"] == 0 for a in widened))
+            self.assertTrue(all(engine_policy(a) for a in widened))
+
 
 class MergedStateTests(unittest.TestCase):
     def test_ranks_share_one_feedback_snapshot(self):
