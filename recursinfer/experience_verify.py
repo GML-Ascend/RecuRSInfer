@@ -145,14 +145,16 @@ def verify(out):
         r, answers = verify_observation(j, label, trace(seed), pol, False, metadata=dict(seed=seed))
         tag = r["wave"]
         events = logs[tag]
+        # DP ranks append to one engine.jsonl concurrently, so order by timestamp.
+        times = [e["time_ns"] for e in events]
         check(
             tag not in seen
-            and previous <= r["start_ns"] <= events[0]["time_ns"]
-            and events[-1]["time_ns"] <= joint_run["end"],
+            and previous <= r["start_ns"] <= min(times)
+            and max(times) <= joint_run["end"],
             "Overlapping or reused trial",
         )
         seen.add(tag)
-        previous = events[-1]["time_ns"]
+        previous = max(times)
         check(all(r[k] == v for k, v in receipt(events, tag, pol).items()), tag)
         check(r["capacity"] == 48, "Capacity changed")
         total_preemptions += r["preemptions"]

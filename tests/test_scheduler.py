@@ -181,3 +181,17 @@ class TestGraphPlanner(unittest.TestCase):
             self.start_wave("experience")
         with self.assertRaises(ValueError):
             Policy(planner="unknown")
+
+    def test_events_carry_the_data_parallel_rank(self):
+        self.start_wave("experience")
+        self.engine.schedule()
+        log = [json.loads(line) for line in (self.root / "engine.jsonl").read_text().splitlines()]
+        self.assertTrue(log and all(e.get("rank") == 0 for e in log))
+        fake = types.SimpleNamespace(
+            vllm_config=types.SimpleNamespace(
+                parallel_config=types.SimpleNamespace(
+                    data_parallel_size=2, data_parallel_rank=1, data_parallel_index=1
+                )
+            )
+        )
+        self.assertEqual(self.engine._data_parallel_rank.__func__(fake), 1)

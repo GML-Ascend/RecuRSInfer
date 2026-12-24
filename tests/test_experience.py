@@ -386,3 +386,19 @@ class JointTests(unittest.TestCase):
         self.assertFalse(compare([dict(r, correct=15)], [ref], True)["passes"])
         self.assertTrue(compare([dict(r, correct=15)], [dict(ref, correct=15)], True)["passes"])
         self.assertFalse(compare([r], [ref], False)["passes"])
+
+
+class MergedStateTests(unittest.TestCase):
+    def test_ranks_share_one_feedback_snapshot(self):
+        from recursinfer.experience_trial import merged_state
+
+        a = dict(rows=[[1.0, 0]], ticks={"pure": [1.0], "mixed": [2.0]})
+        b = dict(rows=[[2.0, 1]], ticks={"pure": [3.0], "mixed": [4.0]})
+        self.assertEqual(merged_state([a]), a)
+        merged = merged_state([a, b])
+        self.assertEqual(
+            merged,
+            dict(rows=[[1.0, 0], [2.0, 1]], ticks={"pure": [1.0, 3.0], "mixed": [2.0, 4.0]}),
+        )
+        base = load_policy(Path(__file__).resolve().parents[1] / "examples", "decode_graph")
+        Feedback.restore(base, merged, True)

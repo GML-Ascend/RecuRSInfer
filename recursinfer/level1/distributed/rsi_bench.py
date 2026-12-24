@@ -68,15 +68,6 @@ def bench(out, model, devices="0,1", plans=("tp2",), episode=1, rounds=8, test_b
           port=18861, source=None):
     """Run the full RSI loop once per plan and summarise the outcome."""
     out = Path(out)
-    for spec in plans:
-        # The RSI loop verifies one ReplayScheduler decision stream (arrival tags 0..N-1);
-        # with dp > 1 every DP rank keeps its own counter, so only dp=1 plans can be replayed.
-        # Throughput of data-parallel plans is compared with bench.py instead.
-        if make_plan(spec, devices).dp != 1:
-            raise ValueError(
-                "rsi_bench needs a single-scheduler plan (dp=1); %r has dp>1 -- use bench.py for it"
-                % (spec,)
-            )
     out.mkdir(parents=True, exist_ok=False)
     source = Path(source) if source else REPO / "examples"
     if not source.is_absolute():

@@ -16,7 +16,7 @@ from .experience import (
     update,
 )
 from .experience_io import measure, trace
-from .feedback import Feedback
+from .feedback import TIMINGS, WINDOW, Feedback
 from .graph import validate
 from .records import check, read
 from .replay import Policy, read_events, save
@@ -39,12 +39,58 @@ def engine_layout(root):
 
 
 def replay_decisions(events, obj, base, row, layout):
-    """Rebuild the online window, consuming each completion only when emitted."""
+    """Rebuild the online window, consuming each completion only when emitted.
+
+    One scheduler (dp == 1) is one stream.  With data parallelism every DP rank owns
+    its own ReplayScheduler and request tags, so events are aligned by the ``rank``
+    they carry and each rank's stream is replayed separately.
+    """
+    tag = row["wave"]
+    streams = {}
+    for e in events:
+        streams.setdefault(e.get("rank", 0), []).append(e)
+    states, parts, released = [], [], []
+    stats = dict(steps=0, plans=0, waits=0, samples=0, updates=0)
+    for rank in sorted(streams):
+        state, part, seen, rel = _replay_stream(streams[rank], obj, base, row, layout)
+        states.append(state)
+        parts.append((part, len(seen), len(rel)))
+        released.extend(rel.values())
+        for key in stats:
+            stats[key] += part[key]
+    check(
+        all(
+            (part["loads"] == 1 if obj else part["loads"] > 0)
+            and part["steps"]
+            and part["plans"]
+            and seen == done
+            for part, seen, done in parts
+        )
+        and sum(done for _, _, done in parts) == len(released) == row["total"],
+        tag,
+    )
+    if len(states) == 1:
+        return states[0], stats, sorted(released)
+    return merged_state(states), stats, sorted(released)
+
+
+def merged_state(states):
+    """One canonical feedback snapshot after a wave served by several DP ranks."""
+    rows, ticks = [], {"pure": [], "mixed": []}
+    for state in states:
+        rows.extend(state["rows"])
+        for kind in ticks:
+            ticks[kind].extend(state["ticks"][kind])
+    return dict(rows=rows[-WINDOW:], ticks={k: v[-TIMINGS:] for k, v in ticks.items()})
+
+
+def _replay_stream(events, obj, base, row, layout):
+    """Replay the arrivals, steps and releases emitted by one scheduler."""
+    tag = row["wave"]
     if obj is None:
         a, model = None, Feedback(base, False)
     else:
         a, model = load_decision(obj, base, row["policy"])
-    tag = row["wave"]
     seen, released = [], {}
     steps = waits = plans = loads = 0
     last = row["start_ns"]
@@ -99,20 +145,15 @@ def replay_decisions(events, obj, base, row, layout):
                     )
                     waits += 1
             model.dispatched(now, e["per_request"])
-    check(
-        (loads == 1 if obj else loads > 0)
-        and steps
-        and plans
-        and len(seen) == len(released) == row["total"],
-        tag,
-    )
     state = model.snapshot()
     if obj and not obj["train"]:
         check(state == obj["state"], "Holdout changed the model")
     return (
         state,
-        dict(steps=steps, plans=plans, waits=waits, samples=model.samples, updates=model.updates),
-        sorted(released.values()),
+        dict(steps=steps, plans=plans, waits=waits, samples=model.samples,
+             updates=model.updates, loads=loads),
+        seen,
+        released,
     )
 
 

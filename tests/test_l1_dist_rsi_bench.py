@@ -40,15 +40,35 @@ class BenchTests(TestCase):
         self.assertIn("KPI gates:", text)
 
 class PlanGuardTests(TestCase):
-    def test_rejects_multi_scheduler_plan_before_any_work(self):
+    def test_dp2_plan_is_accepted_and_measured_like_dp1(self):
         import tempfile
         from pathlib import Path
+        from unittest.mock import patch
 
+        verified = dict(
+            passes=True,
+            results=dict(
+                native=dict(
+                    tok_s=100.0, goodput=5.0, ttft_ms=200.0, worst_tpot_ms=50.0,
+                    mean_ms=1500.0, correct=188, requests=192, preemptions=None,
+                ),
+                train=dict(
+                    tok_s=110.0, goodput=5.5, ttft_ms=190.0, worst_tpot_ms=48.0,
+                    mean_ms=1400.0, correct=189, requests=192, preemptions=0,
+                ),
+            ),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "rsi"
-            with self.assertRaises(ValueError):
-                rsi_bench.bench(out, model="m", plans=("dp2-ep2",))
-            self.assertFalse(out.exists())
+            with patch.object(rsi_bench, "experience_run", return_value=verified) as run:
+                summary = rsi_bench.bench(
+                    out, model="m", plans=("dp2-ep2",), rounds=4, test_batches=4
+                )
+            self.assertTrue(summary["passed"])
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["episode"], 1)
+            self.assertEqual(run.call_args.kwargs["devices"], "0,1")
+            self.assertTrue((out / "plan-dp2-ep2" / "report.json").is_file())
 
 class GraphFlagTests(TestCase):
     def test_accepts_either_prefix_caching_flag_spelling(self):
