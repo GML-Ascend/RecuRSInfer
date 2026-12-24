@@ -35,7 +35,9 @@ def measure(rows, *, rank, phase, window, start=None, end=None, include_aicpu=Fa
         collective = kind == "AI_CPU" and name in {"ALLREDUCEAICPUKERNEL", "ALLGATHERAICPUKERNEL"}
         if not collective and kind not in COMPUTE and kind != "COMMUNICATION":
             continue
-        if name.startswith(("MEMCPY", "MEMSET", "EVENT", "NOTIFY", "WAIT", "SDMA")):
+        if name.startswith(("MEMCPY", "MEMSET", "EVENT", "NOTIFY", "WAIT", "SDMA")) or (
+            "TENSORMOVE" in name
+        ):
             continue
         stream = row["stream"].strip()
         check(stream, "Missing stream")

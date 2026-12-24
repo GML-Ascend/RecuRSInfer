@@ -33,6 +33,7 @@ class TimelineTests(unittest.TestCase):
             event(4, 6, 3, "MIX_AIC"),
             event(8, 11, 2, "EVENT WAIT"),
             event(8, 11, 2, "AI_CORE", "MEMCPY_ASYNC"),
+            event(8, 11, 2, "AI_VECTOR_CORE", "aclnnInplaceCopy_TensorMoveAiCore_TensorMove"),
         ]
         # Communication [2,11), cross-stream work [3,6) and [6,8).
         result = report(rows, start=2, end=11)
