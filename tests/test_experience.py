@@ -971,6 +971,105 @@ class SlotCoalescingTests(unittest.TestCase):
         with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
             self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
 
+    def test_promote_band_order_and_panels(self):
+        import os
+        from unittest.mock import patch
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE2,
+            BIG_FREE3,
+            GRID,
+            OUTPUTS,
+            PRO2,
+            PRO2T,
+            PRO3,
+            PRO3T,
+            START,
+            URG2,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        # Three pending prompts: j0 bulk tag 9 (arrival 0 -> 9000 ms SLO), j1 short tag 10
+        # (arrival 0.3 s -> deadline 3.3 s) and j2 short tag 11 (arrival 0 -> deadline 3.0 s).
+        # At now = 2.9 s the short slacks are 400 ms (j1) and 100 ms (j2), the bulk prompt
+        # still has 6100 ms.  Base FIFO order is [0, 1, 2].
+        pending = [
+            [1100, 0, 128, 1100, 0, 9],
+            [100, 0, 64, 100, 0, 10],
+            [100, 0, 64, 100, 0, 11],
+        ]
+        seen = [0] * 12
+        seen[10] = 300_000_000
+        now = 2_900_000_000
+        for action in (PRO3, PRO2, PRO3T, PRO2T):
+            engine_policy(action)
+        self.assertEqual(GRID["promote"], (0, 1, 2))
+        self.assertEqual((PRO3["slots"], PRO3["promote"], PRO3["budget"]), (3, 1, 8192))
+        self.assertEqual((PRO2["slots"], PRO2["promote"]), (2, 1))
+        self.assertEqual((PRO3T["slots"], PRO3T["promote"]), (3, 2))
+        self.assertEqual((PRO2T["slots"], PRO2T["promote"]), (2, 2))
+        self.assertNotIn("slack_due", PRO3)
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, promote=3))
+        # Plain gate: FIFO order, nobody due, no promotion recorded.
+        plain = self.model.decide(self.snap(2, pending=pending), seen, now, BIG_FREE3)
+        self.assertFalse(plain["feedback"]["hold"])
+        self.assertEqual(plain["feedback"]["promote"], 0)
+        self.assertEqual(plain["order"], [0, 1, 2])
+        # promote=1 (bands 500 / 1500 ms): 400 ms and 100 ms are both in the front band, so the
+        # stable promotion keeps their FIFO order (j1 then j2) and pushes the bulk prompt back.
+        two = self.model.decide(self.snap(2, pending=pending), seen, now, PRO3)
+        self.assertFalse(two["feedback"]["due"])
+        self.assertFalse(two["feedback"]["hold"])
+        self.assertEqual(two["feedback"]["promote"], 1)
+        self.assertEqual(two["order"], [1, 2, 0])
+        # promote=2 (bands 275 / 500 / 1500 ms): 100 ms is band 0 and 400 ms band 1 -> j2 jumps
+        # ahead of j1; the bulk prompt stays last.
+        three = self.model.decide(self.snap(2, pending=pending), seen, now, PRO3T)
+        self.assertFalse(three["feedback"]["hold"])
+        self.assertEqual(three["feedback"]["promote"], 2)
+        self.assertEqual(three["order"], [2, 1, 0])
+        # The ladder never touches the hold rule: at 6 decoders (one free slot) the k=2 gate
+        # keeps holding even though j1 is 400 ms from its deadline, while 4R's slack_due=500
+        # (URG2) releases the same state because the prompt is due.
+        calm2 = self.model.decide(self.snap(6, pending=pending), seen, now, PRO2)
+        self.assertTrue(calm2["feedback"]["hold"])
+        self.assertFalse(calm2["feedback"]["due"])
+        self.assertEqual(calm2["plan"]["admit"], 0)
+        fired = self.model.decide(self.snap(6, pending=pending), seen, now, URG2)
+        self.assertTrue(fired["feedback"]["due"])
+        self.assertFalse(fired["feedback"]["hold"])
+        # Three-band k=2 anchor orders the same way once the gate is open.
+        open2 = self.model.decide(self.snap(2, pending=pending), seen, now, PRO2T)
+        self.assertFalse(open2["feedback"]["hold"])
+        self.assertEqual(open2["order"], [2, 1, 0])
+        # Panels: PRO -> two bands; PROT -> three bands; both fall back to DRAIN / FREE3; the
+        # default FREE panel order is unchanged without the new flags.
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_PRO": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], PRO3)
+            more = [START] * 4 + [PRO3] * 4
+            self.assertEqual(suggest([record], x, more)["action"], PRO2)
+            more += [PRO2] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_PROT": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], PRO3T)
+            more = [START] * 4 + [PRO3T] * 4
+            self.assertEqual(suggest([record], x, more)["action"], PRO2T)
+            more += [PRO2T] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+
     def test_slot_anchor_panels_and_budget_domain(self):
         import os
         from unittest.mock import patch

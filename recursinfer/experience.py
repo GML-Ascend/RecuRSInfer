@@ -37,6 +37,11 @@ GRID = dict(
     # positive it replaces ``slack``, so a prompt becomes due only at deadline - guard instead
     # of 1.5 s early.  0 keeps the legacy ``slack`` threshold.  Optional like ``slack``.
     slack_due=(0, 275, 500),
+    # Nuska-style defer-and-promote ladder (round 4S): 0 keeps the legacy ordering; 1 promotes
+    # a prompt into an earlier band once its TTFT slack drops below 1500 / 500 ms, 2 adds a
+    # 275 ms front band.  Only the order changes, never the slot-gate hold (see
+    # Feedback.decide).  Optional like ``slots``.
+    promote=(0, 1, 2),
     # Drain-tail look-ahead (remaining output tokens of the slowest live decoder at which the
     # drain gate may open early; 0 disables it).  Optional like ``slots``.
     lookahead=(0, 8, 24),
@@ -121,12 +126,30 @@ URG3 = dict(BIG_FREE3, slack_due=500)
 URG2 = dict(BIG_FREE2, slack_due=500)
 URG3T = dict(BIG_FREE3, slack_due=275)
 URG2T = dict(BIG_FREE2, slack_due=275)
+# Round 4S: Nuska-style defer-and-promote ordering.  Round 4R's ``slack_due`` is one hard step:
+# below the threshold a prompt jumps the queue (EDF) and switches the hold off, above it stays
+# strictly FIFO.  ``promote`` keeps the hold rule untouched and only grades the queue position:
+# a prompt whose TTFT slack is inside a band is promoted ahead of every looser band while each
+# band keeps the base FIFO order.  ``PRO3`` / ``PRO2`` (k=3 / k=2 slot gates, 500/1500 ms two
+# bands) and ``PRO3T`` / ``PRO2T`` (275/500/1500 ms three bands) isolate the ordering effect
+# from the gate-release effect of 4R.
+PRO3 = dict(BIG_FREE3, promote=1)
+PRO2 = dict(BIG_FREE2, promote=1)
+PRO3T = dict(BIG_FREE3, promote=2)
+PRO2T = dict(BIG_FREE2, promote=2)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 
 
 def engine_policy(a):
-    required = GRID.keys() - {"slots", "slack", "slack_due", "lookahead", "kv_reserve"}
+    required = GRID.keys() - {
+        "slots",
+        "slack",
+        "slack_due",
+        "promote",
+        "lookahead",
+        "kv_reserve",
+    }
     check(
         required <= a.keys() <= GRID.keys() | {"coalesce"}
         and ("coalesce" not in a or a["coalesce"] is True)
@@ -273,7 +296,11 @@ def panel(tried):
     (with FREE) spends them on the WISP latest-start-time anchors ``URG3`` / ``URG2`` (k=3 / k=2
     slot gates + tight ``slack_due=500`` ms critical threshold), ``BIG_DRAIN`` and
     ``BIG_FREE3``; ``RSI_PANEL_URGT=1`` (with FREE) swaps the two URG anchors for the 275 ms
-    guard variants ``URG3T`` / ``URG2T``.  Gated so bundled
+    guard variants ``URG3T`` / ``URG2T``.  ``RSI_PANEL_PRO=1`` (with FREE) spends the panels
+    on the defer-and-promote ordering anchors ``PRO3`` / ``PRO2`` (two promotion bands at
+    500 / 1500 ms slack, k=3 / k=2 slot gates), ``BIG_DRAIN`` and ``BIG_FREE3``;
+    ``RSI_PANEL_PROT=1`` (with FREE) swaps in the three-band variants ``PRO3T`` / ``PRO2T``
+    (275 / 500 / 1500 ms).  Gated so bundled
     history replays.
     """
     if os.environ.get("RSI_PANEL_DRAIN") == "1":
@@ -320,6 +347,14 @@ def panel(tried):
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_URGT") == "1":
         for anchor in (URG3T, URG2T, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_PRO") == "1":
+        for anchor in (PRO3, PRO2, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_PROT") == "1":
+        for anchor in (PRO3T, PRO2T, BIG_DRAIN, BIG_FREE3):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":

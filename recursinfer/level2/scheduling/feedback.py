@@ -24,8 +24,14 @@ AGE = 22
 # LST = deadline - guard (guard = one prefill step or half a decode wave) instead of 1.5 s
 # early, which keeps the k-slot batching intact until the prompt would really miss its SLO.
 # A zero / absent ``slack_due`` keeps the legacy ``slack`` behaviour.
+# ``promote`` is the Nuska-style defer-and-promote ladder: a positive value keeps the base
+# queue order inside a band but moves a prompt into an earlier band as its TTFT slack
+# shrinks (``PROMOTE_TIERS``: 1 -> 500/1500 ms, 2 -> 275/500/1500 ms).  Unlike ``slack_due``
+# it only changes the ordering and never switches the slot-gate hold off, so it can be judged
+# independently of the urgency thresholds.
 SHORT_PROMPT = 300
 SLO_TTFT_MS = (3000, 9000)
+PROMOTE_TIERS = {1: (500, 1500), 2: (275, 500, 1500)}
 
 
 def queue_order(s, rank):
@@ -110,10 +116,12 @@ class Feedback:
         pure, mixed = self.costs()
         pack, age, priority = 5, AGE, None
         due_ms = 0
+        promote = 0
         if candidate is not None:
             pack, age = candidate["pack"], candidate["wait"]
             s = dict(s, cap=max(0, s["cap"] - watermark))
             due_ms = int(candidate.get("slack_due", 0)) or int(candidate.get("slack", 0))
+            promote = int(candidate.get("promote", 0))
 
             def deadline(j):
                 row = s["pending"][j]
@@ -126,6 +134,14 @@ class Feedback:
 
             def priority():
                 order = queue_order(s, candidate["rank"])
+                if promote > 0:
+                    tiers = PROMOTE_TIERS[promote]
+
+                    def band(j):
+                        slack = (deadline(j) - now) / 1_000_000
+                        return sum(1 for bound in tiers if slack > bound)
+
+                    return sorted(order, key=band)
                 if due_ms <= 0:
                     return order
                 urgent = sorted((j for j in order if due(j)), key=deadline)
@@ -249,6 +265,7 @@ class Feedback:
             tail=tail,
             due=due_now,
             due_ms=due_ms,
+            promote=promote,
         )
         return out
 
