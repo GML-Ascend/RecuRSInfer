@@ -472,7 +472,48 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 - bulk 长请求（16/波）TTFT≈1.85 s；interactive 短请求（8/波，t=gap 到达）TTFT≈3.13 s。等待占 2.4 s、prefill 步内到首 token 仅 ~0.04 s → **均值由排队主导：FIFO 下短请求排在 t=0 到达的 16 条长请求之后**。
 - 4C 因此加 `rank="short"` 短优先锚点（SRPT，`queue_order` 已实现，只是此前面板没设过该锚点），48 blocks、`RSI_PANEL_SORT=1`、episode 6 验证。
 
-**4C（48 blocks，episode 6，`runs/rsi-q4-mix-06`，`RSI_PANEL_FREE=1 RSI_PANEL_SORT=1`）**：见下方「4C 结果」。
+**4C（48 blocks，episode 6，`runs/rsi-q4-mix-06`，`RSI_PANEL_FREE=1 RSI_PANEL_SORT=1`，约 16 min）**
+
+| 面板动作（b8192） | 几何均值 | min ~ max |
+|---|---:|---|
+| START `p4 w12 s0 fifo` | 0.9740 | 0.840 ~ 1.104 |
+| **SORT3 `p4 w0 s3 short`** | **1.2239** | 1.071 ~ 1.551 → locked（train/cold） |
+| SORT2 `p4 w0 s2 short` | 1.1166 | 1.086 ~ 1.150 |
+| SORT_EAGER `p1 w0 short` | 1.0251 | 0.892 ~ 1.096 |
+| BIG_FREE3 `p4 w0 s3 fifo`（4A 锁） | 1.0898 | 0.951 ~ 1.219 |
+
+| 臂 | tok/s | 相对 native | goodput | TTFT ms | 最差 TPOT | 平均 ms | correct | achieved | preemptions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| native | 137.07 | — | 3.152 | 4299.5 | 66.5 | 3610.8 | 192/192 | 156 | 0 |
+| frozen | 115.35 | −15.84% | 2.669 | 5331.8 | 107.3 | 4281.5 | 192/192 | 157 | 0 |
+| cold（SORT3） | 131.50 | −4.06% | 3.722 | 4613.9 | 57.3 | 3284.1 | 192/192 | 192 | 0 |
+| train（SORT3） | 130.73 | −4.62% | 3.700 | 4644.6 | 57.6 | 3290.8 | 192/192 | 192 | 0 |
+
+- gates：`tok_gain ✗ goodput ✓ mean_ms ✓ ttft_ms ✗ worst_tpot_ms ✓ correct ✓ no_preemption ✓ adoption ✗`；对 frozen 8/8 胜 +13.34%（`passes=true`）。
+- **打分与验收门的冲突**：训练打分 `sqrt(throughput*goodput)` 让 SORT3 以 1.2239 胜出；它把 SLO goodput 做到 **192/192 条达标**（native 156/192；goodput +17.4%）、mean −8.9%、最差 TPOT 57.6，但 **tok/s −4.62%、TTFT p95 +8.0%** → 过不了 `tok_gain ≥ 5%` 与 `ttft_ms ≤ native` 两门。短优先（SRPT）是 SLO 最优但非吞吐最优。
+- **口径**：per-wave `ttft` / `tpot` 为 **p95**（`replay.summary` → `percentile(rows)`），不是均值。4A train 8 波 p95 尾部全是 t=gap 到达的 short 请求（tag 20–23），FIFO 排在最后、等待 3.2–5.2 s ≈ wave 时长；SORT3 把尾部换成 long 请求 → p95 反而更差。
+
+**4D（48 blocks，episode 7，`runs/rsi-q4-mix-07`，同 4A 配置 `RSI_PANEL_FREE=1`，约 14 min）**：复跑 4A 面板。
+
+| 面板动作（b8192） | 几何均值 | min ~ max |
+|---|---:|---|
+| START `p4 w12 s0 fifo` | 0.9788 | 0.925 ~ 1.046 |
+| **BIG_FREE3 `p4 w0 s3 fifo`** | **1.1810** | 1.062 ~ 1.367 → locked（train/cold） |
+| BIG_FREE2 `p4 w0 s2 fifo` | 1.1210 | 1.107 ~ 1.153 |
+| BIG_DRAIN `p10 w0 s8 fifo` | 1.0322 | 0.820 ~ 1.158 |
+| BIG_SLOT3 `p4 w22 s3 fifo` | 1.0978 | 1.013 ~ 1.157 |
+
+| 臂 | tok/s | 相对 native | goodput | TTFT ms | 最差 TPOT | 平均 ms | correct | achieved | preempt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| native | 135.95 | — | 3.146 | 4449.0 | 69.6 | 3639.3 | 192/192 | 157 | 1 |
+| frozen | 121.52 | −10.61% | 2.920 | 4995.4 | 90.9 | 3999.7 | 192/192 | 163 | 0 |
+| cold | 143.65 | +5.66% | 3.197 | 4386.4 | 54.9 | 3488.4 | 192/192 | 151 | 0 |
+| train | 141.64 | +4.19% | 3.090 | 4464.7 | 52.2 | 3544.0 | 192/192 | 148 | 0 |
+
+- gates：`tok_gain ✗ goodput ✗ mean_ms ✓ ttft_ms ✗ worst_tpot_ms ✓ correct ✓ no_preemption ✓ adoption ✗`（对 native 5/8 胜、speedup 1.0419、failed `['goodput','latency']`；train 141.64 略低于 cold 143.65 → adoption ✗）。
+- **4A ∩ 4D 合并结论**：`BIG_FREE3` 面板分 1.1643 / 1.1810 高度可复现；相对 native 吞吐 **+6.90% / +4.19%**（cold +6.32% / +5.66%，均值 ≈ +5.6%）、mean −2.6~−2.9%、worst TPOT −25%（52–55 ms）、0 preemption、correct 192/192；**TTFT p95 两轮都只差 +0.46% / +0.35%（噪声级）**，SLO goodput 148~153 vs native 156~157（−3~−5%）。验收门是刀锋判定，是否 `passed=true` 主要取决于 ±2~3% 的批间噪声。
+- **step 级解剖（4D train 波 700，151 步 / 6.0 s）**：8 个 prefill-heavy 步（均值 275 ms、共 18365 tok）→ 2.2 s（37%），142 个 decode 步（均值 26.7 ms、均 5.6 tok/步）→ 3.8 s；KV 峰值 95.7%、并发 7（KV 块上限）。`k=3` 门控把 24 条切成 8 次准入 = 8 个 prefill 步，正是此并发下的近优点（k=2 时 prefill 12 步更差；k=5 时 hold 期并发掉到 2 反而更慢）。
+- **TTFT p95 尾部归因（4D，8 波全部如此）**：p95 取每波第 2 慢的客户端 TTFT，8 波里都是 t=gap（131/412/812/1411 ms）到达的 `interactive` 短请求（tag 20–23，prompt ~100 tok），FIFO 下它们排在队尾、等到 3.7–5.5 s 才被准入 → 既压 TTFT p95，又是 SLO(3000 ms) 违约的主因（achieved 148 vs 157）。4C 的 SRPT(`SORT3`) 把 goodput 拉到 192/192，但让短请求早期占掉并发位、长请求变尾部 → tok/s −4.62%。
 
 ## 9. 论文依据（方法 → 本模块落点）
 
