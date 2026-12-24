@@ -1,4 +1,4 @@
-"""Check the Qwen4-35B-A3B TP4 rank-zero eager capture against a local reference."""
+"""Reconstruct Qwen4-35B-A3B shards and check historical TP4 rank-zero captures."""
 
 import argparse
 import json
@@ -11,35 +11,43 @@ from .cases import Archive
 from .replay import Case
 
 
-def task_for(gmm):
+def task_for(gmm, *, tp=4, rows=512):
     """A local specification only. It cannot produce a queue deployment receipt."""
-    k, n = {1: (2048, 256), 2: (128, 2048)}[gmm]
+    check(tp in (2, 4) and gmm in (1, 2), "Unsupported GMM topology")
+    check(type(rows) is int and rows > 0 and rows % 8 == 0, "Expected top-8 routing")
+    width = 512 // tp
+    k, n = {1: (2048, 2 * width), 2: (width, 2048)}[gmm]
     body = {
         "schema": 1,
         "local_only": True,
         "operator": {
             "op": "GroupedMatmul",
-            "input_shapes": f"512,{k};256,{k},{n};;;;;;256",
+            "input_shapes": f"{rows},{k};256,{k},{n};;;;;;256",
             "input_types": "DT_BF16;DT_BF16;FLOAT;UINT64;FLOAT;FLOAT16;FLOAT16;INT64",
-            "output_shapes": f"512,{n}",
+            "output_shapes": f"{rows},{n}",
         },
     }
     return dict(body, task_id=digest(body))
 
 
-def weight(model, index, layer, gmm):
+def weight(model, index, layer, gmm, *, tp=4, rank=0):
     import torch
     from safetensors import safe_open
 
+    check(tp in (2, 4) and 0 <= rank < tp and gmm in (1, 2), "Invalid shard")
     name = "gate_up_proj" if gmm == 1 else "down_proj"
     key = f"model.language_model.layers.{layer}.mlp.experts.{name}"
     with safe_open(model / index[key], framework="pt", device="cpu") as f:
         raw = f.get_tensor(key)
-        shard = torch.cat([raw[:, :128], raw[:, 512:640]], dim=1) if gmm == 1 else raw[:, :, :128]
+        start, end = rank * (512 // tp), (rank + 1) * (512 // tp)
+        if gmm == 1:
+            shard = torch.cat([raw[:, start:end], raw[:, 512 + start : 512 + end]], dim=1)
+        else:
+            shard = raw[:, :, start:end]
         return key, shard.transpose(1, 2).contiguous()
 
 
-def counts_for(groups, kind):
+def counts_for(groups, kind, rows=512):
     import torch
 
     check(
@@ -47,7 +55,10 @@ def counts_for(groups, kind):
         "Invalid expert routing",
     )
     counts = groups if kind else torch.diff(groups, prepend=groups.new_zeros(1))
-    check(counts.min() >= 0 and counts.max() <= 64 and counts.sum() == 512, "Invalid group sizes")
+    check(
+        counts.min() >= 0 and counts.max() <= rows // 8 and counts.sum() == rows,
+        "Invalid group sizes",
+    )
     return counts.tolist()
 
 
@@ -57,7 +68,7 @@ def compare(case, kind, backend):
 
     x, w, *_, groups = case.inputs
     (expected,) = case.expected
-    sizes = counts_for(groups, kind)
+    sizes = counts_for(groups, kind, x.shape[0])
     if backend == "npu":
         import torch_npu
 

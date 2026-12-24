@@ -144,3 +144,84 @@ python -m recursinfer.level0.operators.qwen --source "$SOURCE" --model "$MODEL" 
 CPU 以 FP32 分组相乘再转 BF16，逐元素统计 `different` 和 `max_abs`。跨后端结果有差异时记录
 拒绝，不能用容差放行。若环境提供 torch_npu，可在 `ASCEND_RT_VISIBLE_DEVICES` 指定一个可用逻辑设备，
 使用新目录和 `--backend npu` 核对原始 GroupedMatmul。两种模式均只复核参考值，不产生上线回执。
+
+## 采集和复核 Qwen4 TP2 双 Rank 样本
+
+在支持 Qwen4 的隔离环境中按[运行指南](../../../docs/RUNNING.md#qwen4-35b-a3b)准备模型。
+`MODEL` 是带 tokenizer-compat 的服务目录，`WEIGHTS` 是原始分片目录。
+`PAIR` 指两个空闲逻辑设备的编号，以逗号分隔，`ONE` 只指定其中一个。每轮使用新目录。
+
+```bash
+export HCCL_DETERMINISTIC=true VLLM_WORKER_MULTIPROC_METHOD=spawn
+ASCEND_RT_VISIBLE_DEVICES="$PAIR" python -m recursinfer.level0.operators.qwen_capture \
+  --model "$MODEL" --root runs/l0-op/tp2
+ASCEND_RT_VISIBLE_DEVICES="$ONE" python -m recursinfer.level0.operators.qwen_batch \
+  --source runs/l0-op/tp2 --model "$WEIGHTS" --root runs/l0-op/tp2-check
+```
+
+[采集器](qwen_capture.py)使用 vLLM 的独立 eager 引擎。固定 40 层、BF16、256 个专家、
+Top-8、无前缀缓存，关闭异步调度。短输入为 4 Token，分别提交 1、16、64 条，长输入为
+1 条 1024 Token。合成提示只用于覆盖形状。每条固定生成两个 Token。每个窗口应只有一次
+完整 Prefill 和一次 Decode，每步每个 Rank 应有 80 次 GMM。若出现拆批、额外调用、
+权重指针变化或请求缺失，停止复核。采集时会把张量拷到主机，耗时不能用于性能对比。
+
+每个窗口的 batch.json 保存请求与输出，rank*/calls.json 记录调用顺序、形状、格式和步长，
+同目录的 safetensors 文件保存输入、路由、输出及首步权重抽样。仅在可信本地使用。
+[复核器](qwen_batch.py)按 Rank 重建 gate、up 各 256 行和 down 的 256 列，检查权重抽样，
+对比两个 Rank 及每层两次 GMM 的专家计数，逐次回放。results.json 记录逐调用绝对误差和
+差异元素数，summary.json 按窗口及阶段计数。任一输出不同则以失败状态退出。
+这里验证逻辑张量的数值复现，未验证图执行、候选实现、服务质量或切换。
+
+### TP2 同实现双图演练
+
+[identity_probe](identity_probe.py) 只供隔离 Worker 在模型加载完成、图捕获之前显式调用
+`install()`。要求 Qwen4 BF16、TP2、关闭 EP、异步调度和推测解码，设置
+`RSI_CAPTURE=identity-tp2`、独立的 `RSI_RUN` 和每次启动唯一的 `RSI_GRAPH_SESSION`。
+只覆盖单请求、单 Token 的 FULL Decode 图。第二张图复用 40 层 GMM2 权重和输出缓冲区。
+每张图有独立的设备计数器。调用方可预建私有的 `$RSI_RUN/control` 目录保存命令和逐步日志，
+否则写在实验根目录。默认启动流程不安装这些钩子。
+
+写入端以原子替换方式发布 `command.json`。字段为服务会话 session、连续递增的 epoch、
+目标 slot（0 或 1）、size（1）、同机单调时钟 issued_ns 和 expires_ns。
+每次只发一条，等两端确认后再发下一条。仅 Rank 0 读取。
+每步核对两个 Rank 的状态，提交前排空旧步并确认双方准备状态。
+过期、规格不符、未就绪或预演失败时保留原图。提交后不一致或设备同步异常按致命错误处理。
+故障演练使用临时文件 unready-1 或 fault-1，结束后清除。
+
+```bash
+python -m recursinfer.level0.operators.identity_audit "$PEER" --output "$NEW_AUDIT"
+```
+
+对连续单请求记录核对 PID、请求顺序、图对象、版本和设备计数。
+设备计数以后一条请求的 Prefill 为界，最后一条未封闭的请求只计入 replays。
+KV 证据为块表地址和调度连续性，另需对照客户端 Token、抢占和时延。
+计数、控制通信和日志都会增加开销。演练不接收外部内核，不能据此批准上线。
+
+### 调度器传递切换命令
+
+隔离服务可显式启用 `RSI_SCHEDULED_IDENTITY=1` 并使用
+`recursinfer.level0.operators.identity_scheduler.IdentityScheduler`。图捕获列表需同时包含
+1、8、16。调度器在全员各调度 1 Token 且人数为上述规格之一时，最多读取 512 字节命令，
+通过既有的调度输出广播。首次符合条件的步骤消费新内容。若实际规格不同会拒绝，
+需要重新发布带新时间戳的命令。一次提交同时改变三种规格的图，其他图保留原路径。
+命令仍需跨 Rank 核对、同步及确认。
+
+控制目录的 `mode` 在 Prefill 时更新。默认 audit 记录每步，quiet 只记录有命令的步骤，
+collective 额外模拟每步通信，raw 要求无命令时保持原图。四者均含调度器读取、双图及计数器，
+只能测量增量开销。单请求的审计脚本不适用于多请求混跑。
+
+### Qwen4 对照实验
+
+```bash
+python -m recursinfer.level0.operators.qwen_nz --source "$TP2_CAPTURE" --model "$MODEL" \
+  --root "$NEW_RUN" --graph
+```
+
+在仅有一个逻辑设备可见的独立进程里，分别复算 TP2 两个 Rank 的 BF16 GMM2。
+检查 ND 到 NZ 再还原的权重和每层输出。图模式将同一调用展开 16 次，计时换算为单次。
+候选同时改变布局和 tuning_config，结果不能单独归因于布局。禁止用微基准代替整模验收。
+
+`qwen_shared.install(runner, site="all")` 仅在隔离的同步 TP2 诊断进程两端同时调用，
+返回用于撤销的函数。仅拆开共享专家投影及激活。可以指定单个子模块，如
+`gate_up_proj` 或 `down_proj`。跳过单请求、纯 Decode 和填充后行数不匹配的输入。
+只用于比较不同合批形状的数值，不接入默认服务。
