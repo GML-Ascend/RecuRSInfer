@@ -528,12 +528,12 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 - **环境**：HiDevLab `Qwen4L1Dist` 17:22 开机成功（排队「资源不足」后分配到新 IP `199.93.51.113`）；把 4E/4F 的 3 个文件（`recursinfer/experience.py`、`recursinfer/level2/scheduling/feedback.py`、`tests/test_experience.py`）同步到远端 `/workspace/RecuRSInfer`（md5 三方一致），远端 `python -m unittest tests.test_experience -q` → `Ran 29 tests ... OK`。
 - **4E（`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1`，`--plans tp2 --episode 8 --rounds 20 --test-batches 8`，约 13 min）**
-  - 面板（40 试 = 5 锚点 × 8，几何均值）：`START` 0.9665（0.898–1.061）；`BIG_FREE4`(k=4) 6 批 1.32–1.36 + **2 批 score=0（batch 1000846 出现 1 次 preemption → quality=0 硬清零）**；`BIG_FREE3` 1.2429（1.097–1.432）；`BIG_FREE2` 1.1466（1.086–1.273）；**`BIG_DRAIN`（pack=10, slots=8, wait=0, budget=8192）1.3646（1.1719–1.4714）** → 训练后锁定 `BIG_DRAIN`（train & cold 同锁）。
+  - 面板（40 试 = 5 锚点 × 8，几何均值）：`START` 0.9665（0.898–1.061）；`BIG_FREE4`(k=4) 6 批 1.32–1.36（valid-only geo 1.3426）+ **2 批 score=0（其中 batch 1000846 出现 preemption → quality=0 硬清零）**；`BIG_FREE3` 1.2429（1.097–1.432）；`BIG_FREE2` 1.1466（1.086–1.273）；**`BIG_DRAIN`（pack=10, slots=8, wait=0, budget=8192）1.3646（1.1719–1.4714）** → 训练后锁定 `BIG_DRAIN`（train & cold 同锁）。
   - 验收（train 臂）：native **150.73 tok/s** / goodput 3.666 / TTFT p95 3790.4 / worst TPOT 95.0 / mean 3514.1 / preempt 12；
     train **166.19 tok/s（+10.26%）** / goodput 4.189（+14.3%）/ TTFT p95 3254.9（**−14.1%**）/ worst TPOT 31.6 / mean 2837.8（−19.2%）/ preempt 0 / correct 192/192；
     comparisons：vs native wins 7/8 speedup 1.1026 `passes=true`；vs frozen 8/8 speedup 1.3019 `passes=true`；adoption 通过（cold 167.66 tok/s，+11.23%）。
     **KPI gates 8/8 = True（tok_gain / goodput / mean_ms / ttft_ms / worst_tpot_ms / correct / no_preemption / adoption）→ `verdict.passed = true`（首次）。**
-  - 解读：56 blocks 把并发上限从 7 抬到 8；`BIG_DRAIN` 的 `slots=8` 门只有在 8 个 KV 槽位全空（解码全部完成）时才放行、`pack=10` 让合并规则不触发、`budget=8192` 让整批（约 8 条 × ~1100 tok）在一个 prefill 步内吃完 —— 等价于「整波排空 → 一次整批 prefill」，把每波 8 个 prefill 步压成更少的满批 prefill 步，且永不在解码中途混入 prefill → 0 preemption。k=4（`BIG_FREE4`）同样省 prefill 步，但 56 blocks 下偶尔 8 并发仍超 KV → 10 批里有 1 批出现 1 次 preemption（score 直接 0），被 DRAIN 稳压。
+  - 解读：56 blocks 把并发上限从 7 抬到 8；`BIG_DRAIN` 的 `slots=8` 门只有在 8 个 KV 槽位全空（解码全部完成）时才放行、`pack=10` 让合并规则不触发、`budget=8192` 让整批（约 8 条 × ~1100 tok）在一个 prefill 步内吃完 —— 等价于「整波排空 → 一次整批 prefill」，把每波 8 个 prefill 步压成更少的满批 prefill 步，且永不在解码中途混入 prefill → 0 preemption。k=4（`BIG_FREE4`）同样省 prefill 步，但 56 blocks 下偶尔 8 并发仍超 KV → 8 批 trial 里 2 批出现 preemption（score 直接 0），被 DRAIN 稳压。
 - **4F（48 blocks，`RSI_PANEL_FREE=1 RSI_PANEL_SLACK=1`，`--episode 9`，约 14 min）**
   - 面板：`START` 1.0567；`SLACK3` 1.0282（0.885–1.194）；`SLACK2` 1.0455；**`BIG_FREE3` 1.1702（1.087–1.225）**；`BIG_FREE2` 1.1066 → 锁定 `BIG_FREE3`。
   - 验收：native 134.93 tok/s / goodput 3.103 / TTFT 4488.3 / worst TPOT 65.2 / mean 3691.2 / preempt 0；
@@ -544,7 +544,7 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 ### 8.15 Round 4G：4E 配置复跑（`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1`，`runs/rsi-q4-mix-10`，episode 10，约 15 min）
 
-- 面板（40 试）：`START` 0.9892（0.932–1.024）；**`BIG_FREE4` 1.3664（1.190–1.610）→ 本轮锁定**；`BIG_FREE3` 1.2473（1.041–1.375）；`BIG_FREE2` 0.0000（8 批中 1 批 preemption）；`BIG_DRAIN` 1.2292（1.103–1.373，0 preemption）。
+- 面板（40 试）：`START` 0.9892（0.932–1.024）；**`BIG_FREE4` 1.3664（1.190–1.610）→ 本轮锁定**；`BIG_FREE3` 1.2473（1.041–1.375）；`BIG_FREE2` 0.0000（8 批中 2 批 preemption，valid-only geo 1.2122）；`BIG_DRAIN` 1.2292（1.103–1.373，0 preemption）。
 - 验收：native 155.41 tok/s / goodput 3.871 / TTFT 3594.7 / worst TPOT 96.0 / mean 3372.7 / preempt 9；
   train（BIG_FREE4）**165.13 tok/s（+6.25%）** / goodput 4.187 / TTFT 3291.7（−8.4%）/ worst TPOT 53.8 / mean 2874.6（−14.8%）/ correct 192/192 / **preempt 1**；
   gates：`tok_gain ✓ goodput ✓ mean_ms ✓ ttft_ms ✓ worst_tpot_ms ✓ correct ✓`，**`no_preemption ✗ adoption ✗`** → `passed=false`；vs native wins 8/8 speedup 1.0625 但 `failed=['no_preemption']`；cold 164.46（+5.83%，pre 1）。
@@ -552,13 +552,34 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 
 ### 8.16 Round 4H：4E 配置第二次复跑（`KV_BLOCKS=56 RSI_PANEL_FREE=1 RSI_PANEL_FREE4=1`，`runs/rsi-q4-mix-11`，episode 11，约 13 min）——再次 `verdict.passed=true`
 
-- 面板（40 试）：`START` 0.9985（0.939–1.056）；`BIG_FREE4` 0.0000（1.450 上限，有 1 批 preemption）；`BIG_FREE3` 0.0000（1.269 上限，有 1 批 preemption）；`BIG_FREE2` 1.2177（1.051–1.384，0 preemption）；**`BIG_DRAIN` 1.2777（1.145–1.423，0 preemption）→ 锁定**。
+- 面板（40 试）：`START` 0.9985（0.939–1.056）；`BIG_FREE4` 0.0000（8 批中 2 批 preemption；valid-only geo 1.2924，上限 1.450）；`BIG_FREE3` 0.0000（8 批中 2 批 preemption；valid-only geo 1.1850）；`BIG_FREE2` 1.2177（1.051–1.384，0 preemption）；**`BIG_DRAIN` 1.2777（1.145–1.423，0 preemption）→ 锁定**。
 - 验收：native 156.05 tok/s / goodput 3.864 / TTFT 3558.0 / worst TPOT 89.0 / mean 3350.9 / preempt 8；
   train（BIG_DRAIN）**170.64 tok/s（+9.35%）** / goodput 4.377（+13.3%）/ TTFT 3035.3（**−14.7%**）/ worst TPOT 32.8 / mean 2765.9（−17.5%）/ 0 preempt / 192/192；
   comparisons：vs native wins **8/8** speedup 1.0935 `passes=true`；vs frozen 8/8 speedup 1.3115 `passes=true`；cold 170.39（+9.19%）。**KPI gates 8/8 = True → `passed=true`。**
 - **4E ∩ 4H（同配置：56 blocks + `BIG_DRAIN`）**：`passed=true` ×2；吞吐 **+10.26% / +9.35%**（均值 **+9.8%**）；TTFT p95 −14.1% / −14.7%；mean −19.2% / −17.5%；worst TPOT 31.6 / 32.8 ms；goodput 4.189 / 4.377；0 preemption；192/192；vs native 7/8 与 8/8 批胜。**稳健**。
-- 对比 `BIG_DRAIN` vs `BIG_FREE4/FREE3`：56 blocks 把并发顶到 8 后，任何「提前放行」门控（k=3/k=4）在 3 个 run 共 24 个 trial 中出现了 3 次 preemption（4E FREE4 ×1 批、4G FREE2 ×1 批、4H FREE4/FREE3 各 ×1 批），每次 preemption 都令该 trial score 归 0 并会把 `no_preemption` 门打掉；DRAIN（slots=8 全空才放行 + pack=10 + budget 8192）在 3 个 run 24 个 trial 中 **0 次 preemption**，且面板分最高或次高（1.3646 / 1.2292 / 1.2777）。结论：**56 blocks 的默认锚点应选 `BIG_DRAIN`**。
+- 对比 `BIG_DRAIN` vs `BIG_FREE4/FREE3`：56 blocks 把并发顶到 8 后，「提前放行」门控（k=2/3/4）在 4E/4G/4H 三个 run 合计 **8 个 trial 出现 preemption**（4E `BIG_FREE4`×2；4G `BIG_FREE2`×2；4H `BIG_FREE4`×2、`BIG_FREE3`×2），每次 preemption 都令该 trial score 归 0 并会把 `no_preemption` 门打掉；DRAIN（slots=8 全空才放行 + pack=10 + budget 8192）在 3 个 run 24 个 trial 中 **0 次 preemption**，且面板分最高或次高（1.3646 / 1.2292 / 1.2777）。结论：**56 blocks 的默认锚点应选 `BIG_DRAIN`**。
 - 真机时间线（同一个容器会话，2026-12-24）：09:29–09:42 4E（mix-08）；09:47–10:02 4F（mix-09）；10:03–10:18 4G（mix-10）；10:19–10:32 4H（mix-11）；10:33 关机。
+
+### 8.17 数据审计（2026-12-24，对 4E/4F/4G/4H 四份完整 `report.json` 独立复算）
+
+- **复算一致性**：从 `batches` 逐批重算 4 个 run × 4 臂的 `tok_s / goodput / ttft_ms / mean_ms / worst_tpot_ms / correct`，与 `results` 存储值逐位一致；由 `results` 复算 8 个 gates 与 `verdict.json` 逐项一致；`locked.train == locked.cold` 在 4 个 run 全部成立；train 对 native/frozen/cold 逐批 `trace_hash`、`output_hash` 全部相等（同一请求序列、同一输出，无口径漂移）；`trials` 40 个 label 全落在 train seed 段（1000xxx），test seed（2000xxx）只在验收臂出现（无泄漏）；运行末尾 `verify()` 重放通过（日志 `Verified training pairs 20 passed adoption True/False`）。
+- **逐批配对统计（train vs native，8 个 test 批；比值 = train/native − 1）**：
+
+| run | 均值 | sd | 95% CI (t) | 批胜 | 符号检验 p | min | max |
+|---|---:|---:|---|---:|---:|---:|---:|
+| 4E | +10.60% | 7.96% | [+3.94%, +17.26%] | 7/8 | 0.035 | −3.50% | +21.74% |
+| 4F | +6.20% | 4.22% | [+2.68%, +9.73%] | 8/8 | 0.004 | +0.41% | +10.87% |
+| 4G | +6.33% | 4.05% | [+2.94%, +9.71%] | 8/8 | 0.004 | +0.06% | +12.68% |
+| 4H | +9.39% | 4.83% | [+5.35%, +13.43%] | 8/8 | 0.004 | +3.12% | +14.85% |
+| 4E+4H（DRAIN@56 合并 16 批） | +10.00% | 6.39% | [+6.59%, +13.40%] | 15/16 | 0.00026 | — | — |
+
+- **口径风险（PR 必须如实写明）**：
+  1. 56 blocks 下 `native` 自身 preempt（4E 12 / 4G 9 / 4H 8 次）——默认准入 `seqs=16` 不看 KV 槽位，这正是被优化的超额准入问题；48 blocks 的 4F `native` 0 preempt，仍 **+6.26%**（8/8 批胜）→ 「干净基线」证据看 4F，56 blocks 只能声称「同 KV 配置下调度策略相对 native 的增益」（4E+4H 合并 +9.8% tok/s）。
+  2. 4E 中 train（166.19）与同动作 cold（167.66）差 **−0.88%**（逐批均值 −0.70%，p=0.64，不显著）：增益来自被面板选中的锚点 `BIG_DRAIN` 本身；RSI 的贡献是「在 40 个 trial 中自动选中它并通过全部 KPI 门」，不是「学出比锚点更优的动作」。
+  3. `adoption` 门 = `passes`（train vs native 比对去掉 `correct` 项后为空），不是独立 adoption 集，与 `tok_gain/goodput/latency/no_preemption` 重叠；语义未改。
+  4. `ttft_ms` 是 8 波 per-wave p95 的算术均值，`worst_tpot_ms` 是 8 波 p95 的最大值（`replay.summary` → `percentile(rows)` 的 p95），不是全局 p95。
+  5. 每臂 8 个 test 批 × 24 请求 = 192 请求、单次 run；4E/4H 同配置两次独立 run 复现（+10.26% / +9.35%）是主要可复现证据；跨 run 绝对 tok/s 不可比（seed / episode / KV 配置不同）。
+  6. 4G 的 `BIG_FREE4`（k=4）在 56 blocks 8 并发边缘出现 1 次 preemption → 不推荐为默认；`BIG_DRAIN` 在 4E/4G/4H 三轮 24 个 trial 0 preemption。
 
 ## 9. 论文依据（方法 → 本模块落点）
 
