@@ -35,8 +35,9 @@ __all__ = [
 ]
 
 
-def verify_candidate(root, queue, sha, deployment, pairs=5, dry=False):
+def verify_candidate(root, queue, sha, deployment, pairs=5, dry=False, *, source_only=False):
     """Trusted local deployment record supplied by operator, not by the inbox."""
+    demand(not source_only or dry, "Source-only replay is rehearsal-only")
     demand(re.fullmatch("[a-f0-9]{64}", sha) and pairs >= 5, "Invalid receipt or pair count")
     entry = read(queue / "received" / (sha + ".json"))
     demand(
@@ -45,6 +46,7 @@ def verify_candidate(root, queue, sha, deployment, pairs=5, dry=False):
     demand(not (queue / "verdicts" / (sha + ".json")).exists(), "Already replayed")
     r = entry["receipt"]
     demand(re.fullmatch("[a-f0-9]{64}", r["task_id"]), "Bad task ID")
+    demand(dry or r["version"] != "identity-test", "Identity receipts are rehearsal-only")
     task = read(queue / "outbox" / (r["task_id"] + ".json"))
     validate(task, r)
     demand(
@@ -110,10 +112,14 @@ def verify_candidate(root, queue, sha, deployment, pairs=5, dry=False):
             clients,
             services=services,
             sample=profile["profile"],
+            source_only=source_only,
         )
 
 
-def replay_check(root, queue, sha, pairs, dry, task, clients, *, services=None, sample=None):
+def replay_check(
+    root, queue, sha, pairs, dry, task, clients, *, services=None, sample=None, source_only=False
+):
+    demand(not source_only or dry, "Source-only replay is rehearsal-only")
     demand(
         clients[0].identity and clients[0].identity == clients[1].identity,
         "Cache or engine limits differ",
@@ -131,15 +137,20 @@ def replay_check(root, queue, sha, pairs, dry, task, clients, *, services=None, 
         and originals[0]["output_hash"] == task["output_hash"],
         "Original request parity failed",
     )
-    ref = workload(9040, 16, 6, 8, 1100)
-    checks = [clients[0].run(Policy(), ref, "operator-control") for _ in range(2)]
+    replay_policy = policy if source_only else Policy()
+    ref = workload0 if source_only else workload(9040, 16, 6, 8, 1100)
+    checks = [clients[0].run(replay_policy, ref, "operator-control") for _ in range(2)]
+    demand(
+        all(row["total"] == row["correct"] > 0 for row in checks),
+        "Reference quality failed",
+    )
     demand(compatible(*checks), "Reference outputs differ")
     noise = abs(checks[0]["goodput"] - checks[1]["goodput"])
     results = []
     for j in range(pairs):
-        trace = workload(9050 + j, 16, 6, 8, 1100)
+        trace = workload0 if source_only else workload(9050 + j, 16, 6, 8, 1100)
         rows = {
-            k: clients[k].run(Policy(), trace, "operator-replay")
+            k: clients[k].run(replay_policy, trace, "operator-replay")
             for k in ([0, 1] if j % 2 == 0 else [1, 0])
         }
         results.append([rows[0], rows[1]])
@@ -164,6 +175,8 @@ def replay_check(root, queue, sha, pairs, dry, task, clients, *, services=None, 
         "goodput_gate": reason,
         "speedup": speed,
     }
+    if source_only:
+        result["scope"] = "original-trace-only"
     if services:
         result.update(services=services, graph_signature=task["constraints"]["graph_signature"])
     publish_once(queue / "verdicts" / (sha + ".json"), result)

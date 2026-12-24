@@ -11,10 +11,22 @@ from .records import check
 from .replay import SLO, Policy, Replay, digest, save, workload
 
 
-def capture(root, port, seed=401, *, trace=None, policy=None, reason="manual", expected_hash=None):
+def capture(
+    root,
+    port,
+    seed=401,
+    *,
+    trace=None,
+    policy=None,
+    reason="manual",
+    expected_hash=None,
+    stage=None,
+    repeats=1,
+):
     """Record one wave only after both runs match the requested workload."""
     import fcntl
 
+    check(type(repeats) is int and 1 <= repeats <= 16, "Invalid profile repeat count")
     service = Replay(root, port, SLO)
     if trace is None:
         trace = workload(seed, 3, 8, 8, 420)
@@ -35,18 +47,36 @@ def capture(root, port, seed=401, *, trace=None, policy=None, reason="manual", e
         runtime = inspect_service(root, port, profiling=True)
         anchor = service.run(policy, trace, "operator-reference")
         check(
-            anchor["correct"] == anchor["total"] == len(trace) > 0
-            and anchor["trace_hash"] == digest(trace)
+            anchor["correct"] == anchor["total"] == len(trace) > 0,
+            f"Unprofiled reference quality {anchor['correct']}/{anchor['total']}, "
+            f"expected {len(trace)} correct requests",
+        )
+        check(
+            anchor["trace_hash"] == digest(trace)
             and anchor["policy"] == asdict(policy)
             and (expected_hash is None or anchor["output_hash"] == expected_hash),
             "Unprofiled reference differs from source wave",
         )
+        if stage:
+            stage("profile_start")
         rpc("start")
         try:
-            profile = service.run(policy, trace, "operator-profile")
+            if stage:
+                stage("profile_run")
+            samples = []
+            for _ in range(repeats):
+                profile = service.run(policy, trace, "operator-profile")
+                check(compatible(profile, anchor), "Profiled wave differs from reference")
+                if repeats > 1:
+                    samples.append(profile["wave"])
         finally:
-            rpc("stop")
-        check(compatible(profile, anchor), "Profiled wave differs from reference")
+            try:
+                if stage:
+                    stage("profile_flush")
+            finally:
+                rpc("stop")
+        if repeats > 1:
+            save(root / "profile-waves.json", samples)
         save(
             root / "profile-run.json",
             {"reference": anchor, "profile": profile, "runtime": runtime, "reason": reason},

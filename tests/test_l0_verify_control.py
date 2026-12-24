@@ -14,6 +14,8 @@ from recursinfer.level0.operators.cases import Archive
 from recursinfer.level0.operators.replay import Case
 from recursinfer.level0.operators.switch import StepSwitch
 from recursinfer.operator_control import bucket, observe_files
+from recursinfer.operator_monitor import CapturePolicy
+from recursinfer.operator_watch import Observer
 from recursinfer.records import read
 from recursinfer.replay import Policy, digest, save
 
@@ -44,6 +46,52 @@ class ControlTests(unittest.TestCase):
             path = self.root / f"{i}.json"
             save(path, dict(self.wave, tok_s=speed))
             self.files.append(path)
+
+    @patch("recursinfer.operator_watch.subprocess.Popen")
+    def test_live_observer(self, launch):
+        front = self.root / "front"
+        (front / "waves").mkdir(parents=True)
+        (front / "devices").write_text("4,5")
+        path = front / "waves" / "sample.json"
+        save(path, self.wave)
+        free = False
+        policy = CapturePolicy(cooldown=0)
+        options = {
+            "port": 19625,
+            "device": "device",
+            "scope": "test",
+            "model": self.root,
+            "available": lambda devices: free,
+            "policy": policy,
+        }
+        with self.assertRaises(ValueError):
+            Observer(front, self.root / "overlap", devices="5,10", **options)
+        job = Observer(front, self.root / "controller", devices="10,11", **options)
+        self.assertEqual(job.observe(path), "unavailable")
+        self.assertFalse(policy.baselines)
+        launch.assert_not_called()
+        free = True
+        proc = launch.return_value
+        proc.pid = 100
+        proc.poll.return_value = None
+        self.assertEqual(job.observe(path), "new_load")
+        self.assertEqual(launch.call_args.kwargs["env"]["ASCEND_RT_VISIBLE_DEVICES"], "10,11")
+        proc.wait.assert_not_called()
+        other = path.with_name("other.json")
+        save(
+            other, dict(self.wave, wave="other", rows=[dict(self.wave["rows"][0], prompt_tokens=2)])
+        )
+        self.assertEqual(job.observe(other), "busy")
+        launch.assert_called_once()
+        proc.poll.return_value = 1
+        self.assertEqual(job.poll(), 1)
+        self.assertFalse(policy.baselines)
+        self.assertEqual(job.observe(other), "new_load")
+        proc.poll.side_effect = [None, -15]
+        job.cancel()
+        proc.terminate.assert_called_once()
+        self.assertIsNone(job.child)
+        self.assertFalse(policy.baselines)
 
     def test_buckets_and_repeatable_decisions(self):
         self.assertEqual(bucket(self.wave)[:3], (1, 128, 2))

@@ -59,6 +59,19 @@ class SamplingTests(unittest.TestCase):
                 self.now = 300
                 self.assertEqual(self.tick(**bad), "watch")
 
+    def test_threshold_is_strict_and_metrics_do_not_combine(self):
+        self.policy = CapturePolicy(clock=lambda: self.now)
+        self.row["tok_s"] = 1000
+        self.policy.register("short", self.row)
+        for wave in [{"tok_s": 940}, {"ttft": 107}, {"tpot": 11}, {"tok_s": 940}]:
+            self.assertEqual(self.tick(**wave), "watch")
+        self.assertEqual(self.tick(), "stable")
+        self.assertEqual(
+            [self.tick(tok_s=x) for x in [950, 940, 930, 945]],
+            ["stable", "watch", "watch", "throughput"],
+        )
+        self.submit.assert_called_once()
+
     def test_invalid_metrics_and_failed_capture(self):
         for bad in [0, -1, float("nan")]:
             with self.assertRaises(ValueError):
@@ -104,6 +117,33 @@ class WaveReplayTests(unittest.TestCase):
                 replay_inputs("ttft", dict(self.wave, **changes))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux capture lock")
+    def test_repeated_profiles_check_every_wave_and_close(self):
+        with (
+            patch("recursinfer.capture.inspect_service", return_value={}),
+            patch("recursinfer.capture.Replay") as client,
+            patch("recursinfer.capture.urlopen") as rpc,
+        ):
+            opts = replay_inputs("ttft", self.wave)
+            for n in (0, 17, True):
+                with self.assertRaises(ValueError):
+                    capture(self.root, 18149, **opts, repeats=n)
+            first = dict(self.row, wave="first")
+            second = dict(self.row, wave="second")
+            client.return_value.run.side_effect = [
+                self.row,
+                first,
+                dict(second, output_hash="mismatch"),
+            ]
+            with self.assertRaisesRegex(ValueError, "Profiled wave"):
+                capture(self.root, 18149, **opts, repeats=2)
+            self.assertEqual(rpc.call_args.args[0].selector, "/stop_profile")
+            self.assertFalse((self.root / "profile-run.json").exists())
+            client.return_value.run.side_effect = [self.row, first, second]
+            capture(self.root, 18149, **opts, repeats=2)
+            self.assertEqual(read(self.root / "profile-waves.json"), ["first", "second"])
+            self.assertEqual(read(self.root / "profile-run.json")["profile"], second)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux capture lock")
     def test_replay_original_trace_and_stop_even_on_failure(self):
         root, row, wave = self.root, self.row, self.wave
         options = replay_inputs("ttft", wave)
@@ -112,6 +152,9 @@ class WaveReplayTests(unittest.TestCase):
             patch("recursinfer.capture.Replay") as client,
             patch("recursinfer.capture.urlopen") as rpc,
         ):
+            client.return_value.run.return_value = dict(row, correct=0)
+            with self.assertRaisesRegex(ValueError, "Unprofiled reference quality 0/1"):
+                capture(root, 18149, **options)
             client.return_value.run.return_value = dict(row, output_hash="wrong")
             with self.assertRaisesRegex(ValueError, "Unprofiled"):
                 capture(root, 18149, **options)
@@ -178,6 +221,18 @@ class WaveReplayTests(unittest.TestCase):
             first, *held_out = client.run.call_args_list
             self.assertEqual(first.args, (Policy(seqs=4), self.trace, "operator-parity"))
             self.assertTrue(all(call.args[0] == Policy() for call in held_out))
+
+        for client in clients:
+            client.reset_mock()
+        scoped = (*args[:2], "original", *args[3:])
+        result = replay_check(*scoped, sample=self.row, source_only=True)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["scope"], "original-trace-only")
+        self.assertEqual(len(result["pairs"]), 5)
+        for client in clients:
+            self.assertTrue(
+                all(c.args[:2] == (Policy(seqs=4), self.trace) for c in client.run.call_args_list)
+            )
 
     def test_capture_command_checks_source_before_launch(self):
         wave = self.wave
