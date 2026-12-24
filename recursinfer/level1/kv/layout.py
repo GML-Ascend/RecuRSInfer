@@ -1,8 +1,36 @@
-"""Static block sizes and capacity override, independent of request state."""
+"""Static block sizes, hybrid group specs, and capacity override, independent of request state."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 from ...records import check
+
+_FIXED_RING_MANAGERS = frozenset(
+    {"CircularBufferManager", "AscendCircularBufferManager", "RawTailManager"}
+)
+_SUPPORTED_KV_DTYPES = frozenset({"auto", "bfloat16", "float16", "int8", "fp8"})
+
+
+@dataclass(frozen=True)
+class GroupSpec:
+    """Static block accounting spec for one hybrid KV cache group."""
+
+    block_size: int
+    kind: str = "attention"
+    fixed_blocks: int | None = None
+    prefix_cacheable: bool = True
+
+    def __post_init__(self):
+        check(type(self.block_size) is int and self.block_size > 0, "block_size")
+        if self.fixed_blocks is not None:
+            check(type(self.fixed_blocks) is int and self.fixed_blocks >= 0, "fixed_blocks")
+
+    def blocks_for(self, num_tokens):
+        if num_tokens <= 0:
+            return 0
+        if self.fixed_blocks is not None:
+            return self.fixed_blocks
+        return (num_tokens + self.block_size - 1) // self.block_size
 
 
 def block_override(count):
@@ -14,19 +42,65 @@ def block_override(count):
 
 def validate_override(args, blocks):
     override = "--num-gpu-blocks-override"
-    check(
-        args.count(override) == int(blocks is not None)
-        and (
-            blocks is None
-            or (
-                type(blocks) is int and blocks > 0 and args[args.index(override) + 1] == str(blocks)
+    has_flag = args.count(override) == 1
+    if blocks is None:
+        check(args.count(override) == 0, "KV override")
+        return
+    check(type(blocks) is int and blocks > 0 and has_flag, "KV override")
+    idx = args.index(override)
+    check(idx + 1 < len(args) and args[idx + 1] == str(blocks), "KV override")
+
+
+def validate_kv_dtype(dtype):
+    check(isinstance(dtype, str) and dtype in _SUPPORTED_KV_DTYPES, "KV dtype")
+    return dtype
+
+
+def inspect_group_specs(managers):
+    """Build GroupSpec tuple from live vLLM single_type_managers."""
+    specs = []
+    for mgr in managers:
+        name = type(mgr).__name__
+        bsize = int(mgr.block_size)
+        if name in _FIXED_RING_MANAGERS:
+            specs.append(
+                GroupSpec(
+                    block_size=bsize,
+                    kind=name,
+                    fixed_blocks=int(getattr(mgr, "num_fixed_blocks", 1)),
+                    prefix_cacheable=False,
+                )
             )
-        ),
-        "KV override",
-    )
+        elif "Mamba" in name:
+            specs.append(GroupSpec(block_size=bsize, kind="mamba", prefix_cacheable=True))
+        else:
+            specs.append(GroupSpec(block_size=bsize, kind="attention", prefix_cacheable=True))
+    return tuple(specs)
 
 
 @lru_cache(maxsize=8192)
 def blocks(sizes, n):
-    # None marks a one-block ring, including for very long inputs.
-    return sum(int(n > 0) if b is None else (n + b - 1) // b for b in sizes)
+    """Count total KV blocks for `n` tokens across None (1-block ring), int, or GroupSpec entries."""
+    if n <= 0:
+        return 0
+    total = 0
+    for item in sizes:
+        if item is None:
+            total += 1
+        elif isinstance(item, GroupSpec):
+            total += item.blocks_for(n)
+        else:
+            total += (n + item - 1) // item
+    return total
+
+
+def shared_prefix_savings(specs, prefix_tokens, num_sharers):
+    """Physical blocks saved when `num_sharers` active requests share `prefix_tokens`."""
+    if num_sharers <= 1 or prefix_tokens <= 0:
+        return 0
+    per_copy = sum(
+        prefix_tokens // spec.block_size
+        for spec in specs
+        if spec.prefix_cacheable and spec.fixed_blocks is None
+    )
+    return per_copy * (num_sharers - 1)

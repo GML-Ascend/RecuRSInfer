@@ -1,0 +1,52 @@
+from unittest import TestCase
+
+from recursinfer.level2.kv.controller import KVPrefixController
+
+
+class KVPrefixControllerTests(TestCase):
+    def test_hysteresis_prevents_flapping_and_pauses_checkpoints_at_critical(self):
+        ctrl = KVPrefixController(
+            instant_min=768, low_min=512, base_low_hits=3, elevated=0.75, critical=0.88, hysteresis=0.05
+        )
+        toks = list(range(1024))
+
+        # Enter elevated at 76%, stay elevated at 73% (above 75% - 5% = 70% exit band).
+        self.assertEqual(ctrl.on_step(240, 1000).pressure, "elevated")
+        self.assertEqual(ctrl.gate.low_hits, 5)
+        self.assertEqual(ctrl.on_step(270, 1000).pressure, "elevated")
+        self.assertEqual(ctrl.transitions, 1)
+
+        # Enter critical at 90% -> pauses sub-block checkpoints even for instant_min=768.
+        adv = ctrl.on_step(100, 1000)
+        self.assertEqual(adv.pressure, "critical")
+        self.assertFalse(ctrl.should_checkpoint(toks, 768, request_id="c1", now=1.0))
+        self.assertEqual(ctrl.checkpoints_paused, 1)
+
+        # Drop to 85% (above 88% - 5% = 83%) -> remains critical (no flapping).
+        self.assertEqual(ctrl.on_step(150, 1000).pressure, "critical")
+
+        # Drop to 65% (< 70%) -> cleanly recovers to normal and resumes 768 instant checkpoint.
+        self.assertEqual(ctrl.on_step(350, 1000).pressure, "normal")
+        self.assertTrue(ctrl.should_checkpoint(toks, 768, request_id="c2", now=2.0))
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["pressure"], "normal")
+        self.assertEqual(snap["active_low_hits"], 3)
+
+    def test_controller_dp_routing_integration(self):
+        ctrl = KVPrefixController(dp_slack=1.0, dp_kv_max=0.85)
+        shared = list(range(1000, 1768))
+        dp0, _ = ctrl.select_dp(shared + [1], loads=[0, 0, 0, 0], now=1.0)
+        dp1, depth = ctrl.select_dp(shared + [2], loads=[1, 0, 0, 0], now=2.0)
+        self.assertEqual((dp0, dp1, depth), (0, 0, 768))
+
+    def test_dynamic_watermark_blocks_scales_with_pressure(self):
+        ctrl = KVPrefixController(elevated=0.75, critical=0.88, hysteresis=0.05)
+        ctrl.on_step(600, 1000)  # normal (40%)
+        w_norm = ctrl.watermark_blocks(100, running_reqs=8)
+        ctrl.on_step(200, 1000)  # elevated (80%)
+        w_elev = ctrl.watermark_blocks(100, running_reqs=8)
+        ctrl.on_step(100, 1000)  # critical (90%)
+        w_crit = ctrl.watermark_blocks(100, running_reqs=8)
+        self.assertLess(w_norm, w_elev)
+        self.assertLess(w_elev, w_crit)
+        self.assertLessEqual(w_crit, 38)
