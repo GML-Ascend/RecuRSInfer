@@ -1,16 +1,27 @@
 """Record and verify the native and RSI graph execution settings."""
 
 import json
+import os
 from hashlib import sha256
 from importlib import metadata
 from pathlib import Path
 from urllib.request import urlopen
 
-from .level1.distributed.topology import TP
+from .level1.distributed.plan import from_argv as parallel_spec
 from .level1.graph.execution import replay_proof, validate_execution
 from .level1.kv.layout import validate_override
 from .records import check, read
 from .replay import digest
+
+
+def token_budget():
+    """The ``--max-num-batched-tokens`` the engine was launched with (serve.sh reads the same)."""
+    return int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "4096") or "4096")
+
+
+def kv_blocks():
+    """The KV block override the engine was launched with (serve.sh reads ``KV_BLOCKS``)."""
+    return int(os.environ.get("KV_BLOCKS", "48") or "48")
 
 
 def invocation(folder, port, native):
@@ -62,17 +73,21 @@ def counter(port):
     return sum(values) if values else None
 
 
-def engine(root, blocks=48):
+def engine(root, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     with (root / "engine.jsonl").open() as f:
         event = json.loads(f.readline())
     check(
-        event["event"] == "ready" and event["blocks"] == blocks and event["limit"] == [16, 4096],
+        event["event"] == "ready"
+        and event["blocks"] == blocks
+        and event["limit"] == [16, token_budget()],
         "Engine limits",
     )
     return event["execution"]
 
 
-def validate(obj, native, blocks=48):
+def validate(obj, native, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     args = obj["argv"]
     check(
         ("--scheduler-cls" not in args) == native and "--enforce-eager" not in args,
@@ -87,17 +102,18 @@ def validate(obj, native, blocks=48):
         )
     validate_execution(args, obj)
     validate_override(args, blocks)
+    parallel_spec(args)
     for flag, val in [
         ("--max-model-len", 12288),
         ("--max-num-seqs", 16),
-        ("--max-num-batched-tokens", 4096),
-        ("--tensor-parallel-size", TP),
+        ("--max-num-batched-tokens", token_budget()),
     ]:
         check(args[args.index(flag) + 1] == str(val), flag)
     return common(args), obj["model_config_sha256"], obj["versions"]
 
 
-def record(root, port, native, blocks=48):
+def record(root, port, native, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     log = (root / "server.log").read_text(errors="replace")
     proof = replay_proof(log)
     check(native or engine(root, blocks) == "decode_graph", "Unexpected backend")
@@ -107,7 +123,8 @@ def record(root, port, native, blocks=48):
     return obj
 
 
-def check_trial(base, native, trials, blocks=48):
+def check_trial(base, native, trials, blocks=None):
+    blocks = kv_blocks() if blocks is None else blocks
     cfg = read(base / "runtime.json")
     check(cfg["devices"] == (base / "devices").read_text().strip(), base.name)
     if native:

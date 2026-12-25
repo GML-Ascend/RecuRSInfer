@@ -26,7 +26,7 @@
 | L1-RT | [Runtime](../recursinfer/level1/runtime/) |  | `recursinfer/level1/runtime/` `recursinfer/runtime.py` `tests/test_runtime.py` `tests/test_l1_rt_*.py` | 已有进程启停和环境组装。负责初始化、服务就绪、退出与资源释放。 |
 | L1-GRAPH | [图执行与 GE](../recursinfer/level1/graph/) |  | `recursinfer/level1/graph/` `recursinfer/graph.py` `tests/test_l1_graph_*.py` | 已有解码图配置与回放证据校验。GE 编译、图切分和图复用待接入。 |
 | L1-QUANT | [量化](../recursinfer/level1/quantization/) |  | `recursinfer/level1/quantization/` `tests/test_l1_quant_*.py` | 预留。管理权重格式、精度配置、加载与回退，底层算子需求交给 L0。 |
-| L1-DIST | [分布式策略](../recursinfer/level1/distributed/) |  | `recursinfer/level1/distributed/` `tests/test_l1_dist_*.py` | 已有双卡拓扑检查。并行度、分片和通信域在启动时确定。 |
+| L1-DIST | [分布式策略](../recursinfer/level1/distributed/) |  | `recursinfer/level1/distributed/` `tests/test_l1_dist_*.py` `docs/patches/` | 已有双卡拓扑检查。并行度、分片和通信域在启动时确定。 |
 
 ## Level 2 · 运行时决策
 

@@ -1,11 +1,12 @@
 """Shared, pre-registered workload and graph replay protocol for joint learning."""
 
+import os
 import subprocess
 import sys
 from statistics import mean
 from time import time_ns
 
-from .graph import counter, record
+from .graph import counter, kv_blocks, record
 from .level1.distributed.topology import check_devices
 from .records import check, read
 from .replay import SLO, Policy, Replay, digest, save, variable
@@ -13,8 +14,44 @@ from .runtime import graph_env, service
 from .warmup import run_warmup
 
 
+# Per-class SLOs for the mixed workload (RSI_WORKLOAD=mixed).  Interactive requests
+# are short and latency-sensitive; batch requests are long and tolerant.
+MIX_SLO = dict(interactive=(3000, 120), batch=(9000, 500))
+
+
+def mix_trace(seed):
+    """Bursty long/short workload with per-request SLOs (RSI_WORKLOAD=mixed).
+
+    24 requests per wave: a 12-request long (batch) burst at t=0 fills 12 of the 16
+    engine slots, then at ``gap`` ms a second burst of 4 short, 4 long, 4 short
+    arrives so the last slots go to the first short burst and the queue mixes short
+    interactive and long batch requests.  The four cohorts (``seed % 4``) vary the
+    inter-burst gap.  Every request carries its own (ttft_ms, tpot_ms) SLO.
+    """
+    short = variable(seed * 2 + 1, 64, [8, 10, 12, 14] * 2)
+    long_ = variable(seed * 2 + 2, 128, [40, 44, 48, 52] * 4)
+    for r in short:
+        r["slo"] = list(MIX_SLO["interactive"])
+    for r in long_:
+        r["slo"] = list(MIX_SLO["batch"])
+        r["prompt"] = r["prompt"].replace("Copy the text", " x" * 960 + "\nCopy the text")
+    gap = (120, 400, 800, 1400)[seed % 4]
+    rows = []
+    for i, r in enumerate(long_[:12]):
+        r["at_ms"] = i
+        rows.append(r)
+    for i, r in enumerate(short[:4] + long_[12:] + short[4:]):
+        r["at_ms"] = gap + i
+        rows.append(r)
+    for i, r in enumerate(rows):
+        r["id"] = i
+    return rows
+
+
 def trace(seed):
     """Only the harness sees the seed and expected answers."""
+    if os.environ.get("RSI_WORKLOAD", "standard") == "mixed":
+        return mix_trace(seed)
     rows = variable(seed, 128, [12, 16, 20, 24, 28, 32, 40, 48] * 2)
     for j, r in enumerate(rows):
         r["at_ms"] = j * (12, 84, 35, 120)[seed % 4]
@@ -68,7 +105,7 @@ def run_graph(out, model, devices, port, native):
     check(1024 <= port < 65536 and (model / "config.json").is_file(), "Port or model")
     root.mkdir()
     (root / "devices").write_text(devices + "\n")
-    env = graph_env(root, model, devices, port, native, blocks=48, memory_fraction="0.78")
+    env = graph_env(root, model, devices, port, native, blocks=kv_blocks(), memory_fraction="0.78")
     with service(["bash", "serve.sh"], env, root / "server.log"):
         args = [
             sys.executable,

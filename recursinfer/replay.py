@@ -33,7 +33,7 @@ class Policy:
             type(self.seqs) is int
             and type(self.budget) is int
             and 1 <= self.seqs <= 16
-            and self.seqs <= self.budget <= 4096
+            and self.seqs <= self.budget <= 16384
             and 0 <= self.reserve < 1
             and isinstance(self.rule, str)
         ):
@@ -50,11 +50,20 @@ def save(path, obj):
     os.replace(tmp, path)
 
 
+QWEN4_SYSTEM = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+
+
 def format_prompt(text):
+    """Qwen4 thinking-off shell: effort system line plus the caller's blank-line think block.
+
+    The tail ``<think>\\n\\n</think>\\n\\n`` that every task/workload prompt already carries is
+    kept verbatim.  Pre-filling the tight ``<think></think>`` instead (what the reference
+    encoder does) measured 17/24 digit copies on Qwen4-35B-A3B (the model then leaks
+    analysis text), while this form measured 24/24 in the same server session.
+    """
     if os.environ.get("RSI_QWEN4") != "1":
         return text
-    prefix = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
-    return prefix + text.removesuffix("<think>\n\n</think>\n\n") + "<think></think>"
+    return QWEN4_SYSTEM + text
 
 
 def workload(seed, count, digits=8, gap_ms=4, long_repeats=150):
@@ -148,6 +157,7 @@ def stream(url, item, start):
         times_ms=times,
         text=text,
         correct=text == item["answer"],
+        slo=item.get("slo"),
     )
 
 
@@ -157,7 +167,12 @@ def percentile(values, q=0.95):
 
 def summary(rows, slo):
     elapsed = max(r["end_ms"] for r in rows) / 1000
-    ok = sum(r["correct"] and r["ttft"] <= slo[0] and r["tpot"] <= slo[1] for r in rows)
+
+    def met(r):
+        limit = r.get("slo") or slo
+        return r["ttft"] <= limit[0] and r["tpot"] <= limit[1]
+
+    ok = sum(r["correct"] and met(r) for r in rows)
     return dict(
         goodput=ok / elapsed,
         achieved=ok,

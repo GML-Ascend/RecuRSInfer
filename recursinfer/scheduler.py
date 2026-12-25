@@ -23,6 +23,7 @@ class ReplayScheduler(Scheduler):
         self._request_tags = {}
         self._model = None
         self._feedback = None
+        self.rank = self._data_parallel_rank()
         self._order_strategy = order_strategy_from_env()
         self._ppas = ppas_from_env()
         self._velserve = vel_from_env()
@@ -37,9 +38,22 @@ class ReplayScheduler(Scheduler):
             execution=os.environ.get("RSI_EXEC", "decode_graph"),
         )
 
+    def _data_parallel_rank(self):
+        """Rank of this scheduler in the data-parallel group (0 when dp == 1)."""
+        parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
+        if getattr(parallel, "data_parallel_size", 1) > 1:
+            for name in ("data_parallel_rank", "data_parallel_index"):
+                value = getattr(parallel, name, None)
+                if type(value) is int and value >= 0:
+                    return value
+        return int(os.environ.get("VLLM_DP_RANK", "0") or 0)
+
     def emit(self, event, **values):
         with (self.root / "engine.jsonl").open("a", encoding="utf8") as f:
-            print(json.dumps(dict(event=event, wave=self.seq, time_ns=time_ns(), **values)), file=f)
+            print(
+                json.dumps(dict(event=event, wave=self.seq, time_ns=time_ns(), rank=self.rank, **values)),
+                file=f,
+            )
 
     def _set_admission_limit(self, count):
         # vLLM 0.34 separates the admission counter from the runner slot count.

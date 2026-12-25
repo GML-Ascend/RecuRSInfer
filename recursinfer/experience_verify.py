@@ -8,7 +8,7 @@ from .decode import load_policy
 from .experience import empty, engine_policy, environment, recover, sealed
 from .experience_io import plan, trace
 from .experience_trial import campaign, engine_layout, replay_decisions
-from .graph import check_trial
+from .graph import check_trial, kv_blocks
 from .observations import verify_observation
 from .records import check, index, read
 from .replay import SLO, Policy, receipt
@@ -145,16 +145,18 @@ def verify(out):
         r, answers = verify_observation(j, label, trace(seed), pol, False, metadata=dict(seed=seed))
         tag = r["wave"]
         events = logs[tag]
+        # DP ranks append to one engine.jsonl concurrently, so order by timestamp.
+        times = [e["time_ns"] for e in events]
         check(
             tag not in seen
-            and previous <= r["start_ns"] <= events[0]["time_ns"]
-            and events[-1]["time_ns"] <= joint_run["end"],
+            and previous <= r["start_ns"] <= min(times)
+            and max(times) <= joint_run["end"],
             "Overlapping or reused trial",
         )
         seen.add(tag)
-        previous = events[-1]["time_ns"]
+        previous = max(times)
         check(all(r[k] == v for k, v in receipt(events, tag, pol).items()), tag)
-        check(r["capacity"] == 48, "Capacity changed")
+        check(r["capacity"] == kv_blocks(), "Capacity changed")
         total_preemptions += r["preemptions"]
         state, stats, releases = replay_decisions(events, msg, base, r, engine_layout(j))
         check(releases == sorted((a["prompt_tokens"], len(a["ids"])) for a in answers), tag)

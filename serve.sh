@@ -23,18 +23,37 @@ cache=()
 if [[ -n "${KV_BLOCKS:-}" ]]; then
   cache=(--num-gpu-blocks-override "$KV_BLOCKS")
 fi
+parallel=()
+if [[ -n "${DP:-}" && "${DP}" != 1 ]]; then
+  parallel+=(--data-parallel-size "$DP")
+fi
+if [[ -n "${EP:-}" && "${EP}" != 0 ]]; then
+  parallel+=(--enable-expert-parallel)
+fi
 if [[ "${NATIVE:-0}" != 1 ]]; then
   scheduler=(--scheduler-cls recursinfer.scheduler.ReplayScheduler)
 fi
 model_args=()
 if [[ "${RSI_QWEN4:-0}" == 1 ]]; then
-  model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch)
+  # Qwen4's PLE host table is ~19 GiB per rank; vllm-ascend forces dp_shared_memory=True once
+  # DP/PCP > 1, which pins one 38 GiB shared segment in /dev/shm (16 GiB in this container) and
+  # fails with aclrtHostRegisterV2 rc=107017.  The env-gated venv patch
+  # (docs/patches/vllm_ascend_engram_dp_shared.patch) keeps dp_shared_memory=False, so every
+  # rank pins a private HostUvaBuffer exactly like the working TP path.
+  export RECURSINFER_DISABLE_DP_SHARED_MEMORY="${RECURSINFER_DISABLE_DP_SHARED_MEMORY:-1}"
+  model_args=(--dtype bfloat16 --tokenizer "$MODEL/tokenizer-compat" --seed 20261029 --safetensors-load-strategy prefetch --engram-config '{"dp_shared_memory":false}')
+fi
+# vLLM >= 0.35 renamed the negative prefix-caching flag to --disable-prefix-caching (older builds: --no-enable-prefix-caching)
+if vllm serve --help=all 2>/dev/null | grep -q -- '--disable-prefix-caching'; then
+  no_prefix=(--disable-prefix-caching)
+else
+  no_prefix=(--no-enable-prefix-caching)
 fi
 echo "$$" > "$RSI_RUN/server.pid"
 exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
-  --served-model-name replay --tensor-parallel-size "${TP:-2}" \
-  --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens 4096 \
+  --served-model-name replay --tensor-parallel-size "${TP:-2}" "${parallel[@]}" \
+  --max-model-len "${MAX_LEN:-4096}" --max-num-seqs 16 --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-4096}" \
   --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
-  --enable-chunked-prefill --no-enable-prefix-caching --no-async-scheduling \
+  --enable-chunked-prefill "${no_prefix[@]}" --no-async-scheduling \
   "${scheduler[@]}" "${cache[@]}" "${profiler[@]}" "${execution[@]}" \
   --generation-config vllm "${model_args[@]}" "$@"

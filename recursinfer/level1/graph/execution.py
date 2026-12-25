@@ -18,7 +18,9 @@ def validate_execution(args, obj):
         and obj["active"]
         and obj["proof"]
         and "--no-async-scheduling" in args
-        and "--no-enable-prefix-caching" in args,
+        # vLLM >= 0.35 renamed --no-enable-prefix-caching to --disable-prefix-caching;
+        # serve.sh picks whichever the installed CLI accepts.
+        and ("--no-enable-prefix-caching" in args or "--disable-prefix-caching" in args),
         "Graph configuration",
     )
 

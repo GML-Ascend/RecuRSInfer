@@ -78,6 +78,14 @@ class InfrastructureTests(unittest.TestCase):
                 self.assertEqual(custom["MEM_FRACTION"], "0.78")
                 self.assertEqual(custom["KV_BLOCKS"], "" if blocks is None else str(blocks))
 
+    def test_kv_blocks_env_drives_engine_checks(self):
+        from recursinfer.graph import kv_blocks
+
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(kv_blocks(), 48)
+        with patch.dict("os.environ", {"KV_BLOCKS": "64"}, clear=True):
+            self.assertEqual(kv_blocks(), 64)
+
     def test_report_data_cannot_end_script_or_replace_another_field(self):
         with TemporaryDirectory() as folder:
             dest = Path(folder) / "sub" / "page.html"
