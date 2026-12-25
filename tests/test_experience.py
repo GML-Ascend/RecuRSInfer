@@ -547,6 +547,70 @@ class SlotCoalescingTests(unittest.TestCase):
         self.assertEqual(BIG_DRAIN["budget"], 8192)
         self.assertIsNone(idle["feedback"]["tail"])
 
+    def test_budget12_anchor_fits_eight_bulk_prompts_in_one_drain_batch(self):
+        import copy
+        import os
+
+        from recursinfer.experience import (
+            BIG_DRAIN,
+            BIG_FREE3,
+            DRAIN12,
+            DRAIN16,
+            GRID,
+            OUTPUTS,
+            START,
+            context,
+            empty,
+            engine_policy,
+            suggest,
+        )
+
+        # A calibrated base that predicts ~40 tokens for a 1.1k prompt: peak growth stays inside
+        # the 1152-token page (6 blocks per prompt), so 56 blocks hold 8 prompts (8 x 6 = 48 <=
+        # cap 55) and only the step budget limits the drain batch.
+        base = copy.deepcopy(self.base)
+        base["slope"] = 0.04
+        base["residuals"] = [[-5.0, 0], [-4.0, 0], [-3.0, 0]]
+        model = Feedback(base, False)
+        snap = self.snap(0)
+        snap.update(
+            pending=[[1100, 0, 128, 1100, 0, 9 + i] for i in range(8)],
+            ages=[1] * 8,
+            cap=55,
+            budget=12288,
+        )
+        old = model.decide(dict(snap, budget=8192), [0], 0, BIG_DRAIN)
+        new = model.decide(snap, [0], 0, DRAIN12)
+        self.assertEqual(old["plan"]["admit"], 7)
+        self.assertEqual(new["plan"]["admit"], 8)
+        self.assertEqual(new["plan"]["peak"], 48)
+        self.assertEqual(model.decide(snap, [0], 0, DRAIN16)["plan"]["admit"], 8)
+        self.assertFalse(new["feedback"]["hold"])
+        # 8192-budget anchors keep their budget; only the widenings use 12288 / 16384.
+        self.assertEqual(
+            (BIG_DRAIN["budget"], DRAIN12["budget"], DRAIN16["budget"]), (8192, 12288, 16384)
+        )
+        self.assertEqual((DRAIN12["slots"], DRAIN12["pack"], DRAIN12["wait"]), (8, 10, 0))
+        self.assertEqual((DRAIN16["slots"], DRAIN16["lookahead"] if "lookahead" in DRAIN16 else 0), (8, 0))
+        self.assertIn(12288, GRID["budget"])
+        self.assertIn(16384, GRID["budget"])
+        for action in (DRAIN12, DRAIN16):
+            policy = engine_policy(action)
+            self.assertEqual((policy.seqs, policy.budget), (16, action["budget"]))
+        # Panel: DRAIN12 -> DRAIN16 -> BIG_DRAIN -> BIG_FREE3 (needs RSI_PANEL_FREE as well).
+        x = context(trace(1000040), empty("graph", self.base)["state"], self.base)
+        record = dict(context=x, action=START, outcome={k: 1.0 for k in OUTPUTS})
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1", "RSI_PANEL_BUD12": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], DRAIN12)
+            more = [START] * 4 + [DRAIN12] * 4
+            self.assertEqual(suggest([record], x, more)["action"], DRAIN16)
+            more += [DRAIN16] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_DRAIN)
+            more += [BIG_DRAIN] * 4
+            self.assertEqual(suggest([record], x, more)["action"], BIG_FREE3)
+        with patch.dict(os.environ, {"RSI_PANEL_FREE": "1"}):
+            self.assertEqual(suggest([record], x, [START] * 4)["action"], BIG_FREE3)
+
     def test_k_anchor_panel_interpolates_between_free4_and_drain(self):
         import os
 

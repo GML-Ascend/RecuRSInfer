@@ -17,7 +17,10 @@ GRID = dict(
     reserve=(48, 96, 192),
     rank=("fifo", "short", "long"),
     seqs=(8, 16),
-    budget=(2048, 4096, 8192),
+    # Round 4W: 12288 / 16384 join the budget domain so a drain batch of 8 bulk prompts
+    # (~8.8k tokens) fits one prefill step; serve.sh must run with
+    # MAX_NUM_BATCHED_TOKENS=16384 (scheduler checks seqs <= budget <= limit[1]).
+    budget=(2048, 4096, 8192, 12288, 16384),
     watermark=(0.0, 0.04, 0.08),
     # ``slots`` >= 2 switches coalescing from the age-window rule to the slot-gated rule:
     # hold admission until ``slots`` KV slots are free so one fixed-cost prefill step can
@@ -137,6 +140,24 @@ PRO3 = dict(BIG_FREE3, promote=1)
 PRO2 = dict(BIG_FREE2, promote=1)
 PRO3T = dict(BIG_FREE3, promote=2)
 PRO2T = dict(BIG_FREE2, promote=2)
+# Round 4W: drain batches beyond the 8192-token step budget (hypothesis, to be measured on card).
+# The bulk prompts are ~1.1k tokens each (round 4F wave accounting: 18365 tokens over 24
+# requests), so a prefill step capped at 8192 tokens fits 7 of them (7 x 1100 = 7.7k; the 8th
+# needs 8.8k) and the 8 KV slots never fill from one drain batch: the 24-request wave would
+# take four batches (7 long, 5 long + 3 short, 1 short + 4 long + 3 short, 1 short) instead of
+# three (8 long, 4 long + 4 short, 4 long + 4 short).  A prefill step costs ~220-250 ms at any
+# chunk size (README 8.8 sweep: 512 -> 228 ms, 16384 -> 246 ms), so if 3 batches hold, a
+# 12288 / 16384 budget removes one prefill step per wave.  Caveat: fitting round 4V DRAIN trial
+# step counts (148-161 per wave) against the mixed trace output lengths is inconclusive -- the
+# "8 per batch" (3 batch) model fits best (mean error -0.69 steps, abs 1.94) while the 7-per-batch
+# model is off by ~-13 steps, so the 8192 budget may already admit 8 prompts per batch (shorter
+# tokenisation than estimated).  ``RSI_PANEL_BUD12=1`` measures both anchors against ``BIG_DRAIN``
+# in the same run; if their panel score is equal the hypothesis is dead and 8192 stays.
+# serve.sh must run with MAX_NUM_BATCHED_TOKENS=16384: scheduler.py enforces
+# ``seqs <= budget <= limit[1]`` and graph.invocation checks the engine limit against the same
+# environment variable.
+DRAIN12 = dict(BIG_DRAIN, budget=12288)
+DRAIN16 = dict(BIG_DRAIN, budget=16384)
 OUTPUTS = ("score", "throughput", "goodput", "latency", "preemption", "quality", "mismatch")
 WINDOW = 128
 # Round 4U: hysteresis around the validated incumbent anchor.  The panel geometric mean is
@@ -308,7 +329,10 @@ def panel(tried):
     on the defer-and-promote ordering anchors ``PRO3`` / ``PRO2`` (two promotion bands at
     500 / 1500 ms slack, k=3 / k=2 slot gates), ``BIG_DRAIN`` and ``BIG_FREE3``;
     ``RSI_PANEL_PROT=1`` (with FREE) swaps in the three-band variants ``PRO3T`` / ``PRO2T``
-    (275 / 500 / 1500 ms).  Gated so bundled
+    (275 / 500 / 1500 ms).  ``RSI_PANEL_BUD12=1`` (with FREE) spends the panels on the
+    extended-budget drain anchors ``DRAIN12`` / ``DRAIN16`` (``BIG_DRAIN`` at a 12288 / 16384
+    token step budget so 8 bulk prompts fit one prefill step; requires the engine to run with
+    ``MAX_NUM_BATCHED_TOKENS=16384``), ``BIG_DRAIN`` and ``BIG_FREE3``.  Gated so bundled
     history replays.
     """
     if os.environ.get("RSI_PANEL_DRAIN") == "1":
@@ -363,6 +387,10 @@ def panel(tried):
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_PROT") == "1":
         for anchor in (PRO3T, PRO2T, BIG_DRAIN, BIG_FREE3):
+            if anchor not in tried:
+                return [anchor]
+    if os.environ.get("RSI_PANEL_FREE") == "1" and os.environ.get("RSI_PANEL_BUD12") == "1":
+        for anchor in (DRAIN12, DRAIN16, BIG_DRAIN, BIG_FREE3):
             if anchor not in tried:
                 return [anchor]
     if os.environ.get("RSI_PANEL_FREE") == "1":
