@@ -10,7 +10,8 @@ from pathlib import Path
 
 from .level1.distributed.topology import check_devices
 from .operator_graph import inspect_service
-from .records import check
+from .operator_monitor import CAPTURE_REASONS, replay_inputs
+from .records import check, read
 from .runtime import graph_env, service
 
 
@@ -30,7 +31,15 @@ def ready(root, model, devices, port, profile):
         yield args, env
 
 
-def run(action, root, model, devices, port, source, queue, peer_devices=None):
+def run(
+    action, root, model, devices, port, source, queue, peer_devices=None, wave=None, reason=None
+):
+    check(
+        (wave is None and reason is None)
+        or (action == "capture" and wave is not None and reason is not None),
+        "Use --wave and --reason together for capture only",
+    )
+    options = replay_inputs(reason, read(wave)) if wave is not None else {}
     check(peer_devices is None or action == "check", "A peer is only used for a dry run")
     check_devices(devices, peer_devices)
     check(
@@ -60,7 +69,7 @@ def run(action, root, model, devices, port, source, queue, peer_devices=None):
         if profile:
             from .capture import capture
 
-            capture(root, port)
+            capture(root, port, **options)
         elif action == "check":
             subprocess.run(
                 [
@@ -117,4 +126,6 @@ if __name__ == "__main__":
     )
     parser.add_argument("--source", type=Path, default=Path("runs/profile"))
     parser.add_argument("--queue", type=Path, default=Path("operator-queue"))
+    parser.add_argument("--wave", type=Path, help="Trusted local wave file for isolated capture")
+    parser.add_argument("--reason", choices=CAPTURE_REASONS)
     run(**vars(parser.parse_args()))

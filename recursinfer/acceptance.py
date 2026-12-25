@@ -7,7 +7,9 @@ def compatible(test, control):
     return (
         test["trace_hash"] == control["trace_hash"]
         and test["output_hash"] == control["output_hash"]
-        and test["correct"] == test["total"] == control["total"]
+        and test.get("policy") == control.get("policy")
+        and test["correct"] == test["total"] == control["correct"] == control["total"] > 0
+        and 0 <= control["peak_kv"] <= 1
         and 0 <= test["peak_kv"] <= 1
     )
 

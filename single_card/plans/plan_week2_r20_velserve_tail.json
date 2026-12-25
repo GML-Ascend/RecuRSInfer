@@ -1,0 +1,484 @@
+{
+  "configs": [
+    {
+      "tag": "velserve_ctl_tb2048_R20_1",
+      "env": {
+        "SCHED_SRF_ENABLED": "1",
+        "SCHED_SRF_THRESHOLD": "1024",
+        "SCHED_SRF_LONG_MAX_WAIT_MS": "2000",
+        "SCHED_AGING_QUEUE": "0",
+        "SCHED_PPAS_PLUS": "0",
+        "SCHED_HYBRID_SWITCH": "0",
+        "SCHED_DYNAMIC_CAP": "1",
+        "SCHED_CAP_MAX": "2048",
+        "SCHED_CAP_MIN": "256",
+        "SCHED_CAP_INIT": "1024",
+        "SCHED_CAP_FIXED": "0",
+        "SCHED_TARGET_TBT_MS": "0",
+        "SCHED_TOKEN_BUDGET": "2048",
+        "SCHED_TOKEN_BUDGET_SHORT": "0",
+        "SCHED_TOKEN_BUDGET_LONG": "0",
+        "SCHED_TOKEN_BUDGET_LOW": "0",
+        "SCHED_TOKEN_BUDGET_HIGH": "0",
+        "SCHED_BUDGET_WAIT_HIGH": "0",
+        "SCHED_VELSERVE_ENABLED": "0",
+        "SCHED_VELSERVE_TARGET_MS": "120",
+        "SCHED_VELSERVE_MIN_BUDGET": "1024",
+        "SCHED_VELSERVE_MAX_BUDGET": "2048",
+        "SCHED_VELSERVE_INIT_BUDGET": "2048",
+        "SCHED_VELSERVE_WINDOW": "128",
+        "SCHED_VELSERVE_CALIB_EVERY": "32",
+        "SCHED_VELSERVE_SHRINK": "64",
+        "SCHED_VELSERVE_GROW": "32"
+      },
+      "server_args": [
+        "--scheduler-cls",
+        "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"
+      ],
+      "workloads": [
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 16,
+          "limit": 32,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        },
+        {
+          "dataset": "short_512.jsonl",
+          "workload": "short",
+          "concurrency": 16,
+          "limit": 64,
+          "timeout": 600
+        },
+        {
+          "dataset": "long_4096.jsonl",
+          "workload": "long",
+          "concurrency": 8,
+          "limit": 16,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_1_4.jsonl",
+          "workload": "mixed_1_4",
+          "concurrency": 32,
+          "limit": 60,
+          "timeout": 1200
+        },
+        {
+          "dataset": "mixed_1_1_alt.jsonl",
+          "workload": "mixed_1_1_alt",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        }
+      ]
+    },
+    {
+      "tag": "velserve_tail120_min1536_R20_1",
+      "env": {
+        "SCHED_SRF_ENABLED": "1",
+        "SCHED_SRF_THRESHOLD": "1024",
+        "SCHED_SRF_LONG_MAX_WAIT_MS": "2000",
+        "SCHED_AGING_QUEUE": "0",
+        "SCHED_PPAS_PLUS": "0",
+        "SCHED_HYBRID_SWITCH": "0",
+        "SCHED_DYNAMIC_CAP": "1",
+        "SCHED_CAP_MAX": "2048",
+        "SCHED_CAP_MIN": "256",
+        "SCHED_CAP_INIT": "1024",
+        "SCHED_CAP_FIXED": "0",
+        "SCHED_TARGET_TBT_MS": "0",
+        "SCHED_TOKEN_BUDGET": "0",
+        "SCHED_TOKEN_BUDGET_SHORT": "0",
+        "SCHED_TOKEN_BUDGET_LONG": "0",
+        "SCHED_TOKEN_BUDGET_LOW": "0",
+        "SCHED_TOKEN_BUDGET_HIGH": "0",
+        "SCHED_BUDGET_WAIT_HIGH": "0",
+        "SCHED_VELSERVE_ENABLED": "1",
+        "SCHED_VELSERVE_TARGET_MS": "120",
+        "SCHED_VELSERVE_MIN_BUDGET": "1536",
+        "SCHED_VELSERVE_MAX_BUDGET": "2048",
+        "SCHED_VELSERVE_INIT_BUDGET": "2048",
+        "SCHED_VELSERVE_WINDOW": "128",
+        "SCHED_VELSERVE_CALIB_EVERY": "32",
+        "SCHED_VELSERVE_SHRINK": "64",
+        "SCHED_VELSERVE_GROW": "32"
+      },
+      "server_args": [
+        "--scheduler-cls",
+        "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"
+      ],
+      "workloads": [
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 16,
+          "limit": 32,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        },
+        {
+          "dataset": "short_512.jsonl",
+          "workload": "short",
+          "concurrency": 16,
+          "limit": 64,
+          "timeout": 600
+        },
+        {
+          "dataset": "long_4096.jsonl",
+          "workload": "long",
+          "concurrency": 8,
+          "limit": 16,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_1_4.jsonl",
+          "workload": "mixed_1_4",
+          "concurrency": 32,
+          "limit": 60,
+          "timeout": 1200
+        },
+        {
+          "dataset": "mixed_1_1_alt.jsonl",
+          "workload": "mixed_1_1_alt",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        }
+      ]
+    },
+    {
+      "tag": "velserve_tail100_min1024_R20_1",
+      "env": {
+        "SCHED_SRF_ENABLED": "1",
+        "SCHED_SRF_THRESHOLD": "1024",
+        "SCHED_SRF_LONG_MAX_WAIT_MS": "2000",
+        "SCHED_AGING_QUEUE": "0",
+        "SCHED_PPAS_PLUS": "0",
+        "SCHED_HYBRID_SWITCH": "0",
+        "SCHED_DYNAMIC_CAP": "1",
+        "SCHED_CAP_MAX": "2048",
+        "SCHED_CAP_MIN": "256",
+        "SCHED_CAP_INIT": "1024",
+        "SCHED_CAP_FIXED": "0",
+        "SCHED_TARGET_TBT_MS": "0",
+        "SCHED_TOKEN_BUDGET": "0",
+        "SCHED_TOKEN_BUDGET_SHORT": "0",
+        "SCHED_TOKEN_BUDGET_LONG": "0",
+        "SCHED_TOKEN_BUDGET_LOW": "0",
+        "SCHED_TOKEN_BUDGET_HIGH": "0",
+        "SCHED_BUDGET_WAIT_HIGH": "0",
+        "SCHED_VELSERVE_ENABLED": "1",
+        "SCHED_VELSERVE_TARGET_MS": "100",
+        "SCHED_VELSERVE_MIN_BUDGET": "1024",
+        "SCHED_VELSERVE_MAX_BUDGET": "2048",
+        "SCHED_VELSERVE_INIT_BUDGET": "2048",
+        "SCHED_VELSERVE_WINDOW": "128",
+        "SCHED_VELSERVE_CALIB_EVERY": "32",
+        "SCHED_VELSERVE_SHRINK": "128",
+        "SCHED_VELSERVE_GROW": "64"
+      },
+      "server_args": [
+        "--scheduler-cls",
+        "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"
+      ],
+      "workloads": [
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 16,
+          "limit": 32,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        },
+        {
+          "dataset": "short_512.jsonl",
+          "workload": "short",
+          "concurrency": 16,
+          "limit": 64,
+          "timeout": 600
+        },
+        {
+          "dataset": "long_4096.jsonl",
+          "workload": "long",
+          "concurrency": 8,
+          "limit": 16,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_1_4.jsonl",
+          "workload": "mixed_1_4",
+          "concurrency": 32,
+          "limit": 60,
+          "timeout": 1200
+        },
+        {
+          "dataset": "mixed_1_1_alt.jsonl",
+          "workload": "mixed_1_1_alt",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        }
+      ]
+    },
+    {
+      "tag": "velserve_ctl_tb2048_R20_2",
+      "env": {
+        "SCHED_SRF_ENABLED": "1",
+        "SCHED_SRF_THRESHOLD": "1024",
+        "SCHED_SRF_LONG_MAX_WAIT_MS": "2000",
+        "SCHED_AGING_QUEUE": "0",
+        "SCHED_PPAS_PLUS": "0",
+        "SCHED_HYBRID_SWITCH": "0",
+        "SCHED_DYNAMIC_CAP": "1",
+        "SCHED_CAP_MAX": "2048",
+        "SCHED_CAP_MIN": "256",
+        "SCHED_CAP_INIT": "1024",
+        "SCHED_CAP_FIXED": "0",
+        "SCHED_TARGET_TBT_MS": "0",
+        "SCHED_TOKEN_BUDGET": "2048",
+        "SCHED_TOKEN_BUDGET_SHORT": "0",
+        "SCHED_TOKEN_BUDGET_LONG": "0",
+        "SCHED_TOKEN_BUDGET_LOW": "0",
+        "SCHED_TOKEN_BUDGET_HIGH": "0",
+        "SCHED_BUDGET_WAIT_HIGH": "0",
+        "SCHED_VELSERVE_ENABLED": "0",
+        "SCHED_VELSERVE_TARGET_MS": "120",
+        "SCHED_VELSERVE_MIN_BUDGET": "1024",
+        "SCHED_VELSERVE_MAX_BUDGET": "2048",
+        "SCHED_VELSERVE_INIT_BUDGET": "2048",
+        "SCHED_VELSERVE_WINDOW": "128",
+        "SCHED_VELSERVE_CALIB_EVERY": "32",
+        "SCHED_VELSERVE_SHRINK": "64",
+        "SCHED_VELSERVE_GROW": "32"
+      },
+      "server_args": [
+        "--scheduler-cls",
+        "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"
+      ],
+      "workloads": [
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 16,
+          "limit": 32,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        },
+        {
+          "dataset": "short_512.jsonl",
+          "workload": "short",
+          "concurrency": 16,
+          "limit": 64,
+          "timeout": 600
+        },
+        {
+          "dataset": "long_4096.jsonl",
+          "workload": "long",
+          "concurrency": 8,
+          "limit": 16,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_1_4.jsonl",
+          "workload": "mixed_1_4",
+          "concurrency": 32,
+          "limit": 60,
+          "timeout": 1200
+        },
+        {
+          "dataset": "mixed_1_1_alt.jsonl",
+          "workload": "mixed_1_1_alt",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        }
+      ]
+    },
+    {
+      "tag": "velserve_tail120_min1536_R20_2",
+      "env": {
+        "SCHED_SRF_ENABLED": "1",
+        "SCHED_SRF_THRESHOLD": "1024",
+        "SCHED_SRF_LONG_MAX_WAIT_MS": "2000",
+        "SCHED_AGING_QUEUE": "0",
+        "SCHED_PPAS_PLUS": "0",
+        "SCHED_HYBRID_SWITCH": "0",
+        "SCHED_DYNAMIC_CAP": "1",
+        "SCHED_CAP_MAX": "2048",
+        "SCHED_CAP_MIN": "256",
+        "SCHED_CAP_INIT": "1024",
+        "SCHED_CAP_FIXED": "0",
+        "SCHED_TARGET_TBT_MS": "0",
+        "SCHED_TOKEN_BUDGET": "0",
+        "SCHED_TOKEN_BUDGET_SHORT": "0",
+        "SCHED_TOKEN_BUDGET_LONG": "0",
+        "SCHED_TOKEN_BUDGET_LOW": "0",
+        "SCHED_TOKEN_BUDGET_HIGH": "0",
+        "SCHED_BUDGET_WAIT_HIGH": "0",
+        "SCHED_VELSERVE_ENABLED": "1",
+        "SCHED_VELSERVE_TARGET_MS": "120",
+        "SCHED_VELSERVE_MIN_BUDGET": "1536",
+        "SCHED_VELSERVE_MAX_BUDGET": "2048",
+        "SCHED_VELSERVE_INIT_BUDGET": "2048",
+        "SCHED_VELSERVE_WINDOW": "128",
+        "SCHED_VELSERVE_CALIB_EVERY": "32",
+        "SCHED_VELSERVE_SHRINK": "64",
+        "SCHED_VELSERVE_GROW": "32"
+      },
+      "server_args": [
+        "--scheduler-cls",
+        "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"
+      ],
+      "workloads": [
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 16,
+          "limit": 32,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        },
+        {
+          "dataset": "short_512.jsonl",
+          "workload": "short",
+          "concurrency": 16,
+          "limit": 64,
+          "timeout": 600
+        },
+        {
+          "dataset": "long_4096.jsonl",
+          "workload": "long",
+          "concurrency": 8,
+          "limit": 16,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_1_4.jsonl",
+          "workload": "mixed_1_4",
+          "concurrency": 32,
+          "limit": 60,
+          "timeout": 1200
+        },
+        {
+          "dataset": "mixed_1_1_alt.jsonl",
+          "workload": "mixed_1_1_alt",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        }
+      ]
+    },
+    {
+      "tag": "velserve_tail100_min1024_R20_2",
+      "env": {
+        "SCHED_SRF_ENABLED": "1",
+        "SCHED_SRF_THRESHOLD": "1024",
+        "SCHED_SRF_LONG_MAX_WAIT_MS": "2000",
+        "SCHED_AGING_QUEUE": "0",
+        "SCHED_PPAS_PLUS": "0",
+        "SCHED_HYBRID_SWITCH": "0",
+        "SCHED_DYNAMIC_CAP": "1",
+        "SCHED_CAP_MAX": "2048",
+        "SCHED_CAP_MIN": "256",
+        "SCHED_CAP_INIT": "1024",
+        "SCHED_CAP_FIXED": "0",
+        "SCHED_TARGET_TBT_MS": "0",
+        "SCHED_TOKEN_BUDGET": "0",
+        "SCHED_TOKEN_BUDGET_SHORT": "0",
+        "SCHED_TOKEN_BUDGET_LONG": "0",
+        "SCHED_TOKEN_BUDGET_LOW": "0",
+        "SCHED_TOKEN_BUDGET_HIGH": "0",
+        "SCHED_BUDGET_WAIT_HIGH": "0",
+        "SCHED_VELSERVE_ENABLED": "1",
+        "SCHED_VELSERVE_TARGET_MS": "100",
+        "SCHED_VELSERVE_MIN_BUDGET": "1024",
+        "SCHED_VELSERVE_MAX_BUDGET": "2048",
+        "SCHED_VELSERVE_INIT_BUDGET": "2048",
+        "SCHED_VELSERVE_WINDOW": "128",
+        "SCHED_VELSERVE_CALIB_EVERY": "32",
+        "SCHED_VELSERVE_SHRINK": "128",
+        "SCHED_VELSERVE_GROW": "64"
+      },
+      "server_args": [
+        "--scheduler-cls",
+        "sched_overlay.adaptive_scheduler.AdaptiveFairScheduler"
+      ],
+      "workloads": [
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 16,
+          "limit": 32,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_512_4096.jsonl",
+          "workload": "mixed",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        },
+        {
+          "dataset": "short_512.jsonl",
+          "workload": "short",
+          "concurrency": 16,
+          "limit": 64,
+          "timeout": 600
+        },
+        {
+          "dataset": "long_4096.jsonl",
+          "workload": "long",
+          "concurrency": 8,
+          "limit": 16,
+          "timeout": 900
+        },
+        {
+          "dataset": "mixed_1_4.jsonl",
+          "workload": "mixed_1_4",
+          "concurrency": 32,
+          "limit": 60,
+          "timeout": 1200
+        },
+        {
+          "dataset": "mixed_1_1_alt.jsonl",
+          "workload": "mixed_1_1_alt",
+          "concurrency": 32,
+          "limit": 64,
+          "timeout": 1200
+        }
+      ]
+    }
+  ]
+}
