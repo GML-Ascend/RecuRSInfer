@@ -22,6 +22,8 @@ def encode_kv_policy(policy):
         min(1.0, policy.low_hits / 8.0),
         min(1.0, policy.dp_route_slack / 2.0),
         _WM_INDEX[policy.watermark_mode],
+        min(1.0, policy.chunk_budget / 8192.0),
+        min(1.0, policy.expert_cache_slots / 256.0),
     ]
 
 

@@ -50,3 +50,12 @@ class KVPrefixControllerTests(TestCase):
         self.assertLess(w_norm, w_elev)
         self.assertLess(w_elev, w_crit)
         self.assertLessEqual(w_crit, 38)
+
+    def test_wait_dual_constraint_expert_miss_rate(self):
+        ctrl = KVPrefixController()
+        # Even at low KV utilization (20%), high expert miss rate (>=18%) triggers critical + throttle_prefill
+        ctrl.on_step(free_blocks=80, total_blocks=100, expert_miss_rate=0.20)
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["pressure"], "critical")
+        self.assertTrue(snap["throttle_prefill"])
+        self.assertAlmostEqual(snap["expert_miss_rate"], 0.20)

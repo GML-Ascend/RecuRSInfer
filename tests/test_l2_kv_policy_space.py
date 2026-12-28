@@ -37,3 +37,11 @@ class KVPolicySpaceTests(TestCase):
         self.assertEqual(score_kv_trial(leaked, base)["score"], 0.0)
         with self.assertRaises(ValueError):
             KVPolicy(watermark_mode="invalid")
+
+    def test_chunk_budget_and_les_slots_validation(self):
+        p = KVPolicy(chunk_budget=2048, expert_cache_slots=128)
+        self.assertEqual((p.chunk_budget, p.expert_cache_slots), (2048, 128))
+        with self.assertRaises(ValueError):
+            KVPolicy(chunk_budget=1000)  # must be 128-aligned
+        with self.assertRaises(ValueError):
+            KVPolicy(expert_cache_slots=-1)

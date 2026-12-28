@@ -19,6 +19,8 @@ class KVPolicy:
     low_hits: int = 3
     dp_route_slack: float = 1.0
     watermark_mode: str = "dynamic"
+    chunk_budget: int = 4096
+    expert_cache_slots: int = 0
 
     def __post_init__(self):
         check(isinstance(self.enable_prefix_mode, bool), "enable_prefix_mode")
@@ -28,6 +30,8 @@ class KVPolicy:
         check(type(self.low_hits) is int and self.low_hits >= 1, "low_hits")
         check(self.dp_route_slack >= 0.0, "dp_route_slack")
         check(self.watermark_mode in _WATERMARK_MODES, "watermark_mode")
+        check(type(self.chunk_budget) is int and self.chunk_budget >= 128 and self.chunk_budget % 128 == 0, "chunk_budget")
+        check(type(self.expert_cache_slots) is int and self.expert_cache_slots >= 0, "expert_cache_slots")
 
 
 def candidate_kv_policies(calibration, dp_size=1):

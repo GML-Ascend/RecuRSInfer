@@ -64,6 +64,10 @@ def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_specula
         "Q4_GATE_LOW_HITS": str(policy.low_hits),
         "RSI_DP_ROUTE_SLACK": str(policy.dp_route_slack),
     }
+    if policy.chunk_budget != 4096:
+        cli_args = list(cli_args) + ["--max-num-batched-tokens", str(policy.chunk_budget)]
+    if policy.expert_cache_slots > 0:
+        env["RSI_EXPERT_CACHE_SLOTS"] = str(policy.expert_cache_slots)
     cache_key = "subblock_on" if policy.enable_subblock_checkpoint else "native_apc"
     if cache_root_base:
         env["VLLM_CACHE_ROOT"] = f"{cache_root_base}/{cache_key}"

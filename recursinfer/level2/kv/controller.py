@@ -27,6 +27,8 @@ class KVPrefixController:
         elevated=0.75,
         critical=0.88,
         hysteresis=0.05,
+        expert_miss_elevated=0.08,
+        expert_miss_critical=0.18,
     ):
         check(0.0 < hysteresis < (critical - elevated), "hysteresis")
         self.base_low_hits = base_low_hits
@@ -35,6 +37,9 @@ class KVPrefixController:
         self.elevated = float(elevated)
         self.critical = float(critical)
         self.hysteresis = float(hysteresis)
+        self.expert_miss_elevated = float(expert_miss_elevated)
+        self.expert_miss_critical = float(expert_miss_critical)
+        self.expert_miss_rate = 0.0
 
         self.gate = ShortPrefixGate(
             instant_min=instant_min,
@@ -75,12 +80,24 @@ class KVPrefixController:
             return "elevated"
         return "critical"
 
-    def on_step(self, free_blocks, total_blocks):
+    def _miss_tier(self, miss_rate):
+        if miss_rate >= self.expert_miss_critical:
+            return "critical"
+        if miss_rate >= self.expert_miss_elevated:
+            return "elevated"
+        return "normal"
+
+    def on_step(self, free_blocks, total_blocks, expert_miss_rate=0.0):
         """Update pressure tier with hysteresis and tune sub-block checkpoint gate."""
         check(type(total_blocks) is int and total_blocks > 0, "total_blocks")
         check(type(free_blocks) is int and 0 <= free_blocks <= total_blocks, "free_blocks")
         util = round(1.0 - (free_blocks / total_blocks), 4)
-        nxt = self._next_tier(util)
+        miss = max(0.0, min(1.0, float(expert_miss_rate)))
+        self.expert_miss_rate = round(miss, 4)
+        kv_tier = self._next_tier(util)
+        miss_tier = self._miss_tier(miss)
+        _rank = {"normal": 0, "elevated": 1, "critical": 2}
+        nxt = kv_tier if _rank[kv_tier] >= _rank[miss_tier] else miss_tier
         if nxt != self.pressure:
             self.pressure = nxt
             self.transitions += 1
@@ -177,5 +194,7 @@ class KVPrefixController:
             "evict_cold_partial_first": self.advice.evict_cold_partial_first,
             "transitions": self.transitions,
             "checkpoints_paused": self.checkpoints_paused,
+            "expert_miss_rate": self.expert_miss_rate,
+            "throttle_prefill": self.pressure == "critical",
             "gate_stats": dict(self.gate.stats),
         }
