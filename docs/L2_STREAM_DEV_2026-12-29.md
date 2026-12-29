@@ -37,6 +37,9 @@
 - `a1130b6 docs: record bucket graph development results`
 - `f066cfc docs: finalize l2 stream verification status`
 - `4674135 fix: match graph memory records by rank`
+- `b9ceb34 fix(qwen4): pass positive lightning metadata sequence bounds`（vllm-ascend checkout）
+- `d228943 fix: record qwen4 lightning metadata compatibility patch`
+- `a24ebca docs: assign qwen4 patch helper to repository scope`
 
 ## Qwen4 TP2 lightning metadata 修复复测
 
