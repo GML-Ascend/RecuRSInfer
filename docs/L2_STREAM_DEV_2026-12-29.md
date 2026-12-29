@@ -35,3 +35,5 @@
 
 - `4ce7989 feat: add bucketed graph registry and memory report`
 - `a1130b6 docs: record bucket graph development results`
+- `f066cfc docs: finalize l2 stream verification status`
+- `4674135 fix: match graph memory records by rank`
