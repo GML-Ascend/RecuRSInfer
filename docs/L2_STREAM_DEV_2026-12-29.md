@@ -37,3 +37,11 @@
 - `a1130b6 docs: record bucket graph development results`
 - `f066cfc docs: finalize l2 stream verification status`
 - `4674135 fix: match graph memory records by rank`
+
+## Qwen4 TP2 lightning metadata 修复复测
+
+- 修复位置：vllm-ascend 的 `qwen4_exp/input_adapter.py`。
+- `lightning_indexer_metadata` 现在显式传入正的 `max_seqlen_q` 和 `max_seqlen_k`。Q 上界沿用当前 metadata 的 query bound，K 上界取压缩 key 长度最大值，并以 1 兜底，避免 CANN 9.3 pyshim 的 `-1` 默认值。
+- 复测环境：Qwen4-35B-A3B、BF16、TP2、真实 NPU 逻辑卡 `4,5`、FULL graph capture 桶 `1/16/64`。
+- 复测结果：模型加载完成，FULL graph capture 已越过 lightning indexer metadata，日志中不再出现 `max_seqlen_q=-1` 或 `max_seqlen_k=-1`。随后在 GBSA metadata 阶段因当前 CANN 9.1 的 `libopapi.so` 缺少 `aclnnGenericBlockSparseAttentionMetadata` 停止，因此本次不能宣称三桶图全部捕获完成，也没有记录性能收益。
+- 复现工具：`tools/patch_qwen4_lightning_metadata.py`，具备幂等补丁逻辑。对应单元测试已覆盖首次修改和重复执行行为。
