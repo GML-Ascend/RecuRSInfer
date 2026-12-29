@@ -23,3 +23,20 @@ class GraphMemoryReportTest(unittest.TestCase):
             candidate.write_text("0.30 GiB (325402624 bytes) for NPU graph memory.\n", encoding="utf8")
             result = summarize(base, candidate)
             self.assertEqual(result["delta_bytes"], [14286848])
+
+    def test_delta_matches_rank_when_log_order_differs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "base.log"
+            candidate = Path(folder) / "candidate.log"
+            base.write_text(
+                "(Worker_TP1 pid=1) (100 bytes) for NPU graph memory.\n"
+                "(Worker_TP0 pid=0) (200 bytes) for NPU graph memory.\n",
+                encoding="utf8",
+            )
+            candidate.write_text(
+                "(Worker_TP0 pid=0) (250 bytes) for NPU graph memory.\n"
+                "(Worker_TP1 pid=1) (130 bytes) for NPU graph memory.\n",
+                encoding="utf8",
+            )
+            result = summarize(base, candidate)
+            self.assertEqual(result["delta_bytes"], [50, 30])

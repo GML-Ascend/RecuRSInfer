@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 MEMORY_RE = re.compile(r"\(([0-9]+) bytes\)\s+for NPU graph memory")
+RANK_RE = re.compile(r"Worker_TP([0-9]+)")
 
 
 def read_graph_memory(path: Path) -> list[dict[str, object]]:
@@ -21,7 +22,11 @@ def read_graph_memory(path: Path) -> list[dict[str, object]]:
         if not match:
             continue
         value = int(match.group(1))
-        rows.append({"file": str(path), "bytes": value, "gib": value / (1 << 30)})
+        rank = RANK_RE.search(line)
+        row = {"file": str(path), "bytes": value, "gib": value / (1 << 30)}
+        if rank:
+            row["rank"] = int(rank.group(1))
+        rows.append(row)
     return rows
 
 
@@ -30,6 +35,14 @@ def summarize(baseline: Path, candidate: Path) -> dict[str, object]:
     current = read_graph_memory(candidate)
     if len(base) != len(current):
         raise ValueError("Baseline and candidate need the same number of rank records")
+    if all("rank" in row for row in base + current):
+        base_by_rank = {row["rank"]: row for row in base}
+        current_by_rank = {row["rank"]: row for row in current}
+        if set(base_by_rank) != set(current_by_rank):
+            raise ValueError("Baseline and candidate rank records do not match")
+        ranks = sorted(base_by_rank)
+        base = [base_by_rank[rank] for rank in ranks]
+        current = [current_by_rank[rank] for rank in ranks]
     deltas = [now["bytes"] - old["bytes"] for old, now in zip(base, current, strict=True)]
     return {
         "baseline": base,

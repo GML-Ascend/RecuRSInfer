@@ -14,10 +14,10 @@
 
 | Rank | native | native + early-64 | 增量 |
 |---|---:|---:|---:|
-| TP0 | 296.70 MiB | 310.33 MiB | 14.78 MiB |
-| TP1 | 295.55 MiB | 303.73 MiB | 7.03 MiB |
+| TP0 | 296.70 MiB | 310.33 MiB | 13.63 MiB |
+| TP1 | 295.55 MiB | 303.73 MiB | 8.19 MiB |
 
-该增量来自已有 `baseline-20261228/native` 与 `sync01/run1` 的差值。完整的 `1/16/64` early 图组仍需在同一干净进程中重新捕获后确认。
+该增量来自已有 `baseline-20261228/native` 与 `sync01/run1` 的差值，按日志中的 TP rank 配对。完整的 `1/16/64` early 图组仍需在同一干净进程中重新捕获后确认。
 
 ## 回归验证
 
