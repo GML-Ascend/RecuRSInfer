@@ -183,6 +183,33 @@ class KVPrefixController:
         cap = int(total_blocks * max_ratio)
         return max(0, min(raw, cap))
 
+
+    def scheduling_limits_hint(self, policy, running, capacity):
+        """Bridge live L2-KV pressure & LES miss-rate state into L2-SCHED limits schema.
+
+        Compatible with `recursinfer.level2.scheduling.limits.scheduling_limits(policy, running, capacity)`.
+        """
+        check(type(capacity) is int and capacity > 0, "capacity")
+        base_wm = int(capacity * float(policy.get("reserve", 0.0)))
+        dyn_wm = self.watermark_blocks(capacity, running_reqs=running)
+        budget = int(policy.get("budget", 4096))
+        seqs = max(int(running), int(policy.get("seqs", 16)))
+        triggered = self.pressure != "normal"
+        throttle = self.pressure == "critical"
+        if throttle:
+            # Under critical KV or LES expert-miss pressure, halt new prefill admissions
+            # while protecting already-running decodes.
+            seqs = max(1, int(running))
+        return {
+            "seqs": seqs,
+            "budget": budget,
+            "watermark": max(base_wm, dyn_wm),
+            "triggered": triggered,
+            "throttle_prefill": throttle,
+            "pressure": self.pressure,
+            "expert_miss_rate": self.expert_miss_rate,
+        }
+
     def snapshot(self):
         """Return structured L2-KV telemetry suitable for engine.jsonl or RSI context features."""
         return {

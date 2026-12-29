@@ -59,3 +59,19 @@ class KVPrefixControllerTests(TestCase):
         self.assertEqual(snap["pressure"], "critical")
         self.assertTrue(snap["throttle_prefill"])
         self.assertAlmostEqual(snap["expert_miss_rate"], 0.20)
+
+    def test_scheduling_limits_hint_l2_sched_bridge(self):
+        ctrl = KVPrefixController()
+        base = {"seqs": 32, "budget": 4096, "reserve": 0.05}
+        ctrl.on_step(free_blocks=800, total_blocks=1000, expert_miss_rate=0.02)
+        h_norm = ctrl.scheduling_limits_hint(base, running=12, capacity=1000)
+        self.assertFalse(h_norm["triggered"])
+        self.assertEqual(h_norm["seqs"], 32)
+        self.assertEqual(h_norm["budget"], 4096)
+        # Critical expert miss rate triggers WAIT prefill throttling while keeping running decodes alive
+        ctrl.on_step(free_blocks=800, total_blocks=1000, expert_miss_rate=0.22)
+        h_crit = ctrl.scheduling_limits_hint(base, running=12, capacity=1000)
+        self.assertTrue(h_crit["triggered"])
+        self.assertTrue(h_crit["throttle_prefill"])
+        self.assertEqual(h_crit["seqs"], 12)
+        self.assertGreater(h_crit["watermark"], h_norm["watermark"])

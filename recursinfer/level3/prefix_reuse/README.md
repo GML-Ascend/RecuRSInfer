@@ -96,3 +96,32 @@ End-to-end live hardware execution of `KVRSILoop` (`NPU 2 Dies 4,5`, `ENABLE_MTP
 
 **Engineering Finding (now codified in `policy_to_launch_config`)**:
 - Switching between `enable_subblock_checkpoint=False` (`native_apc`) and `enable_subblock_checkpoint=True` (`subblock_on`) on the same `VLLM_CACHE_ROOT` triggers a `torch_npu` `npu_fx_compiler` AOT compile cache signature collision (`ValueError: too many values to unpack (expected 21)`). `policy_to_launch_config(..., cache_root_base=...)` now emits distinct `cache_key` / `VLLM_CACHE_ROOT` paths per mode — **verified on live `r3` (`subblock_on`) → `r4` (`native_apc`) transition with 0 collisions** (`78.40s` clean compile). Moreover, `KVExperienceBank` autonomously converged to `native_apc + off` (`S=1.3101`, `+31.2% tok/s`), matching `L2-KV` `calibrate_prefix_policy()`'s exact prediction (`subblock_hit_count=0` on this 2.5K workload).
+
+### 5. Ascend 910C P0/P1 Silicon Validation: LES (SGLang & vLLM-Ascend #4), Chunked Prefill (`1024–8192`), & Real 2-Die `DP=2×TP=1` Sticky Prefix Routing (2026-12-29)
+
+All experiments below were measured on `Qwen4-35B-A3B` (BF16, no MTP, Ascend 910C CANN 9.2.1):
+
+#### A. Chunked Prefill `chunk_budget` Pareto Frontier (`TP=2`, `FULL_DECODE_ONLY` ACLGraph, `L1+L2 KV-128`)
+
+| `chunk_budget` | 2.5K Agent `tok/s` / `goodput` / `TTFT P50` / `TTFT P95` / `TPOT P50` | Sub-1K `tok/s` / `TPOT P50` | Big-Batch `c=32` `tok/s` / `TTFT P50` / `TPOT P50` |
+|---:|---|---|---|
+| `1024` | `95.53` / `2.732` / `442.8 ms` / `19,377.6 ms` / `96.92 ms` | `123.05` / `111.89 ms` | `243.93` / `632.5 ms` / `113.62 ms` |
+| `2048` | `120.22` / `3.667` / `445.0 ms` / `1,880.2 ms` / `113.37 ms` | `156.17` / `85.06 ms` | `291.54` / `619.9 ms` / `93.69 ms` |
+| **`4096` (TTFT-opt)** | `158.38` / `4.932` / **`600.8 ms`** / **`1,469.5 ms`** / `80.52 ms` | `225.17` / `52.35 ms` | `398.12` / **`512.0 ms`** / `71.76 ms` |
+| **`8192` (Throughput/TPOT-opt)** | **`194.59` (`+22.9%` vs 4K)** / **`5.983`** / `629.8 ms` / `1,978.2 ms` / **`58.16 ms`** | **`242.56`** / **`33.84 ms`** | **`423.21`** / `932.8 ms` / **`61.16 ms`** |
+
+*Takeaway*: On Ascend 910C `FULL_DECODE_ONLY` ACLGraph, shrinking `chunk_budget < 4096` multiplies eager mixed-batch steps and kicks decode out of Full ACLGraph, hurting **both** throughput and decode TPOT. `calibrate_prefix_policy` and `candidate_kv_policies` now enforce `chunk_budget >= 4096` and expose the `4096` vs `8192` Pareto pair.
+
+#### B. Cross-Framework LES Evaluation (`SGLang #61586` 910C Port vs `vllm-ascend #4` TP=2 & Single-Die TP=1)
+
+- **SGLang 910C + LES (`slots=128/L`, `BreakableNPUGraphBackend`)**: Freed `15 GB/Die` (`52.61 → 37.61 GB`), expanded Mamba pool `40 → 256` (`max_reqs 8 → 51`), raised 2.5K Agent throughput **`25.34 → 55.28 tok/s` (`+118.2%`, `2.18×`)**, cut `TTFT P50` **`14.39s → 1.66s` (`-88.5%`)**, `NpuExpertCache hit=89.3%`.
+- **`vllm-ascend #4` + LES (`slots=128/L`, `lookahead=2`)**: Unlocked **single-Die `TP=1`** (`35.69 GiB` weights + `12.80 GiB` KV on 1 Die, `191/192` & `192/192` correct, 0 preemptions). At `c=48`, single-Die `TP=1` achieved `139.05 tok/s` end-to-end (`206.3 tok/s` steady decode) → **`278.10 tok/s` / `412.6 tok/s` per 2 Dies** (`+70.0%` end-to-end / `+114.9%` peak over `TP=2` LES `163.64` / `192.0`).
+
+#### C. Real 2-Die `DP=2×TP=1 LES` + Sticky Multi-Rank `L2-KV PrefixDPIndex` (NPU 3 Dies `6,7`)
+
+| Workload (`DP=2×TP=1 LES`, shuffled arrivals) | Router | `out_tok_s` | `TTFT P95` | `TPOT P50` | `TPOT P95` | Balance `[Die6, Die7]` |
+|---|---|---:|---:|---:|---:|---|
+| 9-Session Multi-Turn Agent (`216 req`, `c=32`) | Round-Robin | `73.56` | `9,134.8 ms` | `377.38 ms` | `451.28 ms` | `[108, 108]` |
+| 9-Session Multi-Turn Agent (`216 req`, `c=32`) | **Sticky `PrefixDPIndex` (`slack=2.0`)** | **`80.86` (`+9.9%`)** | **`7,080.6 ms` (`-22.5%`)** | **`326.52 ms` (`-13.5%`)** | **`383.03 ms` (`-15.1%`)** | `[115, 101]` (`198/216` hit) |
+| 15-Tenant Big-Batch (`180 req`, `c=96 = 48/Die`) | Round-Robin | `186.09` | `19,168.6 ms` | `374.30 ms` | `409.97 ms` | `[90, 90]` |
+| 15-Tenant Big-Batch (`180 req`, `c=96 = 48/Die`) | **Sticky `PrefixDPIndex` (`slack=2.0`)** | **`206.91` (`+11.2%`)** | **`12,739.1 ms` (`-33.5%`)** | **`306.02 ms` (`-18.2%`)** | **`382.56 ms` (`-6.7%`)** | `[88, 92]` (`153/180` hit) |

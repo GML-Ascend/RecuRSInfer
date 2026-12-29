@@ -33,3 +33,12 @@ class PrefixCalibrationTests(TestCase):
         self.assertTrue(cfg["enable_prefix_mode"])
         self.assertFalse(cfg["enable_subblock_checkpoint"])
         self.assertFalse(cfg["adaptive_gate"])
+
+    def test_calibrate_910c_chunk_budget_and_les_guardrail(self):
+        seqs = [list(range(2048)) + [i] for i in range(8)]
+        rec_acl = calibrate_prefix_policy(seqs, dp_size=1, aclgraph_full_decode=True, target_concurrency=16)
+        self.assertGreaterEqual(rec_acl["chunk_budget"], 4096)
+        self.assertEqual(rec_acl["expert_cache_slots"], 0)
+        rec_les = calibrate_prefix_policy(seqs, dp_size=2, aclgraph_full_decode=False, target_concurrency=48)
+        self.assertEqual(rec_les["expert_cache_slots"], 128)
+        self.assertEqual(rec_les["dp_route_slack"], 2.0)
