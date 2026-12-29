@@ -163,11 +163,15 @@ class Feedback:
         slots = int(candidate.get("slots", 0)) if candidate is not None else 0
         lookahead = int(candidate.get("lookahead", 0)) if candidate is not None else 0
         reserve_kv = int(candidate.get("kv_reserve", 0)) if candidate is not None else 0
+        q = len(s["pending"])
+        due_now = bool(candidate is not None and due_ms > 0 and any(due(j) for j in range(q)))
+        if due_now:
+            # A request inside its TTFT deadline window outranks the protected queue head: lift
+            # the protection for this step so the earliest-deadline urgent prompt can pass it.
+            s = dict(s, protected=False)
         out = optimize(s, self.base, estimator=duration, priority=priority, whole=coalesce)
         plan = out["plan"]
         n = len(s["live"])
-        q = len(s["pending"])
-        due_now = bool(candidate is not None and due_ms > 0 and any(due(j) for j in range(q)))
         a = plan["admit"] if plan else 0
         delay = None
         gain = None
