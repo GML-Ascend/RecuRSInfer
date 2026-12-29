@@ -49,6 +49,11 @@ if vllm serve --help=all 2>/dev/null | grep -q -- '--disable-prefix-caching'; th
 else
   no_prefix=(--no-enable-prefix-caching)
 fi
+ascend_args=()
+if [[ -n "${RSI_EPLB_PLACEMENT_PATH:-}" ]]; then
+  eplb_additional_config=$(PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" python -c 'import json,os; print(json.dumps({"eplb_config":{"mode":os.environ.get("RSI_EPLB_MODE","static"),"load_collection_phase":os.environ.get("RSI_EPLB_PHASE","all"),"expert_placement_path":os.environ["RSI_EPLB_PLACEMENT_PATH"]}}))')
+  ascend_args=(--additional-config "$eplb_additional_config")
+fi
 echo "$$" > "$RSI_RUN/server.pid"
 exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
   --served-model-name replay --tensor-parallel-size "${TP:-2}" "${parallel[@]}" \
@@ -56,4 +61,4 @@ exec vllm serve "$MODEL" --host 127.0.0.1 --port "${PORT:-18149}" \
   --gpu-memory-utilization "${MEM_FRACTION:-0.78}" --language-model-only \
   --enable-chunked-prefill "${no_prefix[@]}" --no-async-scheduling \
   "${scheduler[@]}" "${cache[@]}" "${profiler[@]}" "${execution[@]}" \
-  --generation-config vllm "${model_args[@]}" "$@"
+  --generation-config vllm "${model_args[@]}" "${ascend_args[@]}" "$@"
