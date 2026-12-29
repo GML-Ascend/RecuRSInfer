@@ -57,3 +57,16 @@ class PrefixGateTests(TestCase):
         self.assertTrue(audit_eviction_cleanup(1, 0, None)["clean"])
         self.assertFalse(audit_eviction_cleanup(1, 1, None)["clean"])
         self.assertFalse(audit_eviction_cleanup(1, 0, 12345)["clean"])
+
+    def test_prefix_dp_index_spillover_preserves_warm_owner(self):
+        idx = PrefixDPIndex(stride=128, min_prefix=256)
+        toks = list(range(512))
+        # Seed rank 0 as warm owner
+        r0, d0 = idx.select_dp(toks, loads=[0, 0], slack=2.0, now=1.0)
+        self.assertEqual((r0, d0), (0, 0))
+        # Load spillover redirects to rank 1, but must NOT clobber rank 0 as warm owner
+        r1, d1 = idx.select_dp(toks, loads=[10, 0], slack=2.0, now=2.0)
+        self.assertEqual((r1, d1), (1, 0))
+        # When rank 0 becomes least-loaded again, it is STILL recognized as warm (hit_depth=512)
+        r2, d2 = idx.select_dp(toks, loads=[0, 5], slack=2.0, now=3.0)
+        self.assertEqual((r2, d2), (0, 512))
