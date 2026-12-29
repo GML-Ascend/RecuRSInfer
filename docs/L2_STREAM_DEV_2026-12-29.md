@@ -23,7 +23,7 @@
 
 - 新增 graph registry 和显存工具测试共 7 项通过。
 - 全仓库单元测试共 148 项，其中原有 scope 检查暴露出新增文件没有登记在 `docs/TEAM.md`，已补齐分工表路径。
-- 重新运行全量测试应作为本记录提交前的最终检查。
+- 提交前已重新运行全量测试，148 项全部通过。
 
 ## NPU 实测状态
 
@@ -34,3 +34,4 @@
 ## Commit
 
 - `4ce7989 feat: add bucketed graph registry and memory report`
+- `a1130b6 docs: record bucket graph development results`
