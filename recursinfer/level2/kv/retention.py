@@ -99,3 +99,100 @@ def retention_advice(
         recommended_watermark_ratio=max(base_watermark, 0.12),
         evict_cold_partial_first=True,
     )
+
+
+class DualEMATinyLFUEvictor:
+    """Frequency- and recency-protected evictor combining Dual-EMA and TinyLFU with two-pass protection.
+
+    Synthesizes the eviction heuristics validated in `seppia` (`ema_short=0.9786`,
+    `ema_long=0.999965`) and `LES 2.0/3.0` (`active | protected` two-pass victim
+    selection) for both KV prefix blocks and tiered MoE expert caches.
+    """
+
+    def __init__(
+        self,
+        ema_short=0.9785720620877001,
+        ema_long=0.9999653432599562,
+        short_weight=0.65,
+        sketch_width=256,
+        halve_interval=2048,
+    ):
+        check(0.0 < ema_short < 1.0, "ema_short")
+        check(0.0 < ema_long < 1.0, "ema_long")
+        check(0.0 <= short_weight <= 1.0, "short_weight")
+        check(type(sketch_width) is int and sketch_width >= 16, "sketch_width")
+        check(type(halve_interval) is int and halve_interval >= 16, "halve_interval")
+        self.ema_short = float(ema_short)
+        self.ema_long = float(ema_long)
+        self.short_weight = float(short_weight)
+        self.sketch_width = sketch_width
+        self.halve_interval = halve_interval
+        self._sketch = [0] * sketch_width
+        self._ops = 0
+        self._tick = 0
+        # key -> [short_ema, long_ema, last_tick, cost_weight]
+        self._entries = {}
+
+    def _slot(self, key):
+        return hash(key) % self.sketch_width
+
+    def touch(self, key, cost_weight=1.0):
+        """Record an access to `key` (updating TinyLFU sketch and Dual-EMA scores)."""
+        check(cost_weight > 0.0, "cost_weight")
+        self._tick += 1
+        self._ops += 1
+        idx = self._slot(key)
+        self._sketch[idx] = min(15, self._sketch[idx] + 1)
+        if self._ops >= self.halve_interval:
+            self._sketch = [c >> 1 for c in self._sketch]
+            self._ops = 0
+
+        prev = self._entries.get(key)
+        if prev is None:
+            self._entries[key] = [1.0, 1.0, self._tick, float(cost_weight)]
+        else:
+            dt = max(1, self._tick - prev[2])
+            s_val = prev[0] * (self.ema_short ** dt) + 1.0
+            l_val = prev[1] * (self.ema_long ** dt) + 1.0
+            self._entries[key] = [s_val, l_val, self._tick, float(cost_weight)]
+
+    def score(self, key):
+        """Compute current retention value (higher = hotter / more expensive to recompute)."""
+        prev = self._entries.get(key)
+        if prev is None:
+            return 0.0
+        dt = max(0, self._tick - prev[2])
+        s_val = prev[0] * (self.ema_short ** dt)
+        l_val = prev[1] * (self.ema_long ** dt)
+        ema_blend = self.short_weight * s_val + (1.0 - self.short_weight) * l_val
+        freq = self._sketch[self._slot(key)]
+        return round((ema_blend + 0.25 * freq) * prev[3], 6)
+
+    def select_victims(self, candidates, count=1, active=(), protected=()):
+        """Select up to `count` eviction victims via two-pass protection.
+
+        Pass 1 excludes both `active` (in-flight) and `protected` (prefetched / hot-pinned)
+        keys. Only if Pass 1 yields fewer than `count` victims does Pass 2 fall back to
+        evicting `protected` (non-active) keys in ascending retention-score order.
+        """
+        check(type(count) is int and count >= 0, "count")
+        if count == 0 or not candidates:
+            return []
+        active_set = set(active)
+        protected_set = set(protected)
+
+        pass1 = [k for k in candidates if k not in active_set and k not in protected_set]
+        pass1.sort(key=lambda k: (self.score(k), self._entries.get(k, (0, 0, 0, 1))[2]))
+        victims = pass1[:count]
+        if len(victims) < count:
+            need = count - len(victims)
+            pass2 = [k for k in candidates if k not in active_set and k in protected_set]
+            pass2.sort(key=lambda k: (self.score(k), self._entries.get(k, (0, 0, 0, 1))[2]))
+            victims.extend(pass2[:need])
+        return victims
+
+    def remove(self, key):
+        self._entries.pop(key, None)
+
+    def __len__(self):
+        return len(self._entries)

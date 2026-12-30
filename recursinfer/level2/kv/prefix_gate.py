@@ -163,21 +163,36 @@ class PrefixDPIndex:
             entry = self._map.get(hashes[idx])
             if entry is None:
                 continue
-            rank, ts = entry
-            if now - ts > self.ttl_s:
+            # Support multi-rank warm map {rank: ts} so spillover never clobbers warm owners.
+            ranks_map = entry if isinstance(entry, dict) else {entry[0]: entry[1]}
+            expired = [r for r, ts in ranks_map.items() if now - ts > self.ttl_s]
+            for r in expired:
+                del ranks_map[r]
+            if not ranks_map:
                 del self._map[hashes[idx]]
                 continue
-            if 0 <= rank < len(loads):
-                kv_ok = kv_usages is None or kv_usages[rank] < kv_max
-                if kv_ok and loads[rank] <= min_load + slack:
-                    self._map.move_to_end(hashes[idx])
-                    chosen = rank
-                    hit_depth = (idx + self.min_chunks) * self.stride
-                    break
+            eligible = [
+                r for r in ranks_map
+                if 0 <= r < len(loads)
+                and (kv_usages is None or kv_usages[r] < kv_max)
+                and loads[r] <= min_load + slack
+            ]
+            if eligible:
+                # Pick least-loaded warm rank (tie-break by most recent hit)
+                chosen = min(eligible, key=lambda r: (loads[r], -ranks_map[r], r))
+                self._map.move_to_end(hashes[idx])
+                hit_depth = (idx + self.min_chunks) * self.stride
+                break
         if chosen is None:
             chosen = min(range(len(loads)), key=lambda i: (loads[i], i))
         for h in hashes:
-            self._map[h] = (chosen, now)
+            existing = self._map.get(h)
+            if isinstance(existing, dict):
+                existing[chosen] = now
+            elif existing is not None:
+                self._map[h] = {existing[0]: existing[1], chosen: now}
+            else:
+                self._map[h] = {chosen: now}
             self._map.move_to_end(h)
         while len(self._map) > self.max_entries:
             self._map.popitem(last=False)

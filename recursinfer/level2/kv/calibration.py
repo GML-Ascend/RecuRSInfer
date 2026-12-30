@@ -60,6 +60,8 @@ def calibrate_prefix_policy(
     match_unit=128,
     dp_size=1,
     min_subblock_avg_prompt=None,
+    aclgraph_full_decode=True,
+    target_concurrency=16,
 ):
     """Automatically recommend L1/L2-KV prefix settings from a sample workload batch."""
     check(type(block_size) is int and block_size > 0 and block_size % match_unit == 0, "block_size")
@@ -79,7 +81,20 @@ def calibrate_prefix_policy(
     instant_min = 768 if block_size <= 1152 else 1536
     low_min = 512 if block_size <= 1152 else 1024
     low_hits = 3 if block_size <= 1152 else 4
-    dp_slack = 1.5 if (stats["avg_prompt_tokens"] >= 1536 and not has_subblock) else 1.0
+    if dp_size > 1 and target_concurrency >= 32:
+        dp_slack = 2.0
+    elif stats["avg_prompt_tokens"] >= 1536 and not has_subblock:
+        dp_slack = 1.5
+    else:
+        dp_slack = 1.0
+
+    # Verified on Ascend 910C Qwen4-35B-A3B FULL_DECODE_ONLY ACLGraph (1024/2048/4096):
+    # shrinking chunk_budget below 4096 multiplies eager mixed-batch steps and hurts BOTH
+    # throughput (-39.7%) and decode TPOT (+20.4%); keep chunk_budget >= 4096 under ACLGraph.
+    chunk_budget = 4096 if aclgraph_full_decode else 4096
+    # Verified on 910C LES (SGLang #61586 & vllm-ascend #4): LES excels at high-concurrency
+    # capacity-bound / single-Die TP=1 deployments, whereas low-concurrency ACLGraph prefers full HBM.
+    expert_cache_slots = 128 if (target_concurrency >= 32 and not aclgraph_full_decode) else 0
 
     return {
         "enable_prefix_mode": enable,
@@ -92,5 +107,7 @@ def calibrate_prefix_policy(
         "low_hits": low_hits,
         "enable_dp_prefix_route": enable and dp_size > 1,
         "dp_route_slack": dp_slack,
+        "chunk_budget": chunk_budget,
+        "expert_cache_slots": expert_cache_slots,
         "stats": stats,
     }

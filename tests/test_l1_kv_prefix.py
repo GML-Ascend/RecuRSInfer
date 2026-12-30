@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from recursinfer.level1.kv.prefix import (
+    FusedCoWOpSpec,
+    chunk_boundary_checkpoint_plan,
     RECOMMENDED_910C_PROFILES,
     detect_full_attention_group,
     prefix_match_args,
@@ -71,3 +73,21 @@ class PrefixLayoutTests(TestCase):
             validate_shared_checkpoint_prereqs(True, 128, 1152, has_speculative=False)
         with self.assertRaises(ValueError):
             validate_shared_checkpoint_prereqs(False, 128, 1152, has_speculative=True)
+
+
+    def test_fused_cow_spec_and_chunk_boundary_plan(self):
+        spec = FusedCoWOpSpec(src_slots=(10, 11), dst_slots=(20, 21), num_layers=40)
+        self.assertTrue(spec.aclgraph_safe)
+        self.assertEqual(spec.block_size, 1152)
+        with self.assertRaises(ValueError):
+            FusedCoWOpSpec(src_slots=(10,), dst_slots=(20, 21), num_layers=40)
+        # Exact chunk boundary -> 0 split steps, no extra fused op needed
+        p_exact = chunk_boundary_checkpoint_plan(prompt_tokens=6000, junction=4096, chunk_budget=4096)
+        self.assertTrue(p_exact["write_checkpoint"])
+        self.assertEqual(p_exact["extra_split_steps"], 0)
+        self.assertNotIn("requires_fused_checkpoint_op", p_exact)
+        # Mid-chunk sub-block junction -> marks fused_in_chunk to avoid +10.9% split tax
+        p_mid = chunk_boundary_checkpoint_plan(prompt_tokens=900, junction=780, chunk_budget=4096)
+        self.assertTrue(p_mid["write_checkpoint"])
+        self.assertEqual(p_mid["aligned_junction"], 768)
+        self.assertTrue(p_mid["requires_fused_checkpoint_op"])

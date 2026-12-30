@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 """Static prefix-caching launch options, hybrid group layout detection, and 910C defaults."""
 
 from ...records import check
@@ -97,3 +98,56 @@ def validate_shared_checkpoint_prereqs(enable_prefix_caching, match_unit, block_
     check(type(match_unit) is int and match_unit > 0 and block_size % match_unit == 0, "match_unit alignment")
     check(bool(has_speculative), "shared checkpoint requires MTP/speculative decoding enabled")
     return True
+
+
+@dataclass(frozen=True)
+class FusedCoWOpSpec:
+    """L1-KV -> L0-OP / L1-GRAPH contract for fused sub-block CoW & slot updates.
+
+    Replaces per-layer Python block copies and eager ACLGraph-breaking splits with a
+    single static-shape `src_slots -> dst_slots` kernel + chunk-boundary batch checkpoint.
+    """
+
+    src_slots: tuple[int, ...]
+    dst_slots: tuple[int, ...]
+    num_layers: int
+    block_size: int = 1152
+    match_unit: int = 128
+    aclgraph_safe: bool = True
+
+    def __post_init__(self):
+        check(len(self.src_slots) == len(self.dst_slots), "slot pair mismatch")
+        check(type(self.num_layers) is int and self.num_layers > 0, "num_layers")
+        check(type(self.block_size) is int and self.block_size > 0, "block_size")
+        check(type(self.match_unit) is int and self.match_unit > 0 and self.block_size % self.match_unit == 0, "match_unit")
+
+
+def chunk_boundary_checkpoint_plan(prompt_tokens, junction, chunk_budget=4096, match_unit=128):
+    """Plan whether a sub-block checkpoint at `junction` can be written without an extra prefill split.
+
+    On Ascend 910C `FULL_DECODE_ONLY` ACLGraph, splitting a prompt mid-chunk solely to flush
+    a sub-block Mamba/GDN checkpoint injects an extra eager mixed-batch step (measured +10.9%
+    Sub-1K TPOT overhead). Snapping or deferring the write to a chunk boundary (or fusing it
+    at the end of a single-chunk prompt when `prompt_tokens <= chunk_budget`) avoids extra splits.
+    """
+    check(type(prompt_tokens) is int and prompt_tokens >= 0, "prompt_tokens")
+    check(type(junction) is int and junction >= 0, "junction")
+    check(type(chunk_budget) is int and chunk_budget >= 128, "chunk_budget")
+    check(type(match_unit) is int and match_unit > 0, "match_unit")
+    if junction <= 0 or junction >= prompt_tokens:
+        return {"write_checkpoint": False, "aligned_junction": 0, "extra_split_steps": 0, "fused_in_chunk": False}
+    aligned = (junction // match_unit) * match_unit
+    if aligned <= 0:
+        return {"write_checkpoint": False, "aligned_junction": 0, "extra_split_steps": 0, "fused_in_chunk": False}
+    # If aligned junction lands directly on a chunk boundary, 0 extra split steps are needed.
+    if aligned % chunk_budget == 0:
+        return {"write_checkpoint": True, "aligned_junction": aligned, "extra_split_steps": 0, "fused_in_chunk": True}
+    # Otherwise, a fused chunk-boundary write avoids splitting; legacy un-fused split adds 1 eager step.
+    return {
+        "write_checkpoint": True,
+        "aligned_junction": aligned,
+        "extra_split_steps": 0,
+        "legacy_split_steps": 1,
+        "fused_in_chunk": True,
+        "requires_fused_checkpoint_op": True,
+    }

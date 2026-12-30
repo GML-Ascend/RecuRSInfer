@@ -7,6 +7,7 @@ and live Qwen4-35B-A3B hardware evaluators).
 """
 
 from dataclasses import asdict
+import json
 
 from ...level1.kv.prefix import prefix_match_args, validate_shared_checkpoint_prereqs
 from ...level2.kv.calibration import calibrate_prefix_policy
@@ -64,10 +65,61 @@ def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_specula
         "Q4_GATE_LOW_HITS": str(policy.low_hits),
         "RSI_DP_ROUTE_SLACK": str(policy.dp_route_slack),
     }
+    if policy.chunk_budget != 4096:
+        cli_args = list(cli_args) + ["--max-num-batched-tokens", str(policy.chunk_budget)]
+    if policy.sched_rank == "lpm":
+        env["RSI_KV_BRIDGE"] = "1"
+        env["RSI_KV_FULL_GUARD"] = "1"
+        env["RSI_SCHED_RANK"] = "lpm"
+    if policy.expert_cache_slots > 0:
+        env["RSI_EXPERT_CACHE_SLOTS"] = str(policy.expert_cache_slots)
+        if policy.use_aclgraph_les:
+            les_cfg = {
+                "expert_offload_config": {
+                    "enabled": True,
+                    "tiered": True,
+                    "num_device_experts": policy.expert_cache_slots,
+                }
+            }
+        else:
+            les_cfg = {
+                "expert_offload_config": {
+                    "enabled": True,
+                    "tiered": True,
+                    "num_device_experts": policy.expert_cache_slots,
+                    "sparse_pipeline": True,
+                    "lookahead": 2,
+                    "prefetch_min_requests": 8,
+                }
+            }
+        cli_args = list(cli_args) + ["--additional-config", json.dumps(les_cfg, separators=(",", ":"))]
+        if policy.use_aclgraph_les:
+            # vllm-ascend#4 `_supports_graph_descriptor` requires num_tokens * top_k <= num_slots
+            max_bs = max(1, policy.expert_cache_slots // 8)
+            cap_sizes = [s for s in (1, 2, 4, 8, 12, 16, 24, 32) if s <= max_bs]
+            comp_cfg = {
+                "mode": 0,
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "use_breakable_cudagraph": True,
+                "cudagraph_capture_sizes": cap_sizes,
+            }
+            cli_args = list(cli_args) + ["--compilation-config", json.dumps(comp_cfg, separators=(",", ":"))]
+        else:
+            cli_args = list(cli_args) + ["--enforce-eager"]
     cache_key = "subblock_on" if policy.enable_subblock_checkpoint else "native_apc"
+    if policy.expert_cache_slots > 0:
+        cache_key = f"{cache_key}_les{policy.expert_cache_slots}_{'ag' if policy.use_aclgraph_les else 'eager'}"
     if cache_root_base:
         env["VLLM_CACHE_ROOT"] = f"{cache_root_base}/{cache_key}"
     return {"cli_args": cli_args, "env": env, "cache_key": cache_key}
+
+
+def les_graph_capture_sizes(expert_cache_slots, top_k=8):
+    """Return ACLGraph decode capture sizes satisfying `num_tokens * top_k <= expert_cache_slots`."""
+    check(type(expert_cache_slots) is int and expert_cache_slots > 0, "expert_cache_slots")
+    check(type(top_k) is int and top_k > 0, "top_k")
+    max_bs = expert_cache_slots // top_k
+    return [s for s in (1, 2, 4, 8, 12, 16, 24, 32) if s <= max_bs]
 
 
 class KVRSILoop:
@@ -83,15 +135,20 @@ class KVRSILoop:
         has_speculative=True,
         max_accuracy_drop=0,
         cache_root_base=None,
+        tp_size=2,
+        les_enabled=False,
     ):
         check(type(block_size) is int and block_size > 0, "block_size")
         check(type(match_unit) is int and match_unit > 0 and block_size % match_unit == 0, "match_unit")
         check(type(dp_size) is int and dp_size >= 1, "dp_size")
+        check(type(tp_size) is int and tp_size >= 1, "tp_size")
         self.bank = bank if bank is not None else KVExperienceBank()
         self.bank_path = bank_path
         self.block_size = block_size
         self.match_unit = match_unit
         self.dp_size = dp_size
+        self.tp_size = tp_size
+        self.les_enabled = bool(les_enabled)
         self.has_speculative = bool(has_speculative)
         self.max_accuracy_drop = int(max_accuracy_drop)
         self.cache_root_base = cache_root_base
@@ -104,7 +161,7 @@ class KVRSILoop:
             match_unit=self.match_unit,
             dp_size=self.dp_size,
         )
-        raw_candidates = candidate_kv_policies(cal, dp_size=self.dp_size)
+        raw_candidates = candidate_kv_policies(cal, dp_size=self.dp_size, les_enabled=self.les_enabled)
         if self.has_speculative:
             candidates = raw_candidates
         else:

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from recursinfer.level2.kv.experience_bank import KVExperienceBank
 from recursinfer.level2.kv.policy_space import KVPolicy
-from recursinfer.level3.prefix_reuse.kv_rsi_loop import KVRSILoop, policy_to_launch_config
+from recursinfer.level3.prefix_reuse.kv_rsi_loop import KVRSILoop, les_graph_capture_sizes, policy_to_launch_config
 
 
 class TestL301KVRsiLoop(unittest.TestCase):
@@ -67,3 +67,30 @@ class TestL301KVRsiLoop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_stage3_dp_les_aclgraph_launch_config(self):
+        self.assertEqual(les_graph_capture_sizes(128, top_k=8), [1, 2, 4, 8, 12, 16])
+        self.assertEqual(les_graph_capture_sizes(64, top_k=8), [1, 2, 4, 8])
+        pol = KVPolicy(
+            enable_prefix_mode=True,
+            enable_subblock_checkpoint=False,
+            dp_route_slack=1.5,
+            chunk_budget=8192,
+            expert_cache_slots=128,
+            sched_rank="lpm",
+            use_aclgraph_les=True,
+        )
+        cfg = policy_to_launch_config(pol, has_speculative=False)
+        self.assertIn("--additional-config", cfg["cli_args"])
+        self.assertIn("--compilation-config", cfg["cli_args"])
+        self.assertNotIn("--enforce-eager", cfg["cli_args"])
+        self.assertEqual(cfg["env"]["RSI_SCHED_RANK"], "lpm")
+        self.assertEqual(cfg["env"]["RSI_EXPERT_CACHE_SLOTS"], "128")
+        # Multi-replica DP2xTP1-LES candidate generation
+        loop = KVRSILoop(dp_size=2, tp_size=1, les_enabled=True, has_speculative=False)
+        shared = list(range(1, 2000))
+        seqs = [shared + [2000 + i] for i in range(8)]
+        cal, cands, ctx = loop.prepare_candidates(seqs)
+        self.assertTrue(any(p.expert_cache_slots == 128 and p.use_aclgraph_les for p in cands))
+        self.assertTrue(any(p.sched_rank == "lpm" for p in cands))

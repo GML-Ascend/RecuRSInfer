@@ -5,6 +5,9 @@ from math import sqrt
 
 from ...records import check
 
+_SCHED_RANKS = ("fifo", "lpm")
+ACLGRAPH_SAFE_MIN_BUDGET = 4096
+
 _WATERMARK_MODES = frozenset({"off", "dynamic", "full_guard"})
 
 
@@ -19,6 +22,10 @@ class KVPolicy:
     low_hits: int = 3
     dp_route_slack: float = 1.0
     watermark_mode: str = "dynamic"
+    chunk_budget: int = 4096
+    expert_cache_slots: int = 0
+    sched_rank: str = "fifo"
+    use_aclgraph_les: bool = False
 
     def __post_init__(self):
         check(isinstance(self.enable_prefix_mode, bool), "enable_prefix_mode")
@@ -28,9 +35,13 @@ class KVPolicy:
         check(type(self.low_hits) is int and self.low_hits >= 1, "low_hits")
         check(self.dp_route_slack >= 0.0, "dp_route_slack")
         check(self.watermark_mode in _WATERMARK_MODES, "watermark_mode")
+        check(type(self.chunk_budget) is int and self.chunk_budget >= 128 and self.chunk_budget % 128 == 0, "chunk_budget")
+        check(type(self.expert_cache_slots) is int and self.expert_cache_slots >= 0, "expert_cache_slots")
+        check(self.sched_rank in _SCHED_RANKS, "sched_rank")
+        check(type(self.use_aclgraph_les) is bool, "use_aclgraph_les")
 
 
-def candidate_kv_policies(calibration, dp_size=1):
+def candidate_kv_policies(calibration, dp_size=1, les_enabled=False, aclgraph_safe=True):
     """Generate a compact, Pareto-diverse candidate list pruned by workload calibration."""
     if not calibration.get("enable_prefix_mode", False):
         return [
@@ -85,6 +96,38 @@ def candidate_kv_policies(calibration, dp_size=1):
             watermark_mode="dynamic",
         )
     )
+    # Include throughput/TPOT-optimal chunk_budget=8192 candidate (verified on 910C ACLGraph:
+    # +22.9% tok/s & -27.8% TPOT over 4096 on 2.5K Agent, trading slightly higher TTFT).
+    cb_hi = KVPolicy(
+        enable_prefix_mode=True,
+        enable_subblock_checkpoint=has_sub,
+        instant_min=imin,
+        low_min=lmin,
+        low_hits=lhits,
+        dp_route_slack=float(calibration.get("dp_route_slack", 1.0)),
+        watermark_mode="dynamic",
+        chunk_budget=8192,
+        expert_cache_slots=int(calibration.get("expert_cache_slots", 0)),
+    )
+    if cb_hi not in out:
+        out.append(cb_hi)
+
+    # Add LPM prefix-clustering synergy candidate (verified +8.2x prefix hit rate with L2-SCHED PR #7).
+    lpm_cand = KVPolicy(
+        enable_prefix_mode=True,
+        enable_subblock_checkpoint=has_sub,
+        instant_min=imin,
+        low_min=lmin,
+        low_hits=lhits,
+        dp_route_slack=float(calibration.get("dp_route_slack", 1.0)),
+        watermark_mode="dynamic",
+        chunk_budget=max(ACLGRAPH_SAFE_MIN_BUDGET, int(calibration.get("chunk_budget", 8192))) if aclgraph_safe else int(calibration.get("chunk_budget", 8192)),
+        expert_cache_slots=int(calibration.get("expert_cache_slots", 0)),
+        sched_rank="lpm",
+    )
+    if lpm_cand not in out:
+        out.append(lpm_cand)
+
     if dp_size > 1:
         for s in slacks:
             cand = KVPolicy(
@@ -95,9 +138,31 @@ def candidate_kv_policies(calibration, dp_size=1):
                 low_hits=lhits,
                 dp_route_slack=s,
                 watermark_mode="dynamic",
+                chunk_budget=max(ACLGRAPH_SAFE_MIN_BUDGET, int(calibration.get("chunk_budget", 4096))) if aclgraph_safe else int(calibration.get("chunk_budget", 4096)),
+                expert_cache_slots=int(calibration.get("expert_cache_slots", 0)),
             )
             if cand not in out:
                 out.append(cand)
+
+    if les_enabled:
+        for slots in (64, 128):
+            for budget in (4096, 8192):
+                for use_ag in (False, True):
+                    cand = KVPolicy(
+                        enable_prefix_mode=True,
+                        enable_subblock_checkpoint=has_sub,
+                        instant_min=imin,
+                        low_min=lmin,
+                        low_hits=lhits,
+                        dp_route_slack=1.5 if dp_size > 1 else 1.0,
+                        watermark_mode="dynamic",
+                        chunk_budget=budget,
+                        expert_cache_slots=slots,
+                        sched_rank="lpm",
+                        use_aclgraph_les=use_ag,
+                    )
+                    if cand not in out:
+                        out.append(cand)
     return out
 
 

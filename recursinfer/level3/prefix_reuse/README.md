@@ -96,3 +96,86 @@ End-to-end live hardware execution of `KVRSILoop` (`NPU 2 Dies 4,5`, `ENABLE_MTP
 
 **Engineering Finding (now codified in `policy_to_launch_config`)**:
 - Switching between `enable_subblock_checkpoint=False` (`native_apc`) and `enable_subblock_checkpoint=True` (`subblock_on`) on the same `VLLM_CACHE_ROOT` triggers a `torch_npu` `npu_fx_compiler` AOT compile cache signature collision (`ValueError: too many values to unpack (expected 21)`). `policy_to_launch_config(..., cache_root_base=...)` now emits distinct `cache_key` / `VLLM_CACHE_ROOT` paths per mode — **verified on live `r3` (`subblock_on`) → `r4` (`native_apc`) transition with 0 collisions** (`78.40s` clean compile). Moreover, `KVExperienceBank` autonomously converged to `native_apc + off` (`S=1.3101`, `+31.2% tok/s`), matching `L2-KV` `calibrate_prefix_policy()`'s exact prediction (`subblock_hit_count=0` on this 2.5K workload).
+
+### 5. Ascend 910C P0/P1 Silicon Validation: LES (SGLang & vLLM-Ascend #4), Chunked Prefill (`1024–8192`), & Real 2-Die `DP=2×TP=1` Sticky Prefix Routing (2026-12-29)
+
+All experiments below were measured on `Qwen4-35B-A3B` (BF16, no MTP, Ascend 910C CANN 9.2.1):
+
+#### A. Chunked Prefill `chunk_budget` Pareto Frontier (`TP=2`, `FULL_DECODE_ONLY` ACLGraph, `L1+L2 KV-128`)
+
+| `chunk_budget` | 2.5K Agent `tok/s` / `goodput` / `TTFT P50` / `TTFT P95` / `TPOT P50` | Sub-1K `tok/s` / `TPOT P50` | Big-Batch `c=32` `tok/s` / `TTFT P50` / `TPOT P50` |
+|---:|---|---|---|
+| `1024` | `95.53` / `2.732` / `442.8 ms` / `19,377.6 ms` / `96.92 ms` | `123.05` / `111.89 ms` | `243.93` / `632.5 ms` / `113.62 ms` |
+| `2048` | `120.22` / `3.667` / `445.0 ms` / `1,880.2 ms` / `113.37 ms` | `156.17` / `85.06 ms` | `291.54` / `619.9 ms` / `93.69 ms` |
+| **`4096` (TTFT-opt)** | `158.38` / `4.932` / **`600.8 ms`** / **`1,469.5 ms`** / `80.52 ms` | `225.17` / `52.35 ms` | `398.12` / **`512.0 ms`** / `71.76 ms` |
+| **`8192` (Throughput/TPOT-opt)** | **`194.59` (`+22.9%` vs 4K)** / **`5.983`** / `629.8 ms` / `1,978.2 ms` / **`58.16 ms`** | **`242.56`** / **`33.84 ms`** | **`423.21`** / `932.8 ms` / **`61.16 ms`** |
+
+*Takeaway*: On Ascend 910C `FULL_DECODE_ONLY` ACLGraph, shrinking `chunk_budget < 4096` multiplies eager mixed-batch steps and kicks decode out of Full ACLGraph, hurting **both** throughput and decode TPOT. `calibrate_prefix_policy` and `candidate_kv_policies` now enforce `chunk_budget >= 4096` and expose the `4096` vs `8192` Pareto pair.
+
+#### B. Cross-Framework LES Evaluation (`SGLang #61586` 910C Port vs `vllm-ascend #4` TP=2 & Single-Die TP=1)
+
+- **SGLang 910C + LES (`slots=128/L`, `BreakableNPUGraphBackend`)**: Freed `15 GB/Die` (`52.61 → 37.61 GB`), expanded Mamba pool `40 → 256` (`max_reqs 8 → 51`), raised 2.5K Agent throughput **`25.34 → 55.28 tok/s` (`+118.2%`, `2.18×`)**, cut `TTFT P50` **`14.39s → 1.66s` (`-88.5%`)**, `NpuExpertCache hit=89.3%`.
+- **`vllm-ascend #4` + LES (`slots=128/L`, `lookahead=2`)**: Unlocked **single-Die `TP=1`** (`35.69 GiB` weights + `12.80 GiB` KV on 1 Die, `191/192` & `192/192` correct, 0 preemptions). At `c=48`, single-Die `TP=1` achieved `139.05 tok/s` end-to-end (`206.3 tok/s` steady decode) → **`278.10 tok/s` / `412.6 tok/s` per 2 Dies** (`+70.0%` end-to-end / `+114.9%` peak over `TP=2` LES `163.64` / `192.0`).
+
+#### C. Real 2-Die `DP=2×TP=1 LES` + Sticky Multi-Rank `L2-KV PrefixDPIndex` (NPU 3 Dies `6,7`)
+
+| Workload (`DP=2×TP=1 LES`, shuffled arrivals) | Router | `out_tok_s` | `TTFT P95` | `TPOT P50` | `TPOT P95` | Balance `[Die6, Die7]` |
+|---|---|---:|---:|---:|---:|---|
+| 9-Session Multi-Turn Agent (`216 req`, `c=32`) | Round-Robin | `73.56` | `9,134.8 ms` | `377.38 ms` | `451.28 ms` | `[108, 108]` |
+| 9-Session Multi-Turn Agent (`216 req`, `c=32`) | **Sticky `PrefixDPIndex` (`slack=2.0`)** | **`80.86` (`+9.9%`)** | **`7,080.6 ms` (`-22.5%`)** | **`326.52 ms` (`-13.5%`)** | **`383.03 ms` (`-15.1%`)** | `[115, 101]` (`198/216` hit) |
+| 15-Tenant Big-Batch (`180 req`, `c=96 = 48/Die`) | Round-Robin | `186.09` | `19,168.6 ms` | `374.30 ms` | `409.97 ms` | `[90, 90]` |
+| 15-Tenant Big-Batch (`180 req`, `c=96 = 48/Die`) | **Sticky `PrefixDPIndex` (`slack=2.0`)** | **`206.91` (`+11.2%`)** | **`12,739.1 ms` (`-33.5%`)** | **`306.02 ms` (`-18.2%`)** | **`382.56 ms` (`-6.7%`)** | `[88, 92]` (`153/180` hit) |
+
+
+## Stage 3 Silicon Breakthrough: Single-Die `TP=1 LES` + `FULL_DECODE_ONLY` Breakable ACLGraph (2026-12-30)
+
+Verified on Ascend 910C (`Qwen4-35B-A3B` BF16, 1 Die = Phy-ID 9, `vllm-ascend#4` Tiered LES `num_device_experts=128`, `chunk_budget=8192`, `compilation_config={"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","use_breakable_cudagraph":true,"cudagraph_capture_sizes":[1,2,4,8,12,16]}`):
+
+- Key `vllm-ascend#4` constraint: ACLGraph capture requires `sparse_pipeline=False`, `lookahead=0`, and `num_tokens * top_k <= num_device_experts` (`16 * 8 = 128` for `slots=128`). Captures 6 FULL decode graphs in 64s using only `0.22 GiB` (`12.31 GiB` KV cache free on 1 Die).
+- **2.5K Multi-Turn Agent (192 req)**: `44.25 -> 92.28 tok/s` (**`2.09x`**, 2-Die eq **`184.56 tok/s`**), `191/192` correct & achieved, `72.97%` cache hit, `TPOT P50 110.4 ms`, `0` preemptions.
+- **Sub-1K Short (192 req)**: `61.56 -> 122.11 tok/s` (**`1.98x`**, 2-Die eq **`244.22 tok/s`**, surpassing `TP=2` non-LES ACLGraph `242.56 tok/s`), `191/192` correct & achieved, `TPOT P50 73.1 ms`, `0` preemptions.
+- **Big-Batch `c=48` (96 req)**: `139.05 -> 154.31 tok/s` (**`+11.0%`**, 2-Die eq **`308.62 tok/s`**), `96/96` OK.
+
+
+### 2-Die `DP=2 x TP=1 LES + Breakable ACLGraph` Closed-Loop `KVRSILoop` (2026-12-30, NPU 3 Dies 6,7)
+
+Live multi-round `KVExperienceBank` RBF-UCB optimization over `dp_route_slack` on 2 independent Single-Die `TP=1 LES (slots=128) + Breakable FULL_DECODE_ONLY ACLGraph (bs <= 16)` replicas (`Qwen4-35B-A3B` BF16, `chunk_budget=8192`):
+
+| Workload | Arm | Throughput (`tok/s`) | Goodput (`req/s`) | TTFT P95 (`ms`) | TPOT P50 (`ms`) | Cache Hit | Preempt | S-Score | Adopted |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Shuffled 9-Session Agent (`216 req, c=32`) | Round-Robin baseline (`slack=0.0`) | `103.50` | `2.695` | `4,317.4` | `240.0` | `87.59%` | `0` | `1.0000` | — |
+| Shuffled 9-Session Agent (`216 req, c=32`) | **RSI R1 Sticky `L2-KV` (`slack=1.0`)** | **`345.25` (`3.34x`)** | **`10.739`** | **`1,392.1` (`-67.8%`)** | **`48.1` (`-79.9%`)** | **`95.55%`** | **`0`** | **`3.6459`** | **Yes** |
+| Shuffled 9-Session Agent (`216 req, c=32`) | RSI R2 Sticky `L2-KV` (`slack=2.5`) | `304.63` | `9.52` | `1,511.4` | `48.4` | `95.55%` | `0` | `3.2244` | No |
+| Shuffled 15-Tenant Big-Batch (`180 req, c=96`) | Round-Robin baseline (`slack=0.0`) | `196.99` | `4.275` | `8,660.8` | `309.4` | `45.35%` | `0` | `1.0000` | — |
+| Shuffled 15-Tenant Big-Batch (`180 req, c=96`) | **Adopted Sticky `L2-KV` (`slack=1.0`)** | **`223.43` (`+13.4%`)** | **`5.818` (`+36.1%`)** | **`6,690.3` (`-22.8%`)** | **`265.6` (`-14.2%`)** | **`54.42%`** | **`0`** | **`1.2424`** | **Pass** |
+
+**Superlinear `KV Prefix Reuse x ACLGraph` Synergy**: Under `FULL_DECODE_ONLY` ACLGraph (`bs <= 16` capture cap on `slots=128`), Sticky `PrefixDPIndex (slack=1.0)` lifts prefix hits (`87.59% -> 95.55%`) and keeps both Dies balanced (`[112, 104]`), eliminating eager mixed-batch graph breaks and unlocking a **`3.34x` throughput / `5.0x` TPOT** jump over Round-Robin (and **`4.27x`** over Eager `DP=2 x TP=1 LES` `80.86 tok/s`).
+
+
+### 3-Layer Full-Stack E2E Validation (`PR #6 L1/L2-KV` x `PR #7 L2-SCHED` x `PR #11 L1-DIST`, 2026-12-30)
+
+Verified live on Ascend 910C (`Qwen4-35B-A3B` BF16, NPU 3 Dies 6,7, clean cold-start boots, 3-way merged repo `402/402` unit tests + `scope.py` 236 files):
+- **Layer 1 (`L1-DIST` PR #11)**: `dp2-tp1-les` startup `FeasibilityProof = True`, **`10/10` formal invariants PASS**.
+- **Layer 2 (`L2-KV` PR #6 x `L2-SCHED` PR #7)**: both `TP=1 LES (slots=128) + Breakable FULL_DECODE_ONLY ACLGraph` replicas running `ReplayScheduler` (`RSI_KV_BRIDGE=1, RSI_KV_FULL_GUARD=1, RSI_KV_AIMD=1, rank="lpm", tail_guard=256, slots=2, budget=8192`) — **`10/10` formal invariants PASS on BOTH replicas** (`rep0` 399 steps / `rep1` 462 steps, `0` preemptions, `0.0` KV leak, `2,938` prefix groups detected, `36,895` prefix blocks saved est).
+- **Cold-Start Shuffled 9-Session Agent (`216 req, c=32`)**: `native_rr` `150.13 tok/s` (`TPOT P50 154.9 ms`, `goodput 4.670`) -> **Full-Stack `170.96 tok/s` (`+13.9%`)**, **`goodput 5.244` (`+12.3%`)**, **`TPOT P50 114.3 ms` (`-26.2%`)**, `215/216` correct, `0` preemptions, **paired `S = 1.1308` (`PASS`)**.
+- **Diagnostic Note (Low-Pressure `c=48` Big-Batch, `max_util = 25.6%`)**: `190.60 -> 181.58 tok/s` (`S = 0.8502`, `0` preemptions) due to `slots=2` hold + `~3.7 ms/step` bridge trie overhead under zero KV pressure; motivates adding a low-utilization fast-path bypass (`util < 0.40`) and wiring PR #6 `LESMissReader` into PR #7 `KVBridge.read_expert_miss_rate()`.
+
+### 3-Layer Full-Stack Optimization: Adaptive Fast-Path Bypass & Live `LESMissReader` Socket Bridge (910C Silicon, `PR #6 + PR #7 + PR #11`)
+
+Building on the initial 3-layer full-stack E2E run above, we implemented and verified both targeted follow-up optimizations on **Ascend 910C** (`Qwen4-35B-A3B` BF16, 2-Die `DP=2 × TP=1 LES (128/256)` + `Breakable FULL_DECODE_ONLY ACLGraph`, `539` KV blocks/Die, `max_util=25.6%`):
+
+1. **Two-Tier Adaptive Fast-Path Bypass in `KVBridge.enrich_snapshot()`** (`kv_bridge_fastpath_and_les_socket.patch`, 404/404 merged unit tests):
+   - **Fast-Path A (`slots_full`)**: When `len(live) >= slot_cap` and `cow_guard == 0`, bypasses all trie/guard work in `<5 µs`.
+   - **Fast-Path B (`low_pressure`, `cap > 128`, `free >= 50%`, `util < 40%`)**: Always skips heavy sub-block CoW & `full_guard` (cannot trigger at `<40%` util), and adaptively gates `prefix_groups` on deep cold-burst queues (`len(pending) > 6 and pending_hit_ratio < 0.55`) so sibling-prefix packing stays active for multi-turn Agent while preventing cold-anchor fragmentation on Big-Batch bursts.
+2. **Live `LESMissReader` Socket Bridge + Upstream `instance_id` Drift Fix**:
+   - Wired PR #6 `LESMissReader` (`\0vllm-tiered-{instance_id}`) into PR #7 `KVBridge.read_expert_miss_rate()`.
+   - Diagnosed an upstream `vllm` / `vllm-ascend#4` silent mismatch: `VllmConfig.__post_init__` generates `instance_id = f"{time.time_ns()}"`, causing `NPUModelRunner` (`MissReporter`) and `ReplayScheduler` (`LESMissReader` / `Admission`) created ~127s apart to bind different socket names. Adding deterministic `RSI_LES_INSTANCE_ID` aligned both endpoints immediately.
+
+| Variant (2-Die `dp2-tp1-les` + ACLGraph) | Agent `c=32` (`tok/s` / `TPOT P50` / `Correct`) | Big-Batch `c=48` (`tok/s` / `TPOT P50` / `TTFT P95`) | `select_mean_us` (`rep0/rep1`) | Live `LES` Telemetry (`samples` / `med` / `max` miss) | Formal Invariants |
+|---|---:|---:|---:|---:|---|
+| `native_rr` (Baseline) | `150.13` / `154.9 ms` / `215/216` | `190.60` / `113.4 ms` / `8,587 ms` | `0` | N/A | `20/20` PASS |
+| `fullstack` (Pre-opt `PR #6+#7+#11`) | **`170.96`** (`+13.9%`) / `114.3 ms` / `215/216` | `181.58` (`-4.7%`) / `120.6 ms` / `9,267 ms` | `3,653 / 3,751 µs` | `0` / `0.0%` / `0.0%` | `20/20` PASS |
+| `fullstack_opt` (Fast-Path A+B always skip groups) | `153.90` / `148.9 ms` / `212/216` | **`207.34`** (`+8.8%` vs native, `+14.2%` vs pre-opt) / **`99.9 ms`** / **`8,130 ms`** | **`1,010 / 1,012 µs`** (`3.6×`, P50 `368 µs` **`10.2×`**) | `0` (before `RSI_LES_INSTANCE_ID`) | `20/20` PASS |
+| `fullstack_opt3` (**Adaptive Fast-Path + Live `LESMissReader`**) | **`156.74`** (`+4.4%` vs native) / `131.7 ms` / **`215/216`** (`S=1.0045` PASS) | **`197.83`** (**`+3.8%`** vs native, **`+9.0%`** vs pre-opt) / **`100.8 ms`** / **`8,349 ms`** (`S_vs_prev=1.0935` PASS) | **`1,330 / 1,404 µs`** (`2.7×`, `247` skips/rep) | **`326 / 391` DGRAM** · steady med **`1.57%`** (**`98.43%` hit**) · cold peak **`53.73%`** (auto `critical` throttle `1` step, `0` preempt) | **`20/20` PASS** |
+
+- Clean 230-line `L2-SCHED` patch exported for PR #7 integration: `/data_work/codex_kv_baseline_20261215/fullstack_6_7_11_20261230/kv_bridge_fastpath_and_les_socket.patch`.

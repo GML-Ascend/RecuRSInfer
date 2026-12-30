@@ -1,7 +1,7 @@
 from unittest import TestCase
 
 from recursinfer.level1.kv.layout import GroupSpec
-from recursinfer.level2.kv.retention import kv_pressure, retention_advice, shared_peak_blocks
+from recursinfer.level2.kv.retention import DualEMATinyLFUEvictor, kv_pressure, retention_advice, shared_peak_blocks
 
 
 class RetentionTests(TestCase):
@@ -37,3 +37,23 @@ class RetentionTests(TestCase):
         critical = retention_advice(80, 1000, base_low_hits=3)
         self.assertFalse(critical.allow_subblock_checkpoint)
         self.assertGreaterEqual(critical.recommended_watermark_ratio, 0.12)
+
+    def test_dual_ema_tinylfu_protects_hot_and_prefetched_keys(self):
+        ev = DualEMATinyLFUEvictor()
+        # Hot system prompt accessed repeatedly
+        for _ in range(12):
+            ev.touch("hot_sys", cost_weight=2.0)
+        # One-shot cold scan requests
+        ev.touch("cold_1")
+        ev.touch("cold_2")
+        ev.touch("prefetched_next")
+
+        self.assertGreater(ev.score("hot_sys"), ev.score("cold_1"))
+        # Two-pass protection: never evicts active or protected before unprotected cold keys
+        victims = ev.select_victims(
+            candidates=["hot_sys", "cold_1", "cold_2", "prefetched_next"],
+            count=2,
+            active={"hot_sys"},
+            protected={"prefetched_next"},
+        )
+        self.assertEqual(set(victims), {"cold_1", "cold_2"})

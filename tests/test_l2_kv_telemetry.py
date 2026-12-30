@@ -1,7 +1,7 @@
 from unittest import TestCase
 
 from recursinfer.level2.kv.controller import KVPrefixController
-from recursinfer.level2.kv.telemetry import KVTelemetryTracker, kv_context_features
+from recursinfer.level2.kv.telemetry import KVTelemetryTracker, LESMissReader, kv_context_features
 
 
 class KVTelemetryTests(TestCase):
@@ -35,3 +35,13 @@ class KVTelemetryTests(TestCase):
         self.assertEqual(out["features"][3], 1.0)  # critical
         self.assertEqual(out["features"][4], 1.0)  # 1/1 paused
         self.assertEqual(out["features"][5], 0.0)  # 0 preemptions
+
+
+    def test_les_miss_reader_feed_and_staleness(self):
+        reader = LESMissReader(instance_id=None, stale_s=1.0)
+        self.assertEqual(reader.read(now=10.0), 0.0)
+        reader.feed(0.22, now=10.0)
+        self.assertAlmostEqual(reader.read(now=10.5), 0.22)
+        # After stale_s expires, miss rate decays back to 0.0
+        self.assertEqual(reader.read(now=11.5), 0.0)
+        reader.close()

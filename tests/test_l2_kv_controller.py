@@ -50,3 +50,58 @@ class KVPrefixControllerTests(TestCase):
         self.assertLess(w_norm, w_elev)
         self.assertLess(w_elev, w_crit)
         self.assertLessEqual(w_crit, 38)
+
+    def test_wait_dual_constraint_expert_miss_rate(self):
+        ctrl = KVPrefixController()
+        # Even at low KV utilization (20%), high expert miss rate (>=18%) triggers critical + throttle_prefill
+        ctrl.on_step(free_blocks=80, total_blocks=100, expert_miss_rate=0.20)
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["pressure"], "critical")
+        self.assertTrue(snap["throttle_prefill"])
+        self.assertAlmostEqual(snap["expert_miss_rate"], 0.20)
+
+    def test_scheduling_limits_hint_l2_sched_bridge(self):
+        ctrl = KVPrefixController()
+        base = {"seqs": 32, "budget": 4096, "reserve": 0.05}
+        ctrl.on_step(free_blocks=800, total_blocks=1000, expert_miss_rate=0.02)
+        h_norm = ctrl.scheduling_limits_hint(base, running=12, capacity=1000)
+        self.assertFalse(h_norm["triggered"])
+        self.assertEqual(h_norm["seqs"], 32)
+        self.assertEqual(h_norm["budget"], 4096)
+        # Critical expert miss rate triggers WAIT prefill throttling while keeping running decodes alive
+        ctrl.on_step(free_blocks=800, total_blocks=1000, expert_miss_rate=0.22)
+        h_crit = ctrl.scheduling_limits_hint(base, running=12, capacity=1000)
+        self.assertTrue(h_crit["triggered"])
+        self.assertTrue(h_crit["throttle_prefill"])
+        self.assertEqual(h_crit["seqs"], 12)
+        self.assertGreater(h_crit["watermark"], h_norm["watermark"])
+
+    def test_scheduling_limits_hint_skips_normal_watermark_when_planner_active(self):
+        ctrl = KVPrefixController()
+        ctrl.on_step(free_blocks=50, total_blocks=84)
+        self.assertEqual(ctrl.pressure, "normal")
+        # Without planner: normal-tier 5% baseline watermark applies
+        h_no_plan = ctrl.scheduling_limits_hint({"seqs": 16, "budget": 8192, "reserve": 0.0}, 4, 84)
+        self.assertEqual(h_no_plan["watermark"], 4)
+        # With planner active in normal tier: avoid double-counting against P90 planner headroom
+        h_plan = ctrl.scheduling_limits_hint(
+            {"seqs": 16, "budget": 8192, "reserve": 0.0, "planner": "experience"}, 4, 84
+        )
+        self.assertEqual(h_plan["watermark"], 0)
+        # Once elevated, dynamic watermark engages even with planner active
+        ctrl.on_step(free_blocks=16, total_blocks=84)
+        self.assertEqual(ctrl.pressure, "elevated")
+        h_elev = ctrl.scheduling_limits_hint(
+            {"seqs": 16, "budget": 8192, "reserve": 0.0, "planner": "experience"}, 4, 84
+        )
+        self.assertGreater(h_elev["watermark"], 0)
+
+
+    def test_controller_dual_ema_evictor_protects_hot_prefixes(self):
+        ctrl = KVPrefixController()
+        for _ in range(6):
+            ctrl.record_prefix_access("hot_tenant", cost_weight=2.0)
+        ctrl.record_prefix_access("cold_oneoff", cost_weight=1.0)
+        victims = ctrl.evict_cold_prefixes(["hot_tenant", "cold_oneoff"], count=1)
+        self.assertEqual(victims, ["cold_oneoff"])
+        self.assertEqual(ctrl.snapshot()["evictor_entries"], 2)

@@ -2,6 +2,7 @@
 
 from math import ceil
 
+from ...level1.kv.layout import blocks as layout_blocks
 from ...records import check
 
 
@@ -12,10 +13,9 @@ class FullPromptAdmissionGuard:
     (e.g. 4,096 tokens = 4 blocks). When multiple 14k+ prompts are admitted on chunk 1,
     their remaining uncomputed chunks can exhaust the KV pool and trigger preemptions.
 
-    When `p90_decode_tokens` is provided (from `level2/kv/forecast.py`), the guard computes
-    the exact block boundary crossings `ceil((prompt + p90) / block_size) - ceil(computed / block_size)`
-    instead of over-reserving a static 3 blocks (3,456 tokens on Qwen4) per running request,
-    preserving high throughput while keeping preemptions at zero.
+    Supports both single-group (`block_size`) and multi-group hybrid KV layouts (`sizes`,
+    e.g. Qwen4 `(None, 1152, 12288, 12288, 12288, 12288)` or `(None, 1152, 1152, 1152, 1152, 1152)`),
+    computing exact block boundary crossings across all KV groups via `level1.kv.layout.blocks`.
     """
 
     def __init__(
@@ -24,12 +24,21 @@ class FullPromptAdmissionGuard:
         decode_reserve_per_req=2,
         min_free_reserve=4,
         p90_decode_tokens=None,
+        sizes=None,
     ):
         check(type(block_size) is int and block_size > 0, "block_size")
         check(type(decode_reserve_per_req) is int and decode_reserve_per_req >= 0, "decode_reserve")
         check(type(min_free_reserve) is int and min_free_reserve >= 0, "min_free_reserve")
         if p90_decode_tokens is not None:
             check(type(p90_decode_tokens) is int and p90_decode_tokens >= 0, "p90_decode_tokens")
+        if sizes is not None:
+            sizes_t = tuple(sizes)
+            check(len(sizes_t) > 0, "sizes")
+            for item in sizes_t:
+                check(item is None or (type(item) is int and item > 0), "sizes")
+            self.sizes = sizes_t
+        else:
+            self.sizes = None
         self.block_size = block_size
         self.decode_reserve_per_req = decode_reserve_per_req
         self.min_free_reserve = min_free_reserve
@@ -37,12 +46,19 @@ class FullPromptAdmissionGuard:
         self.admitted = 0
         self.deferred = 0
 
+    def _blocks_for(self, tokens):
+        if tokens <= 0:
+            return 0
+        if self.sizes is not None:
+            return layout_blocks(self.sizes, tokens)
+        return ceil(tokens / self.block_size)
+
     def uncomputed_blocks(self, prompt_tokens, computed_tokens=0):
         """Remaining prompt blocks not yet allocated for one request."""
         if prompt_tokens <= 0:
             return 0
-        total_b = ceil(prompt_tokens / self.block_size)
-        done_b = ceil(max(0, computed_tokens) / self.block_size)
+        total_b = self._blocks_for(prompt_tokens)
+        done_b = self._blocks_for(max(0, computed_tokens))
         return max(0, total_b - done_b)
 
     def forecast_extra_blocks(self, prompt_tokens, computed_tokens=0, p90_remaining=None):
@@ -51,8 +67,8 @@ class FullPromptAdmissionGuard:
         if rem is None:
             return self.uncomputed_blocks(prompt_tokens, computed_tokens) + self.decode_reserve_per_req
         total_horizon = max(prompt_tokens, computed_tokens) + max(0, int(rem))
-        total_b = ceil(total_horizon / self.block_size) if total_horizon > 0 else 0
-        done_b = ceil(max(0, computed_tokens) / self.block_size) if computed_tokens > 0 else 0
+        total_b = self._blocks_for(total_horizon) if total_horizon > 0 else 0
+        done_b = self._blocks_for(max(0, computed_tokens)) if computed_tokens > 0 else 0
         return max(0, total_b - done_b)
 
     def select_admissions(self, free_blocks, running, waiting, p90_remaining=None):
