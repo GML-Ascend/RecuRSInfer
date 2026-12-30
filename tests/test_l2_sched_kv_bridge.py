@@ -7,14 +7,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from recursinfer.experience import START, decision, empty
+from recursinfer.experience import GRID, START, decision, empty, engine_policy, load_decision
 from recursinfer.level1.kv.layout import blocks
 from recursinfer.level2.kv.admission_guard import FullPromptAdmissionGuard
 from recursinfer.level2.kv.controller import KVPrefixController
+from recursinfer.level2.scheduling import kv_bridge as kv_bridge_mod
 from recursinfer.level2.scheduling.admission import optimize
 from recursinfer.level2.scheduling.feedback import Feedback, queue_order
 from recursinfer.level2.scheduling.kv_bridge import KVBridge, KVBridgeConfig
 from recursinfer.level2.scheduling.limits import ACLGRAPH_MIN_BUDGET, scheduling_limits
+from recursinfer.level2.scheduling.prefix_tree import chunk_hashes
 from recursinfer.level2.scheduling.strategies.aging import AgingStrategy
 from recursinfer.level2.scheduling.strategies.ewsjf import EWSJFStrategy
 from recursinfer.level2.scheduling.strategies.ppas import PPASStrategy
@@ -218,6 +220,139 @@ class AdmissionAndFeedbackKVBridgeTests(unittest.TestCase):
         ag = AgingStrategy().order([r_uncached, r_cached], now_s=10.0, seen_s={"a": 9.0, "b": 9.0})
         self.assertEqual([r.request_id for r in ew], ["b", "a"])
         self.assertEqual([r.request_id for r in ag], ["b", "a"])
+
+    def test_hybrid_free_slots_does_not_subtract_ring_or_mamba_blocks(self):
+        qwen4_sizes = [None, 1152, 12288, 12288, 12288, 12288]
+        base = dict(
+            live=[],
+            pending=[[2400, 0, 64, 2400, 0, 0]],
+            ages=[1],
+            slots=16,
+            budget=8192,
+            cap=32,
+            guard=0,
+            sizes=qwen4_sizes,
+            protected=False,
+        )
+        out = dict(order=[0], predictions=[{"p90": 64}])
+        # Fresh 2400-tok prompt needs 1 Ring + 3 Attn + 4 Mamba = 8 blocks -> 32 // 8 = 4 slots.
+        self.assertEqual(Feedback.free_slots(base, out), 4)
+        # 1152 cached tokens save ONLY 1 Attention block (not Ring/Mamba): per = 8 - 1 = 7 -> 32 // 7 = 4.
+        self.assertEqual(Feedback.free_slots(dict(base, cached_tokens=[1152]), out), 4)
+        # 2304 cached tokens save ONLY 2 Attention blocks: per = 8 - 2 = 6 -> 32 // 6 = 5 (never 32!).
+        self.assertEqual(Feedback.free_slots(dict(base, cached_tokens=[2304]), out), 5)
+
+    def test_hashes_for_memoizes_per_request_and_evicts_lru(self):
+        bridge = KVBridge(KVBridgeConfig(enabled=True, prefix_unit=128))
+        bridge._hash_cache_cap = 2
+        toks_a = list(range(1, 700))
+        toks_b = list(range(2001, 2700))
+        toks_c = list(range(4001, 4700))
+        req_a = types.SimpleNamespace(
+            request_id="req-a", num_tokens=len(toks_a), num_prompt_tokens=len(toks_a),
+            num_computed_tokens=0, num_output_tokens=0, prompt_token_ids=toks_a,
+        )
+        req_b = types.SimpleNamespace(
+            request_id="req-b", num_tokens=len(toks_b), num_prompt_tokens=len(toks_b),
+            num_computed_tokens=0, num_output_tokens=0, prompt_token_ids=toks_b,
+        )
+        req_c = types.SimpleNamespace(
+            request_id="req-c", num_tokens=len(toks_c), num_prompt_tokens=len(toks_c),
+            num_computed_tokens=0, num_output_tokens=0, prompt_token_ids=toks_c,
+        )
+        snap = dict(live=[], pending=[[len(toks_a), 0, 64, len(toks_a), 0, 0]], sizes=[1152], cap=84, guard=0)
+        with patch.object(kv_bridge_mod, "chunk_hashes", wraps=chunk_hashes) as spy:
+            # First enrich hashes req_a once (reused for match_info + prefix_groups)
+            bridge.enrich_snapshot(snap, [], [req_a])
+            self.assertEqual(spy.call_count, 1)
+            # Second enrich + record_admitted hit cache -> still only 1 hash computation!
+            bridge.enrich_snapshot(snap, [], [req_a])
+            bridge.record_admitted([req_a])
+            self.assertEqual(spy.call_count, 1)
+            # Touch req_b and req_c to exceed cap=2 -> evicts req_a (LRU)
+            bridge._hashes_for(req_b)
+            bridge._hashes_for(req_c)
+            self.assertEqual(spy.call_count, 3)
+            self.assertEqual(len(bridge._hash_cache), 2)
+            # Calling req_a again misses after LRU eviction
+            bridge._hashes_for(req_a)
+            self.assertEqual(spy.call_count, 4)
+            hc = bridge.audit_snapshot()["hash_cache"]
+            self.assertEqual(hc["entries"], 2)
+            self.assertGreaterEqual(hc["hits"], 2)
+            self.assertEqual(hc["misses"], 4)
+
+    def test_tight_pool_avoids_phantom_cow_guard_and_honors_explicit_hits(self):
+        bridge = KVBridge(KVBridgeConfig(enabled=True, prefix_unit=128, subblock_min=512, block_size=1152))
+        shared = list(range(1, 641))  # 640 tokens -> sub-block boundary (512 <= 640 < 1152)
+        bridge.prefix_index.record(shared + [9999], now=10.0)
+        req_inferred = types.SimpleNamespace(
+            request_id="inf", num_tokens=900, num_prompt_tokens=900,
+            num_computed_tokens=0, num_output_tokens=0, num_cached_tokens=0,
+            prompt_token_ids=shared + list(range(2000, 2260)),
+        )
+        req_explicit = types.SimpleNamespace(
+            request_id="exp", num_tokens=900, num_prompt_tokens=900,
+            num_computed_tokens=0, num_output_tokens=0, num_cached_tokens=640,
+            prompt_token_ids=shared + list(range(3000, 3260)),
+        )
+        # Tight pool (cap=84 <= 128) with only inferred hit -> NO phantom cow_guard
+        tight_inf = bridge.enrich_snapshot(dict(sizes=[1152], cap=84), [], [req_inferred], now=11.0)
+        self.assertEqual(tight_inf.get("cow_guard", 0), 0)
+        self.assertEqual(bridge.telemetry.subblock_cow_guards, 0)
+        # Tight pool with engine-explicit sub-block hit -> cow_guard activates
+        tight_exp = bridge.enrich_snapshot(dict(sizes=[1152], cap=84), [], [req_explicit], now=11.0)
+        self.assertEqual(tight_exp.get("cow_guard"), 1)
+        # Wide pool (cap=256 > 128) with inferred hit -> cow_guard activates
+        wide_inf = bridge.enrich_snapshot(dict(sizes=[1152], cap=256), [], [req_inferred], now=11.0)
+        self.assertEqual(wide_inf.get("cow_guard"), 1)
+
+    def test_live_full_guard_syncs_defers_and_pr6_single_group_guard_compat(self):
+        qwen4_sizes = [None, 1152, 12288, 12288, 12288, 12288]
+        bridge = KVBridge(KVBridgeConfig(enabled=True, full_guard=True, guard_min_free_reserve=4))
+        base_snap = dict(
+            live=[[1200, 1200, 64, 1200, 1, 0]],
+            pending=[[2400, 0, 64, 2400, 0, 1]],
+            ages=[1], slots=8, budget=8192, cap=84, guard=0, sizes=qwen4_sizes, protected=False,
+        )
+        live_req = types.SimpleNamespace(request_id="l0", num_tokens=1200, num_prompt_tokens=1200, num_computed_tokens=1200, num_output_tokens=1)
+        wait_req = types.SimpleNamespace(request_id="w0", num_tokens=2400, num_prompt_tokens=2400, num_computed_tokens=0, num_output_tokens=0)
+        enriched = bridge.enrich_snapshot(base_snap, [live_req], [wait_req], free_blocks=10)
+        self.assertIs(enriched["full_guard"], bridge.full_guard)
+        self.assertIsInstance(enriched["full_guard_cfg"], dict)
+        # 2400-tok fresh prompt needs 8 blocks + 4 reserve = 12 > 10 free -> deferred on live guard!
+        res = optimize(enriched, _base_model())
+        self.assertEqual(res["plan"]["admit"], 0)
+        audit = bridge.audit_snapshot()
+        self.assertEqual(bridge.full_guard.deferred, 1)
+        self.assertEqual(audit["telemetry"]["full_guard_defers"], 1)
+        self.assertEqual(audit["full_guard"]["deferred"], 1)
+        # Also verify PR #6 49e8ac3 FullPromptAdmissionGuard(block_size=1152) where .sizes is None
+        pr6_guard = FullPromptAdmissionGuard(block_size=1152, min_free_reserve=4)
+        bridge_pr6 = KVBridge(KVBridgeConfig(enabled=True), full_guard=pr6_guard)
+        enriched_pr6 = bridge_pr6.enrich_snapshot(base_snap, [live_req], [wait_req], free_blocks=10)
+        self.assertIs(enriched_pr6["full_guard"], pr6_guard)
+        self.assertNotIn("full_guard_cfg", enriched_pr6)
+
+    def test_engine_policy_allows_lpm_and_tail_guard_without_mutating_grid(self):
+        self.assertEqual(GRID["rank"], ("fifo", "short", "long"))
+        self.assertNotIn("tail_guard", GRID)
+        for tg in (0, 256, 512):
+            act = dict(START, rank="lpm", tail_guard=tg)
+            pol = engine_policy(act)
+            self.assertEqual(pol.planner, "experience")
+            model = _base_model()
+            model["digest"] = "test-digest"
+            dec = decision(act, empty("test", model)["state"], model, False)
+            loaded_act, _ = load_decision(dec, model, vars(pol))
+            self.assertEqual(loaded_act["rank"], "lpm")
+            self.assertEqual(loaded_act["tail_guard"], tg)
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, rank="unknown"))
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, tail_guard=128))
+        with self.assertRaises(ValueError):
+            engine_policy(dict(START, tail_guard=True))
 
 
 class SchedulerKVBridgeIntegrationTests(unittest.TestCase):

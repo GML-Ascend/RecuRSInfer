@@ -7,6 +7,7 @@ from recursinfer.level2.scheduling.prefix_tree import (
     chunk_hashes,
     cluster_by_prefix_affinity,
     decompose_shared_prefix_groups,
+    decompose_shared_prefix_groups_hashes,
     detect_shared_junctions,
 )
 
@@ -78,6 +79,31 @@ class PrefixTreeTests(unittest.TestCase):
         # Pinned urgent head stays untouched
         pinned = cluster_by_prefix_affinity([3, 0, 1, 2], groups, live_count=0, pinned_prefix_count=1)
         self.assertEqual(pinned, [3, 0, 2, 1])
+
+    def test_hash_based_helpers_match_token_based_apis(self):
+        sys_p = list(range(1, 1153))
+        ag_a = list(range(10_001, 11_153))
+        seqs = [
+            sys_p + ag_a + list(range(30_000, 30_200)),
+            sys_p + ag_a + list(range(40_000, 40_300)),
+            sys_p + list(range(50_000, 50_200)),
+            [],
+        ]
+        precomputed = [chunk_hashes(s, unit=128) for s in seqs]
+        self.assertEqual(
+            decompose_shared_prefix_groups_hashes(precomputed, unit=128),
+            decompose_shared_prefix_groups(seqs, unit=128),
+        )
+
+        idx_tok = DualEMAPrefixIndex(unit=128, ttl_s=120.0)
+        idx_hash = DualEMAPrefixIndex(unit=128, ttl_s=120.0)
+        self.assertEqual(idx_tok.record(seqs[0], now=10.0), idx_hash.record_hashes(precomputed[0], now=10.0))
+        self.assertEqual(
+            idx_tok.match_info(seqs[1], now=11.0),
+            idx_hash.match_info_hashes(precomputed[1], now=11.0),
+        )
+        self.assertEqual(idx_hash.match_info_hashes([], now=11.0), (0, 0.0))
+        self.assertEqual(idx_hash.record_hashes([], now=11.0), 0)
 
 
 if __name__ == "__main__":
