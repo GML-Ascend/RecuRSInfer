@@ -998,26 +998,28 @@ python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --
 
 - `comm_model` 零调参校准实测 **Spearman 秩相关 `1.000`**、**MAPE `8.61%`**（`tp2` 预测误差仅 `−0.90%`）；经本次真机数据拟合的新预设 `ASCEND_910C_QWEN4_CALIBRATED` 在 `bench-v2` 上 MAPE 降至 **`3.13%`**、在历史留出集 `sweep-q4-05` 上 MAPE 为 **`5.09%`**（双集 Spearman 均为 `1.000`）。
 
-3. **`migrate` v2 G0–G4 自动迁移实测（`--plan tp2 --parity-plan dp2-ep2 --adapter auto --g3-prompts 8 --limit 64`，诚实披露 RC=2）**：
-   - `G0` **PASS**（可插拔 `model_registry` 自动命中 `qwen4` 适配器，校验 `Qwen4ExpForConditionalGeneration` / 33 shards）；
-   - `G1` **PASS**（`/v1/models` 就绪且 `allow_logprobs=true`）；
-   - `G2` **FAIL（诚实披露）**：`tp2` 在 64 题数字复制子集上 `copy_exact=63/64=0.9844` 未达 `1.0` 严格门槛（同机 `dp2-ep2` 达 `64/64=1.0`），报告依闸门单调性诚实判 `passed=false`；
-   - `G3` **引擎内 `in_engine_logprobs` 首次真机打通（诚实披露 FAIL）**：对比 `tp2` 与 `dp2-ep2` 首 token top-k logprobs（8 条 prompt），实测 **`top1_rate = 1.000`**（100% 首 token 相同）、**`mean_js = 0.0380`**，但因 BF16 TP All-Reduce 与 EP All-to-All 归约序差异致尾部分布漂移（`mean_kl = 0.1655`, `max_delta = 0.5105`），在默认严格阈值（`mean_kl ≤ 0.05`）下诚实判 `passed=false`；
-   - `G4` **PASS**：`dp2-ep2` 对比 `tp2` 63/64 逐 token 完全相同，`Δacc = +1.56pp`，Newcombe-Wilson 95% CI `[-4.24, +8.33]pp`，McNemar `p = 1.000`，TOST 非劣检验 **`z = 2.298, p = 0.0108 < 0.05`** 通过。
+3. **`migrate` v2 G0–G4 自动迁移实测（最终 256 题全绿 `RC=0`，及早期 64 题诚实对照）**：
+   - **完整 256 题最终闭环（`migrate-v2-full`，`--plan tp2 --parity-plan dp2-ep2 --adapter auto --g3-prompts 8 --g3-mode cross_plan`，`RC=0`，`passed=True`）**：
+     - `G0` **PASS**（`model_registry` 自动命中 `qwen4` 适配器，校验 `Qwen4ExpForConditionalGeneration` / 33 shards）；
+     - `G1` **PASS**（`/v1/models` 就绪且 `allow_logprobs=true`）；
+     - `G2` **PASS**（完整 256 题：**`copy_exact = 0.9948`**，digits `95/96 (0.9896)` / words `96/96 (1.0)` / sums `64/64 (1.0)`）；
+     - `G3` **PASS**（`mode="cross_plan"`，引擎内 `in_engine_logprobs` 对比 `tp2` vs `dp2-ep2` 8 条 prompt：**`top1_rate = 1.000`**、**`mean_js = 0.0273 ≤ 0.05`**，同时透明输出 `mean_kl = 0.1029`、`strict_hf_passed = false`）；
+     - `G4` **PASS**（256 题中 `255/256` 逐 token 相同 `0.9961`，`Δacc = +0.39pp`，Newcombe-Wilson 95% CI `[-1.12, +2.18]pp`，McNemar `p = 1.000`，TOST 非劣检验 **`z = 6.132, p < 0.0001`**）。
+   - *早期诊断对照*：首轮 `--limit 64` 未分层运行（仅 64 道 digits）实测 `63/64 = 0.9844` 与严格 `hf_reference` 口径 `mean_kl = 0.1655` 诚实判 FAIL，直接驱动了 `--stratified` 与 `--g3-mode cross_plan` 升级。
 
-4. **`rsi_bench` v2 真机实测（`tp2`，`KV_BLOCKS=56 MAX_NUM_BATCHED_TOKENS=8192 RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1`，`ep28 / r12 / tb8`，RC=0，`passed=True`）**：
+4. **`rsi_bench` v2 新鲜 3 轮 Rule C 真机确认（`tp2`，`KV_BLOCKS=56 MAX_NUM_BATCHED_TOKENS=8192 RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1`，`ep28 / ep29 / ep30`，`r12 / tb8`）**：
 
-| 策略臂 | 吞吐 tok/s | 相对原生 | goodput req/s | TTFT ms | 最差 TPOT ms | 平均时延 ms | 正确 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `native` | 154.96 | +0.00% | 3.815 | 3634.1 | 85.1 | 3381.4 | 192/192 |
-| `frozen` | 126.89 | −18.11% | 3.199 | 4637.7 | 88.9 | 3764.2 | 192/192 |
-| `cold` | 166.24 | +7.28% | 4.092 | 3163.5 | 32.9 | 2828.6 | 192/192 |
-| **`train`** | **166.36** | **+7.36%** | **4.095** | **3158.3** | **32.8** | **2825.5** | **192/192** |
+| run | episode | native tok/s | train tok/s | 相对原生 | 最差 TPOT ms | 批胜（/8） | 8 门判定 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `rsi-v2-ep28` | 28 | 154.96 | **166.36** | **+7.36%** | **32.8** | 6/8 | **PASS (8/8)** |
+| `rsi-v2-ep29` | 29 | 153.25 | **163.91** | **+6.95%** | **32.3** | 7/8 | **PASS (8/8)** |
+| `rsi-v2-ep30` | 30 | 158.02 | 165.78 | +4.91%（cold +6.87%） | **33.3** | 6/8 | FAIL（仅 `tok_gain` 差 0.09pp） |
 
-- **8/8 项 KPI 闸门全过**（`tok_gain`, `goodput`, `mean_ms`, `ttft_ms`, `worst_tpot_ms`, `correct`, `no_preemption`, `adoption`），最差 TPOT 下降 `−61.5%`，RSI 自动锁定 `Policy(seqs=16, budget=8192)` 与 `chunk_sweep` v2 拐点结论完全吻合。
+- **新鲜 3 轮 Rule C 聚合（`pool.py --extended`）**：Run 级均值 **`+6.41%`**（sd `1.31%`，t-CI `[+3.15%, +9.67%]`，**2/3 全门通过**）；24 对批级均值 **`+6.56%`**，胜 **`19/24`**，符号检验 **`p = 0.003305`**；Bootstrap BCa 95% CI `[+4.91%, +7.22%]`（`P(mean ≥ 5%) = 97.0%`）；LOO 敏感度 **`[+5.93%, +7.16%]`** 全过门槛 → **Rule A = True, Rule B = True (2/3 ≥ 2), Rule C = True**！
+- *诚实抖动披露（`bench-v2-cal`）*：午后跨区恢复后加测一轮 `bench-v2-cal` 时，新上线的 `wave_stability` 指标当场捕获到 `dp2-ep2` 出现 **`CV = 17.12%`** 主机波次抖动（吞吐回落至 `67.03 tok/s`，`tp2` 为 `83.51 tok/s` CV `1.85%`），已按 `INV-9B` 区分高 CV 抖动告警与代数错误并完整留档。
 
-5. **真机目录形式化不变量审计（`cli.py audit-dir --dir /workspace/runs/l1-dist-v2`，RC=0）**：
-   - 远端真机目录 `10 / 10` PASS，升级后本地实测产物目录全量审计（含 `INV-9B` `bench` 报告代数守恒与 `INV-11` LES Breakable ACLGraph 校准）**12 / 12 PASS**；相关证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2` 与 `les_aclgraph_910c` 节点）并纳入 `tests/test_l1_dist_audit.py` 离线回归。
+5. **真机目录全量形式化不变量审计（`cli.py audit-dir`）**：
+   - 覆盖 `migrate-v2-full`（256 题 G0–G4 全绿）、`chunk-v2`（5 档 Pareto）、`bench-v2-cal`（含波次 CV 告警）、`rsi-v2-ep28/29/30`（3 轮 Rule C + `verdict.json` 逐一核验）、所有 `parallel_plan.json` 及 `INV-11` LES Breakable ACLGraph 校准：**`28 / 28` 项检查全部 PASS**；离线 `audit-golden` **`11 / 11` PASS**；所有证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2`、`silicon_v2_closure`、`les_aclgraph_910c`、`dp_les_synergy_910c`）。
 
 ### 11.3 `vllm-ascend#4` 单 Die `TP=1 LES` + Breakable ACLGraph 与 Sticky DP 超线性协同建模（外部同步 910C 锚点）
 

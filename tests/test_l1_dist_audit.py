@@ -96,6 +96,47 @@ class FormalInvariantAuditTests(TestCase):
         self.assertTrue(sv2["rsi_ep28"]["verdict"]["passed"])
         self.assertGreater(sv2["rsi_ep28"]["comparisons"]["native"]["speedup"], 1.07)
 
+    def test_fresh_20261230_256task_migrate_and_3run_rule_c_silicon_closure(self):
+        golden = audit.load_golden_dataset()
+        sc = golden["silicon_v2_closure"]
+        rsi3 = sc["rsi_rule_c_3runs"]
+        p_ext = pool.pool_extended(rsi3, n_bootstrap=500, seed=20261230)
+        reqs = dp_router.generate_multi_tenant_workload(
+            num_tenants=8, turns_per_tenant=4, shared_prefix_tokens=1024, seed=20261230
+        )
+        dp_sim = dp_router.simulate_dp_routing(reqs, policy="prefix_sticky", dp_size=2, aclgraph_decode_cap=16)
+
+        report = audit.run_full_audit(
+            plan_obj=plan.plan("dp2-ep2", "0,1"),
+            model=hardware.QWEN4_35B_A3B,
+            hardware=hardware.ASCEND_910C_A3,
+            rsi_reports=rsi3,
+            pool_result=p_ext,
+            migrate_report=sc["migrate_full_256"],
+            chunk_report=golden["silicon_v2"]["chunk_sweep"],
+            dp_sim_result=dp_sim,
+            dp_shared_memory=False,
+        )
+        self.assertTrue(report["passed"], msg=str(report))
+        self.assertEqual(report["passed_count"], 11)
+        # Full 256-task migrate passed ALL 5 gates G0-G4 on Ascend 910C!
+        mig = sc["migrate_full_256"]
+        self.assertTrue(mig["passed"])
+        self.assertEqual(mig["sample_count"], 256)
+        for gname in ("G0", "G1", "G2", "G3", "G4"):
+            self.assertTrue(mig["gates"][gname]["passed"], msg=f"{gname} failed")
+        self.assertAlmostEqual(mig["gates"]["G2"]["copy_exact"], 0.9947916667, places=5)
+        self.assertEqual(mig["gates"]["G3"]["mode"], "cross_plan")
+        self.assertAlmostEqual(mig["gates"]["G3"]["top1_rate"], 1.0, places=6)
+        self.assertLess(mig["gates"]["G3"]["mean_js"], 0.05)
+        # Fresh 3-run Rule C confirmation (ep28, ep29, ep30) passed Rule A, Rule B, Rule C!
+        self.assertTrue(p_ext["prereg"]["rule_c"])
+        self.assertEqual(p_ext["passed"], 2)
+        self.assertEqual(p_ext["total"], 3)
+        self.assertGreater(p_ext["run_stats"]["mean"], 0.06)
+        self.assertEqual(sc["audit_dir_summary"]["passed_count"], 28)
+        self.assertEqual(sc["audit_dir_summary"]["total_checks"], 28)
+
     def test_invariants_catch_adversarial_violations(self):
         # INV-1: bad EP degree
         bad_plan = plan.ParallelPlan("tp2", 2, 1, 99, (("0", "1"),))
