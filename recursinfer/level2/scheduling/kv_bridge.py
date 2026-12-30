@@ -9,6 +9,7 @@ with PR #6's ``KVPrefixController`` (with full fallback on ``origin/main``).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 import os
 
@@ -19,7 +20,9 @@ from .limits import ACLGRAPH_MIN_BUDGET, scheduling_limits
 from .prefix_tree import (
     DualEMAPrefixIndex,
     PrefixTreeIndex,
+    chunk_hashes,
     decompose_shared_prefix_groups,
+    decompose_shared_prefix_groups_hashes,
 )
 from .strategies.common import env_bool, env_float, env_int, env_optional_int
 
@@ -149,6 +152,31 @@ class KVBridge:
         self.full_guard = full_guard
         self.last_hint: dict | None = None
         self._last_predicted_peak: int | None = None
+        self._hash_cache: OrderedDict[tuple, list[bytes]] = OrderedDict()
+        self._hash_cache_cap: int = 4096
+        self._hash_cache_hits: int = 0
+        self._hash_cache_misses: int = 0
+
+    def _hashes_for(self, req) -> list[bytes]:
+        """Memoize rolling chunk hashes per ``(request_id, len(tokens))`` (bounded LRU)."""
+        toks = getattr(req, "prompt_token_ids", None)
+        if not toks:
+            return []
+        req_id = getattr(req, "request_id", None)
+        if req_id is None:
+            return chunk_hashes(toks, unit=self.config.prefix_unit)
+        key = (req_id, len(toks))
+        cached = self._hash_cache.get(key)
+        if cached is not None:
+            self._hash_cache.move_to_end(key)
+            self._hash_cache_hits += 1
+            return cached
+        hashes = chunk_hashes(toks, unit=self.config.prefix_unit)
+        self._hash_cache[key] = hashes
+        if len(self._hash_cache) > self._hash_cache_cap:
+            self._hash_cache.popitem(last=False)
+        self._hash_cache_misses += 1
+        return hashes
 
     @classmethod
     def from_env(cls, scheduler=None) -> "KVBridge | None":
@@ -359,7 +387,8 @@ class KVBridge:
         any_cached = False
 
         if self.config.prefix_caching_enabled:
-            for req in pending_list:
+            pending_hashes = [self._hashes_for(r) for r in pending_list]
+            for req, hashes in zip(pending_list, pending_hashes):
                 explicit = getattr(req, "num_cached_tokens", None)
                 if explicit is None:
                     explicit = (
@@ -368,8 +397,9 @@ class KVBridge:
                         else 0
                     )
                 explicit_i = max(0, int(explicit or 0))
-                toks = getattr(req, "prompt_token_ids", None)
-                inferred_i, heat = self.prefix_index.match_info(toks, now=now) if toks else (0, 0.0)
+                inferred_i, heat = (
+                    self.prefix_index.match_info_hashes(hashes, now=now) if hashes else (0, 0.0)
+                )
                 best = max(explicit_i, inferred_i)
                 prompt_len = int(getattr(req, "num_prompt_tokens", getattr(req, "num_tokens", 0)) or 0)
                 if prompt_len > 0:
@@ -384,9 +414,9 @@ class KVBridge:
                 enriched["prefix_heats"] = prefix_heats
                 self.telemetry.prefill_tokens_saved += sum(cached_tokens)
 
-            all_tokens = [getattr(r, "prompt_token_ids", None) for r in live_list + pending_list]
-            if any(all_tokens):
-                groups = decompose_shared_prefix_groups(all_tokens, unit=self.config.prefix_unit)
+            all_hashes = [self._hashes_for(r) for r in live_list] + pending_hashes
+            if any(all_hashes):
+                groups = decompose_shared_prefix_groups_hashes(all_hashes, unit=self.config.prefix_unit)
                 if groups:
                     enriched["prefix_groups"] = groups
                     self.telemetry.prefix_groups_detected += len(groups)
@@ -428,9 +458,9 @@ class KVBridge:
         if self.controller is not None and getattr(self.controller, "pressure", "normal") == "critical":
             return
         for req in requests:
-            toks = getattr(req, "prompt_token_ids", None)
-            if toks:
-                self.prefix_index.record(toks, now=now)
+            hashes = self._hashes_for(req)
+            if hashes:
+                self.prefix_index.record_hashes(hashes, now=now)
 
     def audit_snapshot(self) -> dict:
         """Structured, JSON-serializable telemetry for engine.jsonl & audit reports."""
@@ -438,6 +468,11 @@ class KVBridge:
             "telemetry": self.telemetry.to_dict(),
             "prefix_index": self.prefix_index.stats(),
             "prefix_index_entries": self.prefix_index.size,
+            "hash_cache": {
+                "entries": len(self._hash_cache),
+                "hits": self._hash_cache_hits,
+                "misses": self._hash_cache_misses,
+            },
             "budget_floor": self.config.aclgraph_budget_floor,
             "aclgraph_decode_ratio": self.aclgraph_guard.aclgraph_decode_ratio,
         }
