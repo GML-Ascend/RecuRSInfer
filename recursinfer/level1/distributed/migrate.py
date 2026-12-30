@@ -14,25 +14,15 @@ from ...records import check
 from ...runtime import graph_env, service
 from ...stage_qwen4 import stage
 from . import accuracy
+from .model_registry import stage_and_validate_g0
 from .plan import plan as make_plan, write
 
 REPO = Path(__file__).resolve().parents[3]
 
 
-def prepare(source, view):
-    """Create the Qwen4Exp view and verify its structure (gate G0)."""
-    source, view = Path(source).resolve(), Path(view)
-    check((source / "config.json").is_file(), f"Missing config.json under {source}")
-    if view.exists():
-        raise ValueError(f"Target view already exists: {view}")
-    stage(source, view)
-    config = json.loads((view / "config.json").read_text())
-    check(config["architectures"][0] == "Qwen4ExpForConditionalGeneration", "Unexpected architecture")
-    index = json.loads((view / "model.safetensors.index.json").read_text())
-    shards = set(index["weight_map"].values())
-    check(bool(shards) and all((view / s).is_file() for s in shards), "Incomplete model shards")
-    check((view / "tokenizer-compat" / "tokenizer.json").is_file(), "Missing tokenizer-compat")
-    return dict(source=str(source), view=str(view), shards=len(shards))
+def prepare(source, view, adapter="auto"):
+    """Create the staged model view and verify its structure (gate G0)."""
+    return stage_and_validate_g0(source, view, adapter=adapter, stage_fn=stage if adapter in ("auto", "qwen4") else None)
 
 
 def models(url):
@@ -40,20 +30,20 @@ def models(url):
         return json.loads(resp.read().decode())
 
 
-def _gates(info, models, metrics):
+def _gates(info, models, metrics, g3=None):
     """Assemble the gate block from the staged view, served models and scores."""
     g2 = accuracy.gates(metrics)
     return dict(
         G0=dict(passed=True, **info),
         G1=dict(passed=True, models=models),
         G2=dict(passed=all(v for v in g2.values() if v is not None), **metrics, checks=g2),
-        G3=dict(passed=None, reference="unavailable"),
+        G3=g3 if g3 is not None else dict(passed=None, reference="unavailable"),
     )
 
 
 def parity_gate(primary_rows, second_rows, plan, copy_exact=None):
     """G4: cross-plan parity on the same 256 tasks (bitwise identical or non-inferior)."""
-    parity = accuracy.paired(primary_rows, second_rows)
+    parity = accuracy.stratified_paired(primary_rows, second_rows)
     parity.update(
         passed=bool(parity["identical"] or parity["non_inferior"]),
         plan=plan,
@@ -62,29 +52,58 @@ def parity_gate(primary_rows, second_rows, plan, copy_exact=None):
     return parity
 
 
-def serve_and_score(work, view, devices, spec, port, tasks, workers):
-    """Run one plan on the staged view and score the accuracy tasks."""
+def serve_and_score(work, view, devices, spec, port, tasks, workers, extra_env=None, g3_prompts=0):
+    """Run one plan on the staged view, score accuracy tasks, and optionally collect G3 logprobs."""
+    prev_plan = os.environ.get("RSI_PLAN")
     os.environ["RSI_PLAN"] = spec
-    env = graph_env(work, view, devices, port, True, blocks=48, memory_fraction="0.78")
+    try:
+        env = graph_env(work, view, devices, port, True, blocks=48, memory_fraction="0.78")
+    finally:
+        if prev_plan is None:
+            os.environ.pop("RSI_PLAN", None)
+        else:
+            os.environ["RSI_PLAN"] = prev_plan
     env["RSI_QWEN4"] = "1"
+    if extra_env:
+        env.update(extra_env)
     with service(["bash", str(REPO / "serve.sh")], env, work / "server.log", timeout=3600):
         base = f"http://127.0.0.1:{port}/v1"
         served = models(base)
         rows = accuracy.evaluate(base + "/completions", tasks, workers=workers)
-    return dict(models=served, rows=rows, metrics=accuracy.score(rows))
+        logits = (
+            accuracy.evaluate_logits(base + "/completions", tasks[:g3_prompts], workers=min(4, workers))
+            if g3_prompts and g3_prompts > 0
+            else []
+        )
+    return dict(models=served, rows=rows, metrics=accuracy.score(rows), logits=logits)
 
 
-def run(root, source, devices="0,1", plan="tp2", port=18861, limit=None, workers=8, parity_plan=None):
+def run(
+    root,
+    source,
+    devices="0,1",
+    plan="tp2",
+    port=18861,
+    limit=None,
+    workers=8,
+    parity_plan=None,
+    adapter="auto",
+    g3_prompts=0,
+):
     root = Path(root)
     check(not root.exists(), f"Choose a fresh work directory: {root}")
     root.mkdir(parents=True)
-    info = prepare(source, root / "model")
+    info = prepare(source, root / "model", adapter=adapter)
     plan_obj = make_plan(plan, devices)
     write(root / "parallel_plan.json", plan_obj)
     tasks = accuracy.tasks()
     if limit:
         tasks = tasks[:limit]
-    primary = serve_and_score(root, root / "model", devices, plan, port, tasks, workers)
+    extra_env = info.get("env") or None
+    primary = serve_and_score(
+        root, root / "model", devices, plan, port, tasks, workers,
+        extra_env=extra_env, g3_prompts=g3_prompts,
+    )
     metrics = primary["metrics"]
     gates = _gates(info, primary["models"], metrics)
     report = dict(
@@ -100,7 +119,12 @@ def run(root, source, devices="0,1", plan="tp2", port=18861, limit=None, workers
         work = root / ("parity-" + parity_plan)
         work.mkdir()
         write(work / "parallel_plan.json", other)
-        second = serve_and_score(work, root / "model", devices, parity_plan, port + 1, tasks, workers)
+        second = serve_and_score(
+            work, root / "model", devices, parity_plan, port + 1, tasks, workers,
+            extra_env=extra_env, g3_prompts=g3_prompts,
+        )
+        if g3_prompts and primary.get("logits") and second.get("logits"):
+            report["gates"]["G3"] = accuracy.logit_parity_gate(primary["logits"], second["logits"])
         report["gates"]["G4"] = parity_gate(
             primary["rows"], second["rows"], parity_plan, copy_exact=second["metrics"]["copy_exact"]
         )
@@ -144,6 +168,8 @@ def main(argv=None):
     parser.add_argument("--devices", default="0,1")
     parser.add_argument("--plan", default="tp2")
     parser.add_argument("--parity-plan", default=None)
+    parser.add_argument("--adapter", default="auto")
+    parser.add_argument("--g3-prompts", type=int, default=0)
     parser.add_argument("--port", type=int, default=18861)
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args(argv)
@@ -155,6 +181,8 @@ def main(argv=None):
         port=args.port,
         limit=args.limit,
         parity_plan=args.parity_plan,
+        adapter=args.adapter,
+        g3_prompts=args.g3_prompts,
     )
     sys.exit(0 if report["passed"] else 2)
 
