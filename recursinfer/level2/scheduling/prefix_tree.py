@@ -7,8 +7,179 @@ block decomposition and warm-prefix residency estimates for LPM ordering,
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import struct
+import time
+
+EMA_SHORT_ALPHA = 0.9786
+EMA_LONG_ALPHA = 0.999965
+
+
+class TinyLFUSketch:
+    """4-bit 4-row Count-Min frequency sketch with periodic halving (TinyLFU).
+
+    Mirrors PR #6's ``DualEMATinyLFUEvictor`` frequency sketch so hot multi-tenant
+    prefixes survive bursty cold scans in O(1) memory and O(1) time.
+    """
+
+    def __init__(self, width: int = 4096, reset_threshold: int = 16384):
+        size = 1
+        while size < max(64, int(width)):
+            size <<= 1
+        self.mask = size - 1
+        self.reset_threshold = max(size, int(reset_threshold))
+        self.rows = [bytearray(size) for _ in range(4)]
+        self.adds = 0
+        self.resets = 0
+
+    def _indices(self, key: bytes) -> tuple[int, int, int, int]:
+        h0 = int.from_bytes(key[:4], "little") & self.mask
+        h1 = int.from_bytes(key[4:8], "little") & self.mask
+        h2 = int.from_bytes(key[8:12], "little") & self.mask
+        h3 = ((h0 * 0x9E3779B1) ^ (h1 * 0x85EBCA77) ^ h2) & self.mask
+        return h0, h1, h2, h3
+
+    def increment(self, key: bytes) -> int:
+        idxs = self._indices(key)
+        est = 15
+        for row, idx in zip(self.rows, idxs):
+            v = row[idx]
+            if v < 15:
+                v += 1
+                row[idx] = v
+            if v < est:
+                est = v
+        self.adds += 1
+        if self.adds >= self.reset_threshold:
+            self.halve()
+        return est
+
+    def estimate(self, key: bytes) -> int:
+        return min(row[idx] for row, idx in zip(self.rows, self._indices(key)))
+
+    def halve(self) -> None:
+        for row in self.rows:
+            for i in range(len(row)):
+                row[i] >>= 1
+        self.adds >>= 1
+        self.resets += 1
+
+
+class DualEMAPrefixIndex:
+    """Bounded Dual-EMA + TinyLFU two-pass residency index for warm KV prefixes.
+
+    Tracks per-chunk ``(last_ts, hits, ema_short, ema_long, protected)`` and uses
+    two-pass eviction (evict unprotected cold entries before protected hot prefixes)
+    under critical KV pressure.
+    """
+
+    def __init__(
+        self,
+        unit: int = 128,
+        ttl_s: float = 600.0,
+        max_entries: int = 32768,
+        protect_hits: int = 3,
+    ):
+        self.unit = max(16, int(unit))
+        self.ttl_s = float(ttl_s)
+        self.max_entries = max(64, int(max_entries))
+        self.protect_hits = max(1, int(protect_hits))
+        self.sketch = TinyLFUSketch()
+        # hash -> [last_ts, hits, ema_short, ema_long, protected]
+        self._warm: OrderedDict[bytes, list] = OrderedDict()
+        self.evictions = 0
+
+    def record(self, token_ids, now: float | None = None) -> int:
+        """Mark prefix chunks of ``token_ids`` warm and update Dual-EMA + TinyLFU heat."""
+        ts = time.monotonic() if now is None else float(now)
+        hashes = chunk_hashes(token_ids, unit=self.unit)
+        for h in hashes:
+            freq = self.sketch.increment(h)
+            entry = self._warm.get(h)
+            if entry is None:
+                self._warm[h] = [
+                    ts,
+                    1,
+                    1.0 - EMA_SHORT_ALPHA,
+                    1.0 - EMA_LONG_ALPHA,
+                    freq >= self.protect_hits,
+                ]
+            else:
+                dt = max(0.0, ts - entry[0])
+                decay_s = EMA_SHORT_ALPHA ** max(1.0, dt)
+                decay_l = EMA_LONG_ALPHA ** max(1.0, dt)
+                entry[0] = ts
+                entry[1] += 1
+                entry[2] = entry[2] * decay_s + (1.0 - EMA_SHORT_ALPHA)
+                entry[3] = entry[3] * decay_l + (1.0 - EMA_LONG_ALPHA)
+                if entry[1] >= self.protect_hits or freq >= self.protect_hits:
+                    entry[4] = True
+            self._warm.move_to_end(h)
+        while len(self._warm) > self.max_entries:
+            self._evict_one()
+        return len(hashes) * self.unit
+
+    def _evict_one(self) -> None:
+        """Two-pass eviction: drop oldest unprotected entry first, else oldest protected."""
+        for k, entry in self._warm.items():
+            if not entry[4]:
+                del self._warm[k]
+                self.evictions += 1
+                return
+        if self._warm:
+            self._warm.popitem(last=False)
+            self.evictions += 1
+
+    def match_info(self, token_ids, now: float | None = None) -> tuple[int, float]:
+        """Return ``(deepest_warm_tokens, combined_heat_score)`` for ``token_ids``."""
+        ts = time.monotonic() if now is None else float(now)
+        hashes = chunk_hashes(token_ids, unit=self.unit)
+        best = 0
+        best_heat = 0.0
+        for depth, h in enumerate(hashes, start=1):
+            entry = self._warm.get(h)
+            if entry is None:
+                break
+            if ts - entry[0] > self.ttl_s:
+                del self._warm[h]
+                break
+            self._warm.move_to_end(h)
+            best = depth * self.unit
+            freq_bonus = self.sketch.estimate(h) / 15.0
+            best_heat = 0.45 * entry[2] + 0.30 * entry[3] + 0.25 * freq_bonus
+        return best, round(best_heat, 6)
+
+    def match_depth(self, token_ids, now: float | None = None) -> int:
+        depth, _ = self.match_info(token_ids, now=now)
+        return depth
+
+    def evict_oldest_fraction(self, fraction: float = 0.25) -> int:
+        """Two-pass cold-first eviction under critical KV pressure."""
+        target = int(len(self._warm) * max(0.0, min(1.0, fraction)))
+        removed = 0
+        while removed < target and self._warm:
+            self._evict_one()
+            removed += 1
+        return removed
+
+    @property
+    def size(self) -> int:
+        return len(self._warm)
+
+    def stats(self) -> dict:
+        protected = sum(1 for e in self._warm.values() if e[4])
+        return {
+            "entries": len(self._warm),
+            "protected_entries": protected,
+            "evictions": self.evictions,
+            "sketch_adds": self.sketch.adds,
+            "sketch_resets": self.sketch.resets,
+        }
+
+
+# Backward-compatible alias
+PrefixTreeIndex = DualEMAPrefixIndex
 
 
 def chunk_hashes(token_ids, unit: int = 128, max_tokens: int = 32768) -> list[bytes]:
