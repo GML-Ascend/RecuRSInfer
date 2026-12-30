@@ -181,3 +181,94 @@ def dominance_report(
         frontier_count=len(front_indices),
         total_points=len(points),
     )
+
+
+ACLGRAPH_MIN_BUDGET = 4096
+
+
+def classify_chunk_regimes(
+    results: list[dict],
+    *,
+    aclgraph_min_budget: int = ACLGRAPH_MIN_BUDGET,
+    plateau_tolerance: float = 0.03,
+) -> dict:
+    """Classify chunked-prefill sweep points into ACLGraph regimes and optimal picks.
+
+    Detects:
+    * ``aclgraph_degraded``: budgets ``< aclgraph_min_budget`` dominated by a larger
+      chunk or showing both throughput drop (>=10%) and non-improving TPOT.
+    * ``throughput_plateau``: budgets within ``plateau_tolerance`` of peak ``tok_s``.
+    * ``pareto``: full 3D ``(tok_s, ttft_ms, tpot_ms)`` non-dominated frontier & knee.
+    """
+    if not results:
+        return dict(
+            pareto=dominance_report([], label_key="budget"),
+            regimes={},
+            degraded_budgets=[],
+            plateau_budgets=[],
+            throughput_optimal=None,
+            ttft_optimal=None,
+            tpot_optimal=None,
+            recommended_budget=None,
+            aclgraph_min_budget=aclgraph_min_budget,
+        )
+
+    ordered = sorted(results, key=lambda r: int(r["budget"]))
+    dom = dominance_report(ordered, label_key="budget", objectives=DEFAULT_OBJECTIVES)
+    max_tok = max(float(r["tok_s"]) for r in ordered)
+    safe_points = [r for r in ordered if int(r["budget"]) >= aclgraph_min_budget]
+    ref_safe_tok = max((float(r["tok_s"]) for r in safe_points), default=max_tok)
+    ref_safe_tpot = min((float(r["tpot_ms"]) for r in safe_points), default=min(float(r["tpot_ms"]) for r in ordered))
+
+    regimes: dict[int, str] = {}
+    degraded: list[int] = []
+    plateau: list[int] = []
+    frontier_set = set(dom["frontier"])
+
+    for r in ordered:
+        b = int(r["budget"])
+        tok = float(r["tok_s"])
+        tpot = float(r["tpot_ms"])
+        in_plateau = (max_tok > 0 and (max_tok - tok) / max_tok <= plateau_tolerance)
+        if in_plateau:
+            plateau.append(b)
+
+        is_sub_acl = b < aclgraph_min_budget
+        dominated_by_safe = any(
+            int(d) >= aclgraph_min_budget for d in dom["dominated_by"].get(b, [])
+        )
+        cliff_drop = (
+            is_sub_acl
+            and ref_safe_tok > 0
+            and (ref_safe_tok - tok) / ref_safe_tok >= 0.10
+            and tpot >= ref_safe_tpot * 0.95
+        )
+        if is_sub_acl and (dominated_by_safe or cliff_drop):
+            regimes[b] = "aclgraph_degraded"
+            degraded.append(b)
+        elif b not in frontier_set:
+            regimes[b] = "dominated"
+        elif in_plateau:
+            regimes[b] = "throughput_plateau"
+        else:
+            regimes[b] = "latency_tradeoff"
+
+    # Prefer knee among non-degraded points; fallback to global knee.
+    non_degraded = [r for r in ordered if int(r["budget"]) not in set(degraded)]
+    rec_pt = knee_point(non_degraded or ordered, objectives=DEFAULT_OBJECTIVES)
+
+    tok_opt = max(ordered, key=lambda r: float(r["tok_s"]))
+    ttft_opt = min(ordered, key=lambda r: float(r["ttft_ms"]))
+    tpot_opt = min(ordered, key=lambda r: float(r["tpot_ms"]))
+
+    return dict(
+        pareto=dom,
+        regimes=regimes,
+        degraded_budgets=degraded,
+        plateau_budgets=plateau,
+        throughput_optimal=int(tok_opt["budget"]),
+        ttft_optimal=int(ttft_opt["budget"]),
+        tpot_optimal=int(tpot_opt["budget"]),
+        recommended_budget=int(rec_pt["budget"]) if rec_pt is not None else None,
+        aclgraph_min_budget=aclgraph_min_budget,
+    )
