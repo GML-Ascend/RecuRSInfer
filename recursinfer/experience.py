@@ -170,6 +170,10 @@ LOCK_MARGIN = 1.03
 INCUMBENT = BIG_DRAIN
 
 
+EXTRA_RANKS = ("lpm",)
+TAIL_GUARD_VALUES = (0, 256, 512)
+
+
 def engine_policy(a):
     required = GRID.keys() - {
         "slots",
@@ -179,10 +183,20 @@ def engine_policy(a):
         "lookahead",
         "kv_reserve",
     }
+    allowed_keys = GRID.keys() | {"coalesce", "tail_guard"}
+    rank_domain = GRID["rank"] + EXTRA_RANKS
     check(
-        required <= a.keys() <= GRID.keys() | {"coalesce"}
+        required <= a.keys() <= allowed_keys
         and ("coalesce" not in a or a["coalesce"] is True)
-        and all(type(a[k]) is type(v[0]) and a[k] in v for k, v in GRID.items() if k in a),
+        and (
+            "tail_guard" not in a
+            or (type(a["tail_guard"]) is int and a["tail_guard"] in TAIL_GUARD_VALUES)
+        )
+        and all(
+            type(a[k]) is type(v[0]) and a[k] in (rank_domain if k == "rank" else v)
+            for k, v in GRID.items()
+            if k in a
+        ),
         "Invalid joint action",
     )
     check(a["pack"] <= a["seqs"], "Infeasible batch")

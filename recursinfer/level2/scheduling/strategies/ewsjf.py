@@ -12,7 +12,7 @@ import math
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
-from .common import env_bool, env_float, env_int, prompt_tokens, request_id
+from .common import effective_prompt_cost, env_bool, env_float, env_int, request_id
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,6 @@ class EWSJFStrategy:
         for index, request in enumerate(pending):
             rid = request_id(request)
             wait_s = max(0.0, now_s - float(seen_s.get(rid, now_s)))
-            ranked.append((-self.score(prompt_tokens(request), wait_s), index, request))
+            ranked.append((-self.score(effective_prompt_cost(request), wait_s), index, request))
         ranked.sort(key=lambda item: (item[0], item[1]))
         return [item[2] for item in ranked]
