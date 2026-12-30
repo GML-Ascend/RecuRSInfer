@@ -938,7 +938,8 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 | ③ 自包含 `dp > 1` 前缀亲和与负载有界路由引擎 | `dp_router.py` | 纯 stdlib 128-token `blake2b` 滚动哈希前缀树 + Dual-EMA 热度（`ema_short=0.9786`, `ema_long=0.999965`）；多 Rank 温主副本防溢出覆盖；可插拔策略（`round_robin`, `least_loaded`, `prefix_sticky`, `power_of_two_prefix`）与离散事件多 Rank 仿真器（Jain 公平度、不均衡比、前缀命中率与 TTFT 收益） |
 | ④ 多模型自动迁移与升级版 G0–G4 验证 | `model_registry.py`, `accuracy.py`, `migrate.py` | 可插拔 G0 适配器注册表（自动识别 `Qwen4-35B-A3B`、`GLM-5.3-Flash` 与通用 HF 权重）；G3 引擎内首 token top-k logprobs / KL / 对称 JS 散度跨计划对齐通道；G4 Newcombe-Wilson 配对差值 CI、TOST 非劣性检验与分层子任务审计 |
 | ⑤ 预注册统计决策引擎与多臂/脆弱性审计 | `stats.py`, `prereg.py`, `pool.py`, `rsi_bench.py` | 纯 stdlib 确定性 Bootstrap 百分位/BCa CI、Leave-One-Out 敏感度、精确 Wilcoxon 符号秩、Holm-Bonferroni 校正、功效与最小样本量曲线、Mann-Kendall 漂移检验；Rule A/B/C 组合穷举功效（精确复现 `drain11` 1331 元组 78.81% 功效与 5.41% 否决率）、门余量与脆弱性剖析、多臂（`train`/`cold`/`frozen`）偏差检验、`rsi_bench` 预检与报告代数守恒校验 |
-| ⑥ 10 条形式化不变量审计器 + 黄金回归数据集 | `audit.py`, `data/golden_l1_dist.json` | 覆盖计划拓扑闭合（INV-1）、显存/PLE 守恒（INV-2）、默认配置逐位一致（INV-3）、8 门代数（INV-4）、批聚合与零泄漏（INV-5）、零抢占与 TPOT 安全（INV-6）、Rule C 代数（INV-7）、G0–G4 单调性（INV-8）、Pareto 非支配与直方图守恒（INV-9）、DP 路由守恒（INV-10）；内置基于 18 轮真实 Qwen4-35B-A3B 真机报告蒸馏的黄金回归基线 |
+| ⑥ 10 条形式化不变量审计器 + 黄金回归数据集 | `audit.py`, `data/golden_l1_dist.json` | 覆盖计划拓扑闭合（INV-1）、显存/PLE 守恒（INV-2）、默认配置逐位一致（INV-3）、8 门代数（INV-4）、批聚合与零泄漏（INV-5）、零抢占与 TPOT 安全（INV-6）、Rule C 代数（INV-7）、G0–G4 单调性（INV-8）、Pareto 非支配与直方图守恒（INV-9）、DP 路由守恒（INV-10）；内置基于 18 轮历史 + 2026-12-30 新鲜真机报告蒸馏的黄金回归基线 |
+| ⑦ 统一 CLI 与多卡 PD 分离分析建模 | `cli.py`, `pd_model.py` | 统一命令行入口（`plan` / `dp-sim` / `audit-golden` / `audit-dir` / `prereg`）；多卡 Prefill–Decode 分离解析建模（KV 跨卡传输成本、阶段最优配比搜索与共置对照） |
 
 ### 11.1 常用 v2 命令行示例
 
@@ -946,6 +947,12 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 # 全量单测与模块边界审计（含 10 条形式化不变量 + AST 零跨模块依赖检查）
 python -m unittest discover -s tests -q
 python tools/scope.py --check
+
+# 统一 CLI：并行方案规划、DP 前缀路由仿真、黄金回归审计与真机目录审计
+python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 2
+python -m recursinfer.level1.distributed.cli dp-sim --dp 2 --policy prefix_sticky
+python -m recursinfer.level1.distributed.cli audit-golden
+python -m recursinfer.level1.distributed.cli audit-dir --dir runs/l1-dist-v2 --out runs/l1-dist-v2/silicon_audit.json
 
 # 升级版 chunk_sweep（含 8192 Pareto 预设与 ACLGraph 区间分类）
 python -m recursinfer.level1.distributed.chunk_sweep --model <model> --out runs/chunk-v2 --plan dp2-ep2 --preset pareto
@@ -956,3 +963,50 @@ python -m recursinfer.level1.distributed.migrate --model <hf_model_dir> --work r
 # 升级版 pool（含 Bootstrap BCa、LOO、Rule C 与门脆弱性审计）
 python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --json runs/pool-ext.json
 ```
+
+### 11.2 2026-12-30 昇腾 910C/A3 `Qwen4-35B-A3B` 全链路真机实测（v2 验收）
+
+在 HiDevLab `Qwen4L1Dist`（昇腾 910C/A3 单卡双 Die，CANN 9.3.0 weekly + vLLM 0.35.0 + vllm-ascend 0.35.0rc1，隔离目录 `/workspace/RecuRSInfer-l1dist-v2` 与 `/workspace/runs/l1-dist-v2/`）上完整跑通 4 项真机实测 + 真机目录 10 项形式化不变量审计，全部 18 个产物经 MD5 校验拉回后即刻关停容器（运行中实例 = 0）：
+
+1. **`chunk_sweep` v2（`dp2-ep2`，5 档 `12288 / 8192 / 4096 / 2048 / 1024`，4 批 × 16 条 + 1 批预热，RC=0）**：
+
+| chunk | tok/s | goodput req/s | TTFT p95 ms | TPOT p95 ms | 纯解码步中位 ms | 卡顿次数（最大连击） | 卡顿占比 | 正确 | 自动区间分类 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 12288 | 99.73 | 12.466 | 1166.7 | 73.2 | 28.3 | 59 (1) | 55.0% | 64/64 | `throughput_plateau` |
+| **8192** | **100.88** | **12.610** | **1135.6** | **74.3** | **28.4** | **58 (1)** | **55.3%** | **64/64** | **`throughput_plateau`（推荐拐点）** |
+| 4096 | 99.66 | 12.458 | 1142.1 | 75.5 | 28.7 | 58 (1) | 55.3% | 64/64 | `dominated` |
+| 2048 | 86.72 | 10.840 | 1310.2 | 91.3 | 28.3 | 116 (2) | 73.4% | 64/64 | `aclgraph_degraded` |
+| 1024 | 68.53 | 8.432 | 1809.7 | 161.9 | 28.8 | 162 (4) | 82.4% | 63/64 | `aclgraph_degraded` |
+
+- 实测精确验证 `<4096` ACLGraph 退化悬崖：纯解码步中位全程稳定在 `28.3–28.8 ms`，但 `2048`/`1024` 卡顿次数倍增至 `116`/`162`、卡顿占比升至 `73.4%`/`82.4%`，吞吐分别跌落 `−14.0%` 与 `−32.1%`；新版 `pareto` 模块自动识别 Pareto 前沿 `[8192, 12288]`（2D 超体积 `0.9996`）、退化区 `[1024, 2048]` 并推荐拐点 **`8192`**。
+
+2. **`bench` v2 多方案真机对照 + `comm_model` 校准（`MAX_NUM_BATCHED_TOKENS=8192`，4 批 × 16 条 + 1 批预热，seed `20261230`，RC=0）**：
+
+| 计划 | tok/s | 相对 `tp2` | 波次 CV | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 一致性 / Pareto |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tp2` | 79.36 | +0.00% | 1.91% | 9.920 | 1425.0 | 52.5 | 64/64 | 基线（前沿，TPOT 最优） |
+| **`dp2-ep2`** | **94.58** | **+19.18%** | **2.39%** | **11.638** | **1174.1** | **75.1** | **63/64** | **前沿，配对非劣（Δacc −1.56pp, McNemar p=1.00），`improved=True`** |
+| `tp2-ep` | 63.85 | −19.54% | 2.26% | 7.981 | 1823.6 | 63.9 | 64/64 | 逐 token 一致，被 `tp2` 支配 |
+
+- `comm_model` 零调参校准实测 **Spearman 秩相关 `1.000`**、**MAPE `8.61%`**（`tp2` 预测误差仅 `−0.90%`）；经本次真机数据拟合的新预设 `ASCEND_910C_QWEN4_CALIBRATED` 在 `bench-v2` 上 MAPE 降至 **`3.13%`**、在历史留出集 `sweep-q4-05` 上 MAPE 为 **`5.09%`**（双集 Spearman 均为 `1.000`）。
+
+3. **`migrate` v2 G0–G4 自动迁移实测（`--plan tp2 --parity-plan dp2-ep2 --adapter auto --g3-prompts 8 --limit 64`，诚实披露 RC=2）**：
+   - `G0` **PASS**（可插拔 `model_registry` 自动命中 `qwen4` 适配器，校验 `Qwen4ExpForConditionalGeneration` / 33 shards）；
+   - `G1` **PASS**（`/v1/models` 就绪且 `allow_logprobs=true`）；
+   - `G2` **FAIL（诚实披露）**：`tp2` 在 64 题数字复制子集上 `copy_exact=63/64=0.9844` 未达 `1.0` 严格门槛（同机 `dp2-ep2` 达 `64/64=1.0`），报告依闸门单调性诚实判 `passed=false`；
+   - `G3` **引擎内 `in_engine_logprobs` 首次真机打通（诚实披露 FAIL）**：对比 `tp2` 与 `dp2-ep2` 首 token top-k logprobs（8 条 prompt），实测 **`top1_rate = 1.000`**（100% 首 token 相同）、**`mean_js = 0.0380`**，但因 BF16 TP All-Reduce 与 EP All-to-All 归约序差异致尾部分布漂移（`mean_kl = 0.1655`, `max_delta = 0.5105`），在默认严格阈值（`mean_kl ≤ 0.05`）下诚实判 `passed=false`；
+   - `G4` **PASS**：`dp2-ep2` 对比 `tp2` 63/64 逐 token 完全相同，`Δacc = +1.56pp`，Newcombe-Wilson 95% CI `[-4.24, +8.33]pp`，McNemar `p = 1.000`，TOST 非劣检验 **`z = 2.298, p = 0.0108 < 0.05`** 通过。
+
+4. **`rsi_bench` v2 真机实测（`tp2`，`KV_BLOCKS=56 MAX_NUM_BATCHED_TOKENS=8192 RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1`，`ep28 / r12 / tb8`，RC=0，`passed=True`）**：
+
+| 策略臂 | 吞吐 tok/s | 相对原生 | goodput req/s | TTFT ms | 最差 TPOT ms | 平均时延 ms | 正确 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `native` | 154.96 | +0.00% | 3.815 | 3634.1 | 85.1 | 3381.4 | 192/192 |
+| `frozen` | 126.89 | −18.11% | 3.199 | 4637.7 | 88.9 | 3764.2 | 192/192 |
+| `cold` | 166.24 | +7.28% | 4.092 | 3163.5 | 32.9 | 2828.6 | 192/192 |
+| **`train`** | **166.36** | **+7.36%** | **4.095** | **3158.3** | **32.8** | **2825.5** | **192/192** |
+
+- **8/8 项 KPI 闸门全过**（`tok_gain`, `goodput`, `mean_ms`, `ttft_ms`, `worst_tpot_ms`, `correct`, `no_preemption`, `adoption`），最差 TPOT 下降 `−61.5%`，RSI 自动锁定 `Policy(seqs=16, budget=8192)` 与 `chunk_sweep` v2 拐点结论完全吻合。
+
+5. **真机目录形式化不变量审计（`cli.py audit-dir --dir /workspace/runs/l1-dist-v2`，RC=0）**：
+   - **`10 / 10` 项形式化不变量（`INV-1`–`INV-10`）在新鲜真机产物上全部 PASS**，相关证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2` 节点）并纳入 `tests/test_l1_dist_audit.py` 离线回归。
