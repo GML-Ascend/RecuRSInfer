@@ -50,22 +50,30 @@ class EplbController:
             reason = "no_candidate"
         elif candidate.is_keep_current:
             reason = "keep_current_is_best"
-        elif current_imbalance <= self.config.imbalance_threshold:
-            reason = "current_imbalance_below_threshold"
-        elif candidate.evaluation.gross_gain_us <= self.config.prediction_margin_us:
-            reason = "predicted_gross_gain_below_margin"
-        elif candidate.evaluation.net_gain_us < max(self.config.min_net_gain_us, self.config.prediction_margin_us):
-            reason = "predicted_net_gain_not_positive"
-        elif candidate.evaluation.before.critical_path_us <= candidate.evaluation.after.critical_path_us:
-            reason = "candidate_critical_path_not_faster"
-        elif (
-            self.config.max_break_even_steps > 0
-            and candidate.evaluation.before.critical_path_us > candidate.evaluation.after.critical_path_us
-            and candidate.evaluation.after.migration_us
-            / (candidate.evaluation.before.critical_path_us - candidate.evaluation.after.critical_path_us)
-            > self.config.max_break_even_steps
-        ):
-            reason = "break_even_exceeds_limit"
+        else:
+            historical_gain = self._historical_net_gain(candidate)
+            if historical_gain is not None and historical_gain <= 0:
+                reason = "historical_candidate_was_negative"
+        if reason == "accepted":
+            # The remaining gates are evaluated only when history did not
+            # reject the candidate.  Keeping them in one branch avoids a
+            # second full ExperienceStore read on every decision.
+            if current_imbalance <= self.config.imbalance_threshold:
+                reason = "current_imbalance_below_threshold"
+            elif candidate.evaluation.gross_gain_us <= self.config.prediction_margin_us:
+                reason = "predicted_gross_gain_below_margin"
+            elif candidate.evaluation.net_gain_us < max(self.config.min_net_gain_us, self.config.prediction_margin_us):
+                reason = "predicted_net_gain_not_positive"
+            elif candidate.evaluation.before.critical_path_us <= candidate.evaluation.after.critical_path_us:
+                reason = "candidate_critical_path_not_faster"
+            elif (
+                self.config.max_break_even_steps > 0
+                and candidate.evaluation.before.critical_path_us > candidate.evaluation.after.critical_path_us
+                and candidate.evaluation.after.migration_us
+                / (candidate.evaluation.before.critical_path_us - candidate.evaluation.after.critical_path_us)
+                > self.config.max_break_even_steps
+            ):
+                reason = "break_even_exceeds_limit"
         if reason != "accepted":
             self.last_decision_reason = reason
             if self.experience and candidate is not None:
@@ -83,6 +91,21 @@ class EplbController:
             self.experience.append({"event": "decision", "accepted": True, "workload_key": self.workload_key, "current": self.placement.to_snapshot(),
                                     "candidate": candidate.placement.to_snapshot(), "predicted_net_gain_us": candidate.evaluation.net_gain_us})
         return candidate
+
+    def _historical_net_gain(self, candidate: Candidate) -> float | None:
+        """Return the most recent measured gain for the same workload/layout."""
+        if self.experience is None:
+            return None
+        target = candidate.placement.to_snapshot()
+        for record in reversed(self.experience.read()):
+            if (
+                record.get("event") == "outcome"
+                and record.get("workload_key") == self.workload_key
+                and record.get("candidate") == target
+                and "actual_net_gain_us" in record
+            ):
+                return float(record["actual_net_gain_us"])
+        return None
     def apply_candidate(self, candidate: Candidate | None = None, *, safe_point: bool = False) -> MigrationResult | None:
         candidate = candidate or self.last_candidate
         if candidate is None: return None

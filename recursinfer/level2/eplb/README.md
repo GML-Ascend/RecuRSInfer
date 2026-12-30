@@ -14,6 +14,8 @@ vLLM-Ascend 的调用链在当前参考源码中是 `AscendEPLBController`、`As
 
 **第二阶段报告**　[硬件时延与净收益优化报告](REPORT_PHASE2.md)
 
+**第三阶段报告**　[真实 Grouped MatMul、候选布局和硬件反馈工程报告](REPORT_PHASE3.md)
+
 `update_mapping` 单独修改字典或 JSON 不被视为在线迁移成功。当前 vLLM-Ascend 版本若没有项目补丁提供的 `apply_expert_placement` hook，`ascend_mapping_callback` 会明确报错。此时只能使用静态 placement snapshot 重启验证，不能把静态重载标记为在线交换。
 
 ## 文件
@@ -26,6 +28,7 @@ vLLM-Ascend 的调用链在当前参考源码中是 `AscendEPLBController`、`As
 - `controller.py` 串联采集、决策、迁移、回退和 JSONL 经验记录。
 - `migration.py` 区分真实在线 callback、内存测试后端和静态重载后端。
 - `profiler.py` 优先使用 `torch.npu.Event`，缺少 NPU 时明确标记为 host timing。
+- `grouped.py` 提供基于 Ascend `npu_grouped_matmul` 的独立层专家执行路径，`phase3_summary.py` 将真机 JSON 展平为可复核 CSV。
 
 ## Qwen4 配置
 
