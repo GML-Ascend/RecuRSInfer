@@ -135,3 +135,18 @@ Verified on Ascend 910C (`Qwen4-35B-A3B` BF16, 1 Die = Phy-ID 9, `vllm-ascend#4`
 - **2.5K Multi-Turn Agent (192 req)**: `44.25 -> 92.28 tok/s` (**`2.09x`**, 2-Die eq **`184.56 tok/s`**), `191/192` correct & achieved, `72.97%` cache hit, `TPOT P50 110.4 ms`, `0` preemptions.
 - **Sub-1K Short (192 req)**: `61.56 -> 122.11 tok/s` (**`1.98x`**, 2-Die eq **`244.22 tok/s`**, surpassing `TP=2` non-LES ACLGraph `242.56 tok/s`), `191/192` correct & achieved, `TPOT P50 73.1 ms`, `0` preemptions.
 - **Big-Batch `c=48` (96 req)**: `139.05 -> 154.31 tok/s` (**`+11.0%`**, 2-Die eq **`308.62 tok/s`**), `96/96` OK.
+
+
+### 2-Die `DP=2 x TP=1 LES + Breakable ACLGraph` Closed-Loop `KVRSILoop` (2026-12-30, NPU 3 Dies 6,7)
+
+Live multi-round `KVExperienceBank` RBF-UCB optimization over `dp_route_slack` on 2 independent Single-Die `TP=1 LES (slots=128) + Breakable FULL_DECODE_ONLY ACLGraph (bs <= 16)` replicas (`Qwen4-35B-A3B` BF16, `chunk_budget=8192`):
+
+| Workload | Arm | Throughput (`tok/s`) | Goodput (`req/s`) | TTFT P95 (`ms`) | TPOT P50 (`ms`) | Cache Hit | Preempt | S-Score | Adopted |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Shuffled 9-Session Agent (`216 req, c=32`) | Round-Robin baseline (`slack=0.0`) | `103.50` | `2.695` | `4,317.4` | `240.0` | `87.59%` | `0` | `1.0000` | — |
+| Shuffled 9-Session Agent (`216 req, c=32`) | **RSI R1 Sticky `L2-KV` (`slack=1.0`)** | **`345.25` (`3.34x`)** | **`10.739`** | **`1,392.1` (`-67.8%`)** | **`48.1` (`-79.9%`)** | **`95.55%`** | **`0`** | **`3.6459`** | **Yes** |
+| Shuffled 9-Session Agent (`216 req, c=32`) | RSI R2 Sticky `L2-KV` (`slack=2.5`) | `304.63` | `9.52` | `1,511.4` | `48.4` | `95.55%` | `0` | `3.2244` | No |
+| Shuffled 15-Tenant Big-Batch (`180 req, c=96`) | Round-Robin baseline (`slack=0.0`) | `196.99` | `4.275` | `8,660.8` | `309.4` | `45.35%` | `0` | `1.0000` | — |
+| Shuffled 15-Tenant Big-Batch (`180 req, c=96`) | **Adopted Sticky `L2-KV` (`slack=1.0`)** | **`223.43` (`+13.4%`)** | **`5.818` (`+36.1%`)** | **`6,690.3` (`-22.8%`)** | **`265.6` (`-14.2%`)** | **`54.42%`** | **`0`** | **`1.2424`** | **Pass** |
+
+**Superlinear `KV Prefix Reuse x ACLGraph` Synergy**: Under `FULL_DECODE_ONLY` ACLGraph (`bs <= 16` capture cap on `slots=128`), Sticky `PrefixDPIndex (slack=1.0)` lifts prefix hits (`87.59% -> 95.55%`) and keeps both Dies balanced (`[112, 104]`), eliminating eager mixed-batch graph breaks and unlocking a **`3.34x` throughput / `5.0x` TPOT** jump over Round-Robin (and **`4.27x`** over Eager `DP=2 x TP=1 LES` `80.86 tok/s`).
