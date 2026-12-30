@@ -8,7 +8,8 @@ from ...level1.kv.layout import blocks
 from ...replay import digest
 from ..kv.capacity import peak_blocks
 from ..kv.forecast import remaining
-from .admission import optimize
+from .admission import _cached_for, _pending_uncached_tokens, _projected_peak, optimize
+from .prefix_tree import cluster_by_prefix_affinity
 
 WINDOW = 80
 TIMINGS = 31
@@ -36,7 +37,21 @@ PROMOTE_TIERS = {1: (500, 1500), 2: (275, 500, 1500)}
 
 def queue_order(s, rank):
     ids = list(range(len(s["pending"])))
-    if rank != "fifo":
+    if rank == "lpm":
+        cached = s.get("cached_tokens")
+        heats = s.get("prefix_heats")
+        ids.sort(
+            key=lambda j: (
+                -_cached_for(cached, j),
+                -(float(heats[j]) if heats and j < len(heats) else 0.0),
+                _pending_uncached_tokens(s["pending"][j], _cached_for(cached, j)),
+                -s["ages"][j],
+            )
+        )
+        prefix_groups = s.get("prefix_groups")
+        if prefix_groups:
+            ids = cluster_by_prefix_affinity(ids, prefix_groups, live_count=len(s.get("live", ())))
+    elif rank != "fifo":
         sign = 1 if rank == "short" else -1
         ids.sort(key=lambda j: (sign * s["pending"][j][3], -s["ages"][j]))
     return ids
@@ -278,10 +293,24 @@ class Feedback:
         """How many further prompts the free KV blocks can hold, at the peak-growth model.
 
         ``reserve`` blocks (the action's ``kv_reserve``) are held back as extra headroom
-        before the remaining blocks are divided into prompt slots.
+        before the remaining blocks are divided into prompt slots. Accounts for shared
+        prefix deduplication and cached prefix tokens when provided by L2-KV.
         """
         sizes = tuple(s["sizes"])
+        n = len(s["live"])
         active = [(r[0], out["predictions"][j]["p90"]) for j, r in enumerate(s["live"])]
-        occupied = peak_blocks(active, sizes)
-        per = max(1, blocks(sizes, max(1, s["pending"][out["order"][0]][0])))
+        prefix_groups = s.get("prefix_groups")
+        cow_guard = int(s.get("cow_guard", 0))
+        if prefix_groups is not None or cow_guard > 0:
+            occupied = _projected_peak(active, sizes, list(range(n)), prefix_groups, cow_guard)
+        else:
+            occupied = peak_blocks(active, sizes)
+        first_idx = out["order"][0]
+        first_tokens = max(1, s["pending"][first_idx][0])
+        cached_first = _cached_for(s.get("cached_tokens"), first_idx)
+        if cached_first > 0:
+            saved_blocks = blocks(sizes, min(cached_first, max(0, first_tokens - 1)))
+            per = max(1, blocks(sizes, first_tokens) - saved_blocks)
+        else:
+            per = max(1, blocks(sizes, first_tokens))
         return max(0, s["cap"] - s["guard"] - reserve - occupied) // per
