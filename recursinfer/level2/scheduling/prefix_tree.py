@@ -251,3 +251,76 @@ def decompose_shared_prefix_groups(
     for top_child in root[0].values():
         walk(top_child, 0)
     return groups
+
+
+def detect_shared_junctions(
+    token_sequences,
+    unit: int = 128,
+    min_junction: int = 512,
+    max_tokens: int = 32768,
+) -> dict[int, int]:
+    """Identify the deepest shared sub-block/block fork junction per request index.
+
+    Aligns with PR #6's ``detect_fork_boundary`` / ``ShortPrefixGate`` by finding
+    each request's deepest shared prefix boundary >= ``min_junction`` across the
+    active + pending batch.
+    """
+    groups = decompose_shared_prefix_groups(token_sequences, unit=unit, max_tokens=max_tokens)
+    cum_depth: dict[int, int] = {}
+    for delta, members in groups:
+        for m in members:
+            cum_depth[m] = cum_depth.get(m, 0) + delta
+    return {m: d for m, d in cum_depth.items() if d >= min_junction}
+
+
+def cluster_by_prefix_affinity(
+    order: list[int],
+    prefix_groups,
+    live_count: int = 0,
+    pinned_prefix_count: int = 0,
+) -> list[int]:
+    """Group non-pinned pending indices that share a warm prefix into contiguous waves.
+
+    Preserves ``order[:pinned_prefix_count]`` verbatim (e.g. urgent TTFT ``due``
+    requests), and clusters remaining pending requests sharing the deepest common
+    prefix together while keeping the first-seen order of each cluster intact.
+    """
+    if not order or not prefix_groups or pinned_prefix_count >= len(order):
+        return list(order)
+    pinned = list(order[:pinned_prefix_count])
+    rest = list(order[pinned_prefix_count:])
+
+    # Assign each pending index to its deepest (most specific) shared cluster.
+    pending_cluster: dict[int, tuple[int, int]] = {}
+    for g_id, (delta, members) in enumerate(prefix_groups):
+        p_members = [m - live_count for m in members if m >= live_count]
+        if len(p_members) < 2:
+            continue
+        for p in p_members:
+            prev = pending_cluster.get(p)
+            # Prefer smaller member set (deeper branch in trie), then larger delta
+            score = (-len(p_members), delta)
+            if prev is None or score > prev[0]:
+                pending_cluster[p] = (score, g_id)
+
+    if not pending_cluster:
+        return list(order)
+
+    emitted: set[int] = set()
+    clustered: list[int] = []
+    for idx in rest:
+        if idx in emitted:
+            continue
+        info = pending_cluster.get(idx)
+        if info is None:
+            clustered.append(idx)
+            emitted.add(idx)
+            continue
+        target_gid = info[1]
+        for peer in rest:
+            if peer not in emitted:
+                p_info = pending_cluster.get(peer)
+                if p_info is not None and p_info[1] == target_gid:
+                    clustered.append(peer)
+                    emitted.add(peer)
+    return pinned + clustered
