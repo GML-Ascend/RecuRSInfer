@@ -15,8 +15,12 @@ Audits both live Ascend 910C silicon ``engine.jsonl`` logs and offline replays:
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from pathlib import Path
+import random
+import statistics
 
 from .limits import ACLGRAPH_MIN_BUDGET, scheduling_limits
 
@@ -166,3 +170,99 @@ def audit_engine_jsonl(
         bridge_enabled=bridge_enabled,
         aclgraph_floor=aclgraph_floor,
     )
+
+
+def _sign_test_two_sided(wins: int, total: int) -> float:
+    if total <= 0:
+        return 1.0
+    k = min(wins, total - wins)
+    tail = sum(math.comb(total, i) for i in range(k + 1)) / (2 ** total)
+    return min(1.0, 2.0 * tail)
+
+
+def _bootstrap_ci_95(
+    values: list[float],
+    seed: int = 20261229,
+    n_boot: int = 2000,
+) -> tuple[float, float]:
+    if not values:
+        return (0.0, 0.0)
+    rng = random.Random(seed)
+    n = len(values)
+    means = []
+    for _ in range(n_boot):
+        means.append(sum(values[rng.randrange(n)] for _ in range(n)) / n)
+    means.sort()
+    return (round(means[int(0.025 * n_boot)], 4), round(means[int(0.975 * n_boot)], 4))
+
+
+def _wilcoxon_signed_rank(diffs: list[float]) -> dict:
+    """Compute Wilcoxon W+, W-, and normal-approximation z-score on non-zero paired diffs."""
+    nz = [(abs(d), 1 if d > 0 else -1) for d in diffs if abs(d) > 1e-12]
+    n = len(nz)
+    if n == 0:
+        return {"n_nonzero": 0, "w_plus": 0.0, "w_minus": 0.0, "z_score": 0.0}
+    nz.sort(key=lambda x: x[0])
+    # Assign average ranks for ties
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and abs(nz[j + 1][0] - nz[i][0]) <= 1e-12:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j + 1)
+        for k in range(i, j + 1):
+            ranks[k] = avg_rank
+        i = j + 1
+    w_plus = sum(r for r, (_, s) in zip(ranks, nz) if s > 0)
+    w_minus = sum(r for r, (_, s) in zip(ranks, nz) if s < 0)
+    mean_w = n * (n + 1) / 4.0
+    std_w = math.sqrt(n * (n + 1) * (2 * n + 1) / 24.0)
+    z = (w_plus - mean_w) / std_w if std_w > 0 else 0.0
+    return {
+        "n_nonzero": n,
+        "w_plus": round(w_plus, 2),
+        "w_minus": round(w_minus, 2),
+        "z_score": round(z, 4),
+    }
+
+
+def compare_ab_waves(
+    baseline_values: list[float],
+    candidate_values: list[float],
+    higher_is_better: bool = True,
+    seed: int = 20261229,
+) -> dict:
+    """Paired statistical A/B audit with Bootstrap 95% CI, sign test, Wilcoxon, & Cohen's d."""
+    if len(baseline_values) != len(candidate_values) or not baseline_values:
+        raise ValueError("baseline_values and candidate_values must be non-empty and equal length")
+    n = len(baseline_values)
+    pct_deltas = []
+    raw_diffs = []
+    wins = 0
+    for b, c in zip(baseline_values, candidate_values):
+        diff = (c - b) if higher_is_better else (b - c)
+        raw_diffs.append(diff)
+        pct = (diff / max(1e-9, abs(b))) * 100.0
+        pct_deltas.append(pct)
+        if diff > 0:
+            wins += 1
+
+    mean_pct = statistics.mean(pct_deltas)
+    sd_pct = statistics.stdev(pct_deltas) if n > 1 else 0.0
+    mean_raw = statistics.mean(raw_diffs)
+    sd_raw = statistics.stdev(raw_diffs) if n > 1 else 0.0
+    cohen_d = (mean_raw / sd_raw) if sd_raw > 1e-12 else 0.0
+    payload = json.dumps({"b": baseline_values, "c": candidate_values}, sort_keys=True).encode("utf8")
+    return {
+        "n_pairs": n,
+        "wins": wins,
+        "win_rate": round(wins / n, 4),
+        "mean_gain_pct": round(mean_pct, 4),
+        "sd_gain_pct": round(sd_pct, 4),
+        "ci95_pct": _bootstrap_ci_95(pct_deltas, seed=seed),
+        "sign_test_p": round(_sign_test_two_sided(wins, n), 10),
+        "wilcoxon": _wilcoxon_signed_rank(raw_diffs),
+        "cohen_d": round(cohen_d, 4),
+        "provenance_sha256": hashlib.sha256(payload).hexdigest(),
+    }
