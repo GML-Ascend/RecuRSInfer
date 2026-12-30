@@ -161,3 +161,201 @@ def check_inv5_batch_conservation_no_leak(report: dict, rel_tol: float = 1e-3) -
         passed=all(checks.values()) if checks else True,
         detail=dict(checks=checks, checked_fields=len(checks)),
     )
+
+
+def check_inv6_zero_preemption_tpot_safety(reports: dict[str, dict]) -> InvariantResult:
+    """INV-6: Every passing RSI run enforces 0 preemptions, worst TPOT <= 700 ms, correct non-regression."""
+    violations = []
+    passing_checked = 0
+    for name, rep in reports.items():
+        v = rsi_bench.gates(rep)
+        if not v["passed"]:
+            continue
+        passing_checked += 1
+        nat = rep["results"]["native"]
+        trn = rep["results"]["train"]
+        if int(trn.get("preemptions") or 0) != 0:
+            violations.append(f"{name}: preemptions={trn.get('preemptions')}")
+        if float(trn["worst_tpot_ms"]) > rsi_bench.TPOT_CEILING:
+            violations.append(f"{name}: worst_tpot_ms={trn['worst_tpot_ms']} > {rsi_bench.TPOT_CEILING}")
+        if int(trn["correct"]) < int(nat["correct"]):
+            violations.append(f"{name}: correct {trn['correct']} < native {nat['correct']}")
+    return InvariantResult(
+        invariant_id="INV-6",
+        name="zero_preemption_tpot_safety",
+        passed=len(violations) == 0,
+        detail=dict(passing_checked=passing_checked, total_reports=len(reports), violations=violations),
+    )
+
+
+def check_inv7_rule_c_prereg_soundness(pool_result: dict, floor: float = 0.05) -> InvariantResult:
+    """INV-7: Multi-run Rule C verdict and CI bounds satisfy exact pre-registration algebra."""
+    errors = []
+    runs = pool_result.get("runs") or []
+    rs = pool_result.get("run_stats") or {}
+    if not runs:
+        errors.append("empty run pool")
+    else:
+        re_prereg = prereg.evaluate_prereg_rules(runs, floor=floor)
+        stored_prereg = pool_result.get("prereg")
+        if stored_prereg is not None and stored_prereg.get("rule_c") != re_prereg["rule_c"]:
+            errors.append(f"stored rule_c={stored_prereg.get('rule_c')} != recomputed {re_prereg['rule_c']}")
+        if rs.get("lo") is not None and rs.get("hi") is not None:
+            if not (rs["lo"] <= rs["mean"] <= rs["hi"]):
+                errors.append(f"invalid CI ordering: lo={rs['lo']}, mean={rs['mean']}, hi={rs['hi']}")
+        if pool_result.get("passed") != sum(1 for r in runs if r["passed"]):
+            errors.append("passed count mismatch")
+        if pool_result.get("total") != len(runs):
+            errors.append("total count mismatch")
+    return InvariantResult(
+        invariant_id="INV-7",
+        name="rule_c_prereg_soundness",
+        passed=len(errors) == 0,
+        detail=dict(n=len(runs), errors=errors),
+    )
+
+
+def check_inv8_migration_gate_monotonicity(migrate_report: dict) -> InvariantResult:
+    """INV-8: G0-G4 migration passed flag equals conjunction of all executed gates and G2/G4 math."""
+    errors = []
+    gates_map = migrate_report.get("gates") or {}
+    executed = {k: g["passed"] for k, g in gates_map.items() if g.get("passed") is not None}
+    expected_passed = all(executed.values()) if executed else False
+    if bool(migrate_report.get("passed")) != expected_passed:
+        errors.append(f"report.passed={migrate_report.get('passed')} != all(executed)={expected_passed}")
+    g2 = gates_map.get("G2") or {}
+    if g2.get("copy_exact") is not None:
+        ce_ok = float(g2["copy_exact"]) >= accuracy.EXACT_FLOOR
+        if (g2.get("checks") or {}).get("copy_exact") is not None and bool(g2["checks"]["copy_exact"]) != ce_ok:
+            errors.append("G2 copy_exact check disagrees with EXACT_FLOOR")
+    g4 = gates_map.get("G4")
+    if isinstance(g4, dict) and g4.get("passed") is not None:
+        exp_g4 = bool(g4.get("identical") or g4.get("non_inferior"))
+        if bool(g4["passed"]) != exp_g4:
+            errors.append("G4 passed disagrees with identical or non_inferior")
+    return InvariantResult(
+        invariant_id="INV-8",
+        name="migration_gate_monotonicity",
+        passed=len(errors) == 0,
+        detail=dict(executed_gates=executed, errors=errors),
+    )
+
+
+def check_inv9_pareto_aclgraph_consistency(chunk_report: dict) -> InvariantResult:
+    """INV-9: Chunk-sweep Pareto frontier is strictly non-dominated and gap histograms conserve steps."""
+    errors = []
+    results = chunk_report.get("results") or []
+    analysis = chunk_report.get("analysis") or (pareto.classify_chunk_regimes(results) if results else None)
+    if results and analysis:
+        front_labels = set(analysis["pareto"]["frontier"])
+        by_b = {int(r["budget"]): r for r in results}
+        for fb in front_labels:
+            pt = by_b.get(int(fb))
+            if pt is None:
+                errors.append(f"frontier budget {fb} missing from results")
+                continue
+            for ob, other in by_b.items():
+                if ob != int(fb) and pareto.dominates(other, pt):
+                    errors.append(f"frontier budget {fb} is dominated by {ob}")
+        for r in results:
+            gaps = r.get("gaps") or {}
+            hist = gaps.get("gap_histogram")
+            if isinstance(hist, dict):
+                total_steps = int(gaps.get("pure_steps", 0)) + int(gaps.get("stall_count", 0))
+                if sum(hist.values()) != total_steps:
+                    errors.append(f"budget {r['budget']} histogram sum {sum(hist.values())} != {total_steps}")
+    return InvariantResult(
+        invariant_id="INV-9",
+        name="pareto_aclgraph_consistency",
+        passed=len(errors) == 0,
+        detail=dict(points=len(results), errors=errors),
+    )
+
+
+def check_inv10_dp_routing_conservation(sim_result: dict) -> InvariantResult:
+    """INV-10: DP routing preserves request count, valid rank bounds, saved-token bounds, and fairness."""
+    errors = []
+    dp_size = int(sim_result.get("dp_size", 0))
+    total_reqs = int(sim_result.get("requests", 0))
+    rank_counts = sim_result.get("rank_counts") or []
+    if len(rank_counts) != dp_size:
+        errors.append(f"len(rank_counts)={len(rank_counts)} != dp_size={dp_size}")
+    if sum(rank_counts) != total_reqs:
+        errors.append(f"sum(rank_counts)={sum(rank_counts)} != requests={total_reqs}")
+    for d in sim_result.get("decisions") or []:
+        r = int(d["rank"])
+        if not (0 <= r < dp_size):
+            errors.append(f"decision {d.get('req_id')} rank {r} out of [0, {dp_size})")
+            break
+    if int(sim_result.get("total_saved_tokens", 0)) > int(sim_result.get("total_prompt_tokens", 0)):
+        errors.append("total_saved_tokens exceeds total_prompt_tokens")
+    jf = float(sim_result.get("jains_fairness", 0.0))
+    if not (0.0 < jf <= 1.0 + 1e-9):
+        errors.append(f"jains_fairness={jf} outside (0, 1]")
+    return InvariantResult(
+        invariant_id="INV-10",
+        name="dp_routing_conservation",
+        passed=len(errors) == 0,
+        detail=dict(dp_size=dp_size, requests=total_reqs, jains_fairness=jf, errors=errors),
+    )
+
+
+def run_full_audit(
+    *,
+    plan_obj: ParallelPlan | ExtendedParallelPlan,
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    rsi_reports: dict[str, dict],
+    pool_result: dict,
+    migrate_report: dict,
+    chunk_report: dict,
+    dp_sim_result: dict,
+    dp_shared_memory: bool = False,
+    les_slots: int = 0,
+) -> dict:
+    """Execute all 10 formal L1-DIST invariants and return a consolidated audit verdict."""
+    # Check INV-4 & INV-5 across all supplied RSI reports.
+    inv4_all = [check_inv4_rsi_eight_gate_algebra(rep) for rep in rsi_reports.values()]
+    inv5_all = [check_inv5_batch_conservation_no_leak(rep) for rep in rsi_reports.values()]
+    inv4 = InvariantResult(
+        invariant_id="INV-4",
+        name="rsi_eight_gate_algebra",
+        passed=all(r.passed for r in inv4_all),
+        detail=dict(reports_checked=len(inv4_all), failed=sum(not r.passed for r in inv4_all)),
+    )
+    inv5 = InvariantResult(
+        invariant_id="INV-5",
+        name="batch_conservation_no_leak",
+        passed=all(r.passed for r in inv5_all),
+        detail=dict(reports_checked=len(inv5_all), failed=sum(not r.passed for r in inv5_all)),
+    )
+
+    results = [
+        check_inv1_plan_domain_closure(plan_obj),
+        check_inv2_memory_ple_conservation(
+            model, hardware,
+            tp=plan_obj.tp, dp=plan_obj.dp, ep=plan_obj.ep,
+            les_slots=les_slots, dp_shared_memory=dp_shared_memory,
+        ),
+        check_inv3_default_bit_exact_parity(),
+        inv4,
+        inv5,
+        check_inv6_zero_preemption_tpot_safety(rsi_reports),
+        check_inv7_rule_c_prereg_soundness(pool_result),
+        check_inv8_migration_gate_monotonicity(migrate_report),
+        check_inv9_pareto_aclgraph_consistency(chunk_report),
+        check_inv10_dp_routing_conservation(dp_sim_result),
+    ]
+    passed_count = sum(1 for r in results if r.passed)
+    return dict(
+        passed=passed_count == len(results),
+        passed_count=passed_count,
+        total_invariants=len(results),
+        invariants=[r.describe() for r in results],
+    )
+
+
+def load_golden_dataset(path: Path | None = None) -> dict:
+    """Load the bundled Qwen4-35B-A3B golden regression snapshot."""
+    target = Path(path) if path is not None else Path(__file__).resolve().parent / "data" / "golden_l1_dist.json"
+    return json.loads(target.read_text(encoding="utf-8"))
