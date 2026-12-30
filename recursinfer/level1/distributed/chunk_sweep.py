@@ -24,27 +24,94 @@ from .plan import plan as make_plan
 
 GAP_MS = 100.0  # inter-token gaps at or above this are prefill-induced stalls
 
+BUDGET_PRESETS: dict[str, tuple[int, ...]] = {
+    "legacy": (4096, 2048, 1024, 512),
+    "pareto": (8192, 4096, 2048, 1024),
+    "aclgraph_safe": (16384, 12288, 8192, 4096),
+    "extended": (16384, 12288, 8192, 4096, 2048, 1024, 512),
+}
+
+_HIST_EDGES = (30.0, 60.0, 100.0, 250.0, 500.0)
+
+
+def resolve_budgets(budgets=None, preset: str | None = None) -> tuple[int, ...]:
+    """Resolve explicit budget list or named preset (defaults to ``pareto`` when preset set)."""
+    if preset is not None:
+        if preset not in BUDGET_PRESETS:
+            raise ValueError(f"Unknown preset {preset}; choose from {', '.join(BUDGET_PRESETS)}")
+        return BUDGET_PRESETS[preset]
+    if budgets is None:
+        return BUDGET_PRESETS["pareto"]
+    resolved = tuple(int(b) for b in budgets)
+    if not resolved or any(b < 128 for b in resolved):
+        raise ValueError("All chunk budgets must be integers >= 128")
+    return resolved
+
+
+def _gap_histogram(spans: list[float]) -> dict[str, int]:
+    buckets = {
+        "<30": 0,
+        "30-60": 0,
+        "60-100": 0,
+        "100-250": 0,
+        "250-500": 0,
+        ">=500": 0,
+    }
+    for s in spans:
+        if s < _HIST_EDGES[0]:
+            buckets["<30"] += 1
+        elif s < _HIST_EDGES[1]:
+            buckets["30-60"] += 1
+        elif s < _HIST_EDGES[2]:
+            buckets["60-100"] += 1
+        elif s < _HIST_EDGES[3]:
+            buckets["100-250"] += 1
+        elif s < _HIST_EDGES[4]:
+            buckets["250-500"] += 1
+        else:
+            buckets[">=500"] += 1
+    return buckets
+
 
 def decompose(rows, gap=GAP_MS):
     """Split inter-token gaps of every row into pure decode steps and prefill stalls."""
-    pure, stalls = [], []
+    pure, stalls, all_spans = [], [], []
+    stall_burst_max = 0
     for row in rows:
         times = row["times_ms"]
+        burst = 0
         for a, b in zip(times, times[1:]):
             span = b - a
-            (stalls if span >= gap else pure).append(span)
+            all_spans.append(span)
+            if span >= gap:
+                stalls.append(span)
+                burst += 1
+                if burst > stall_burst_max:
+                    stall_burst_max = burst
+            else:
+                pure.append(span)
+                burst = 0
+    ttfts = [r["ttft"] for r in rows]
+    gap_total = sum(pure) + sum(stalls)
     return dict(
         pure_steps=len(pure),
         pure_median=median(pure) if pure else None,
         pure_p95=percentile(pure, 0.95) if pure else None,
+        pure_p99=percentile(pure, 0.99) if pure else None,
         stall_count=len(stalls),
         stall_median=median(stalls) if stalls else 0.0,
+        stall_p95=percentile(stalls, 0.95) if stalls else 0.0,
+        stall_p99=percentile(stalls, 0.99) if stalls else 0.0,
         stall_max=max(stalls) if stalls else 0.0,
         stall_mean=sum(stalls) / len(stalls) if stalls else 0.0,
-        gap_total=sum(pure) + sum(stalls),
-        stall_share=(sum(stalls) / (sum(pure) + sum(stalls))) if (pure or stalls) else None,
-        ttft_p50=percentile([r["ttft"] for r in rows], 0.5),
-        ttft_p95=percentile([r["ttft"] for r in rows], 0.95),
+        stall_burst_max=stall_burst_max,
+        gap_total=gap_total,
+        stall_share=(sum(stalls) / gap_total) if (pure or stalls) else None,
+        gap_histogram=_gap_histogram(all_spans),
+        ttft_p50=percentile(ttfts, 0.5) if ttfts else None,
+        ttft_p90=percentile(ttfts, 0.90) if ttfts else None,
+        ttft_p95=percentile(ttfts, 0.95) if ttfts else None,
+        ttft_p99=percentile(ttfts, 0.99) if ttfts else None,
     )
 
 
