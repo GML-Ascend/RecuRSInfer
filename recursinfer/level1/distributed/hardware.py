@@ -68,10 +68,31 @@ class ModelSpec:
     supports_les: bool = False
     les_default_slots: int = 128
     les_weight_offload_gb_tp1: float = 0.0
+    les_aclgraph_capture_gb: float = 0.0
 
     @property
     def total_params_b(self) -> float:
         return self.dense_params_b + self.expert_params_b
+
+    def les_aclgraph_max_batch(self, les_slots: int | None = None) -> int:
+        """Maximum decode batch size capturable by Breakable FULL_DECODE_ONLY ACLGraph.
+
+        On vllm-ascend#4 single-die LES, graph capture requires
+        ``num_tokens * top_k <= num_device_experts`` (i.e. ``bs <= les_slots // top_k``).
+        """
+        slots = self.les_default_slots if les_slots is None else int(les_slots)
+        if not self.supports_les or slots <= 0 or self.top_k_experts <= 0:
+            return 0
+        return slots // self.top_k_experts
+
+    def les_aclgraph_capture_sizes(self, les_slots: int | None = None) -> tuple[int, ...]:
+        """Canonical FULL_DECODE_ONLY capture sizes satisfying ``bs * top_k <= les_slots``."""
+        max_bs = self.les_aclgraph_max_batch(les_slots)
+        if max_bs <= 0:
+            return ()
+        canonical = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+        sizes = tuple(bs for bs in canonical if bs <= max_bs)
+        return sizes if sizes else (max_bs,)
 
     def kv_bytes_per_block(self, tp: int = 1) -> int:
         """Total bytes consumed across all KV groups per logical block on one rank."""
@@ -151,6 +172,7 @@ QWEN4_35B_A3B = ModelSpec(
     supports_les=True,
     les_default_slots=128,
     les_weight_offload_gb_tp1=29.5,
+    les_aclgraph_capture_gb=0.22,
 )
 
 # GLM-5.3-Flash MoE profile (second target model on roadmap).
@@ -225,6 +247,9 @@ class MemoryBudget:
     ple_host_ram_safe: bool
     feasible: bool
     advisories: tuple[str, ...] = ()
+    les_aclgraph_gb: float = 0.0
+    les_aclgraph_max_bs: int = 0
+    les_aclgraph_capture_sizes: tuple[int, ...] = ()
 
     def describe(self) -> dict:
         return asdict(self)
@@ -255,8 +280,10 @@ def estimate_memory_budget(
     max_num_batched_tokens: int = 8192,
     max_num_seqs: int = 16,
     les_slots: int = 0,
+    les_aclgraph: bool = True,
     dp_shared_memory: bool = False,
     kv_blocks_override: int | None = None,
+    host_ram_gb_override: float | None = None,
 ) -> MemoryBudget:
     """Estimate per-die HBM usage, KV block capacity, and PLE /dev/shm feasibility."""
     check(type(tp) is int and tp >= 1, "tp must be >= 1")
@@ -296,8 +323,18 @@ def estimate_memory_budget(
     activation_gb = round(max(1.2, act_bytes / (1024**3)), 3)
 
     # ACLGraph capture + HCCL communicator scratchpad per die.
+    # On vllm-ascend#4 single-die LES, 6 FULL_DECODE_ONLY Breakable ACLGraphs
+    # bs=[1,2,4,8,12,16] consume only 0.22 GiB HBM (verified on Ascend 910C).
     comm_domains = (1 if tp > 1 else 0) + (1 if dp > 1 else 0) + (1 if ep > 0 else 0)
-    runtime_overhead_gb = round(1.8 + 0.45 * comm_domains, 3)
+    if les_slots > 0 and model.supports_les and les_aclgraph:
+        les_graph_gb = round(model.les_aclgraph_capture_gb, 3)
+        les_max_bs = model.les_aclgraph_max_batch(les_slots)
+        les_capture_sizes = model.les_aclgraph_capture_sizes(les_slots)
+    else:
+        les_graph_gb = 0.0
+        les_max_bs = 0
+        les_capture_sizes = ()
+    runtime_overhead_gb = round(1.8 + 0.45 * comm_domains + les_graph_gb, 3)
 
     fixed_hbm = weight_gb + activation_gb + runtime_overhead_gb
     kv_pool_gb = round(usable - fixed_hbm, 3)
@@ -333,11 +370,15 @@ def estimate_memory_budget(
         ple_shm_req = 0.0
         ple_shm_safe = True
 
+    # hardware.host_ram_gb is per 2-die Atlas A3 card (128 GiB/card); multi-card
+    # clusters scale host RAM linearly with card count unless overridden.
+    cards = max(1, (ranks_per_node + 1) // 2)
+    avail_host_ram = float(host_ram_gb_override) if host_ram_gb_override is not None else hardware.host_ram_gb * cards
     ple_host_req = round(model.ple_host_table_gb * ranks_per_node, 2)
-    ple_host_safe = ple_host_req <= hardware.host_ram_gb * 0.85
+    ple_host_safe = ple_host_req <= avail_host_ram * 0.85
     if not ple_host_safe:
         advisories.append(
-            f"PLE private host buffers require {ple_host_req:.1f} GiB (> 85% of {hardware.host_ram_gb:.1f} GiB RAM)"
+            f"PLE private host buffers require {ple_host_req:.1f} GiB (> 85% of {avail_host_ram:.1f} GiB RAM)"
         )
 
     feasible = bool(fits_hbm and ple_shm_safe and ple_host_safe)
@@ -358,5 +399,8 @@ def estimate_memory_budget(
         ple_host_ram_safe=ple_host_safe,
         feasible=feasible,
         advisories=tuple(advisories),
+        les_aclgraph_gb=les_graph_gb,
+        les_aclgraph_max_bs=les_max_bs,
+        les_aclgraph_capture_sizes=les_capture_sizes,
     )
 

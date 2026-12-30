@@ -89,3 +89,34 @@ class HardwareModelTests(TestCase):
         )
         self.assertFalse(huge.fits_hbm)
         self.assertLess(huge.hbm_headroom_gb, 0.0)
+
+    def test_les_breakable_aclgraph_capture_capacity_and_multi_card_host_ram(self):
+        # 128 LES slots / top-8 => max capture bs=16 => 6 FULL_DECODE_ONLY graphs (0.22 GiB).
+        self.assertEqual(QWEN4_35B_A3B.les_aclgraph_max_batch(128), 16)
+        self.assertEqual(QWEN4_35B_A3B.les_aclgraph_capture_sizes(128), (1, 2, 4, 8, 12, 16))
+        self.assertEqual(GLM_5_3_FLASH.les_aclgraph_max_batch(128), 0)
+
+        les_ag = estimate_memory_budget(
+            QWEN4_35B_A3B, ASCEND_910C_A3, tp=1, dp=2, ep=0, les_slots=128, les_aclgraph=True
+        )
+        les_eager = estimate_memory_budget(
+            QWEN4_35B_A3B, ASCEND_910C_A3, tp=1, dp=2, ep=0, les_slots=128, les_aclgraph=False
+        )
+        self.assertTrue(les_ag.feasible)
+        self.assertAlmostEqual(les_ag.les_aclgraph_gb, 0.22, places=3)
+        self.assertEqual(les_ag.les_aclgraph_max_bs, 16)
+        self.assertEqual(les_ag.les_aclgraph_capture_sizes, (1, 2, 4, 8, 12, 16))
+        self.assertAlmostEqual(les_ag.runtime_overhead_gb - les_eager.runtime_overhead_gb, 0.22, places=3)
+
+        # 8-die (4-card) cluster scales host RAM across cards so dp8-tp1-les / dp8-ep8 are feasible.
+        dp8_les = estimate_memory_budget(
+            QWEN4_35B_A3B, ASCEND_910C_A3, tp=1, dp=8, ep=0, les_slots=128
+        )
+        self.assertTrue(dp8_les.ple_host_ram_safe)
+        self.assertTrue(dp8_les.feasible)
+        # Explicit tight host RAM override still catches OOM.
+        tight = estimate_memory_budget(
+            QWEN4_35B_A3B, ASCEND_910C_A3, tp=1, dp=8, ep=0, les_slots=128, host_ram_gb_override=128.0
+        )
+        self.assertFalse(tight.ple_host_ram_safe)
+        self.assertFalse(tight.feasible)
