@@ -197,3 +197,243 @@ def estimate_step_comm(
         total_comm_ms=round(total_ms, 4),
         zipf_skew=round(zipf_skew_factor(model.num_routed_experts, ep, params.expert_zipf_s), 4),
     )
+
+
+@dataclass(frozen=True)
+class StepCost:
+    """Roofline performance prediction for a startup parallel plan on a workload point."""
+
+    plan_spec: str
+    tp: int
+    dp: int
+    ep: int
+    les_slots: int
+    chunk_budget: int
+    prefill_step_ms: float
+    decode_step_ms: float
+    comm_decode_ms: float
+    comm_prefill_ms: float
+    aclgraph_eager_fraction: float
+    predicted_tok_s: float
+    predicted_tpot_ms: float
+    predicted_ttft_ms: float
+    bottleneck: str  # "memory_bw" | "compute" | "communication"
+
+    def describe(self) -> dict:
+        return asdict(self)
+
+
+def _active_params_per_rank_bytes(model: ModelSpec, tp: int, ep: int, active_tokens: float) -> float:
+    """Bytes of weights streamed per forward step on one rank for ``active_tokens`` tokens."""
+    # Dense weights are read every step, sharded by TP.
+    dense_bytes = (model.dense_params_b * 1e9 * model.dtype_bytes) / max(1, tp)
+    # Distinct activated experts per layer follow occupancy: E*(1 - (1 - k/E)^tokens).
+    e_total = max(1, model.num_routed_experts)
+    k = min(e_total, max(1, model.top_k_experts))
+    hit_frac = 1.0 - math.pow(1.0 - k / e_total, max(1.0, active_tokens))
+    expert_divisor = ep if ep > 0 else tp
+    expert_bytes = (model.expert_params_b * 1e9 * model.dtype_bytes * hit_frac) / max(1, expert_divisor)
+    return dense_bytes + expert_bytes
+
+
+def predict_plan_performance(
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    topology: Topology,
+    device_groups: tuple[tuple[str, ...], ...],
+    *,
+    plan_spec: str,
+    tp: int,
+    dp: int,
+    ep: int,
+    batch_seqs: int = 16,
+    avg_prompt_tokens: int = 900,
+    avg_output_tokens: int = 64,
+    chunk_budget: int = 4096,
+    les_slots: int = 0,
+    aclgraph_full_decode: bool = True,
+    params: CommParams = CommParams(),
+) -> StepCost:
+    """Predict prefill/decode step time, throughput (tok/s), TTFT, and TPOT via Roofline + HCCL."""
+    check(batch_seqs >= 1 and avg_prompt_tokens >= 1 and avg_output_tokens >= 1, "Invalid workload")
+    check(chunk_budget >= 128, "chunk_budget must be >= 128")
+
+    seqs_per_dp = max(1.0, batch_seqs / max(1, dp))
+    eff_hbm_bytes_per_ms = hardware.hbm_bw_gbps * params.hbm_bw_efficiency * 1e6
+    eff_flops_per_ms = hardware.bf16_tflops * params.compute_efficiency * 1e9  # FLOPs/ms
+
+    # --- Decode step (1 token per active sequence per DP rank) ---
+    dec_weight_bytes = _active_params_per_rank_bytes(model, tp, ep, seqs_per_dp)
+    # KV cache read per decode step across all active sequences.
+    kv_per_tok_bytes = (
+        2 * model.num_layers * max(1, model.num_kv_heads // min(tp, model.num_kv_heads))
+        * model.head_dim * model.dtype_bytes
+    )
+    dec_kv_bytes = seqs_per_dp * (avg_prompt_tokens + avg_output_tokens * 0.5) * kv_per_tok_bytes
+    dec_mem_ms = (dec_weight_bytes + dec_kv_bytes) / eff_hbm_bytes_per_ms
+    active_flops_per_tok = 2.0 * (
+        model.dense_params_b * 1e9 + model.expert_params_b * 1e9 * (model.top_k_experts / max(1, model.num_routed_experts))
+    )
+    dec_comp_ms = (seqs_per_dp * active_flops_per_tok / max(1, tp)) / eff_flops_per_ms
+    dec_comm = estimate_step_comm(
+        model, topology, device_groups,
+        tp=tp, dp=dp, ep=ep, tokens_per_dp_rank=seqs_per_dp,
+        les_slots=les_slots, params=params,
+    )
+    # Compute/memory roofline + collective communication (partially overlapped at 15%).
+    dec_roof_ms = max(dec_mem_ms, dec_comp_ms)
+    dec_comm_ms = dec_comm["total_comm_ms"]
+
+    # ACLGraph FULL_DECODE_ONLY penalty: chunks < aclgraph_min_budget force extra eager mixed steps.
+    if aclgraph_full_decode and chunk_budget < hardware.aclgraph_min_budget:
+        ratio = hardware.aclgraph_min_budget / float(chunk_budget)
+        eager_frac = min(0.85, 0.18 * math.log2(ratio))
+        eager_mult = 1.0 + params.aclgraph_eager_penalty * (ratio - 1.0) ** 0.55
+    else:
+        eager_frac = 0.0
+        eager_mult = 1.0
+
+    # Extra fixed runtime/host scheduling floor per decode step (~8 ms on vLLM-Ascend).
+    decode_step_ms = (dec_roof_ms + 0.85 * dec_comm_ms + 8.0) * eager_mult
+
+    # --- Prefill step (chunked at min(chunk_budget, total prompt tokens on DP rank)) ---
+    prefill_toks_per_step = min(float(chunk_budget), seqs_per_dp * avg_prompt_tokens)
+    pf_weight_bytes = _active_params_per_rank_bytes(model, tp, ep, prefill_toks_per_step)
+    pf_mem_ms = pf_weight_bytes / eff_hbm_bytes_per_ms
+    pf_comp_ms = (prefill_toks_per_step * active_flops_per_tok / max(1, tp)) / eff_flops_per_ms
+    pf_comm = estimate_step_comm(
+        model, topology, device_groups,
+        tp=tp, dp=dp, ep=ep, tokens_per_dp_rank=prefill_toks_per_step,
+        les_slots=les_slots, params=params,
+    )
+    pf_comm_ms = pf_comm["total_comm_ms"]
+    prefill_step_ms = (max(pf_mem_ms, pf_comp_ms) + 0.85 * pf_comm_ms + 12.0) * (1.0 + 0.25 * eager_frac)
+
+    # Wave-level total time for `batch_seqs` requests (prefill chunks + output decode steps).
+    total_prefill_tokens_rank = seqs_per_dp * avg_prompt_tokens
+    prefill_steps = max(1.0, math.ceil(total_prefill_tokens_rank / max(1.0, prefill_toks_per_step)))
+    wave_ms = prefill_steps * prefill_step_ms + avg_output_tokens * decode_step_ms
+    total_output_tokens = batch_seqs * avg_output_tokens
+    raw_tok_s = (total_output_tokens / (wave_ms / 1000.0)) if wave_ms > 0 else 0.0
+    predicted_tok_s = raw_tok_s * params.throughput_scale
+
+    # Approximate wave P95 TTFT (last chunk finishes prefill) and decode TPOT.
+    predicted_ttft_ms = prefill_steps * prefill_step_ms / max(1.0, params.throughput_scale)
+    predicted_tpot_ms = decode_step_ms / max(1.0, params.throughput_scale)
+
+    if dec_comm_ms > dec_roof_ms:
+        bottleneck = "communication"
+    elif dec_comp_ms > dec_mem_ms:
+        bottleneck = "compute"
+    else:
+        bottleneck = "memory_bw"
+
+    return StepCost(
+        plan_spec=plan_spec,
+        tp=tp,
+        dp=dp,
+        ep=ep,
+        les_slots=les_slots,
+        chunk_budget=chunk_budget,
+        prefill_step_ms=round(prefill_step_ms, 3),
+        decode_step_ms=round(decode_step_ms, 3),
+        comm_decode_ms=round(dec_comm_ms, 3),
+        comm_prefill_ms=round(pf_comm_ms, 3),
+        aclgraph_eager_fraction=round(eager_frac, 4),
+        predicted_tok_s=round(predicted_tok_s, 3),
+        predicted_tpot_ms=round(predicted_tpot_ms, 3),
+        predicted_ttft_ms=round(predicted_ttft_ms, 3),
+        bottleneck=bottleneck,
+    )
+
+
+def _rank_order(values: list[float]) -> list[float]:
+    indexed = sorted(enumerate(values), key=lambda kv: kv[1])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(indexed):
+        j = i
+        while j + 1 < len(indexed) and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def _spearman(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    rx, ry = _rank_order(xs), _rank_order(ys)
+    mx, my = sum(rx) / len(rx), sum(ry) / len(ry)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    den_x = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    den_y = math.sqrt(sum((b - my) ** 2 for b in ry))
+    if den_x == 0.0 or den_y == 0.0:
+        return None
+    return round(max(-1.0, min(1.0, num / (den_x * den_y))), 6)
+
+
+def calibrate_comm_params(
+    observations: list[dict],
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    topology: Topology,
+    base_params: CommParams = CommParams(),
+) -> dict:
+    """Calibrate ``throughput_scale`` against measured silicon observations and report residuals.
+
+    Each observation dict requires ``plan``, ``tp``, ``dp``, ``ep``, ``devices`` (tuple of tuples),
+    and ``measured_tok_s``; optional ``chunk_budget``, ``les_slots``, ``batch_seqs``,
+    ``avg_prompt_tokens``, ``avg_output_tokens``.
+    """
+    check(len(observations) >= 1, "Need at least one observation to calibrate")
+    raw_preds = []
+    measured = []
+    for obs in observations:
+        pred = predict_plan_performance(
+            model, hardware, topology, obs["devices"],
+            plan_spec=obs["plan"], tp=obs["tp"], dp=obs["dp"], ep=obs["ep"],
+            batch_seqs=obs.get("batch_seqs", 16),
+            avg_prompt_tokens=obs.get("avg_prompt_tokens", 900),
+            avg_output_tokens=obs.get("avg_output_tokens", 64),
+            chunk_budget=obs.get("chunk_budget", 4096),
+            les_slots=obs.get("les_slots", 0),
+            params=CommParams(**(base_params.describe() | {"throughput_scale": 1.0})),
+        )
+        raw_preds.append(pred.predicted_tok_s)
+        measured.append(float(obs["measured_tok_s"]))
+
+    # Closed-form multiplicative least-squares scale in log-space (geometric ratio).
+    ratios = [m / p for m, p in zip(measured, raw_preds) if p > 0 and m > 0]
+    check(len(ratios) == len(observations), "Positive predicted and measured tok/s required")
+    scale = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
+    calibrated = CommParams(**(base_params.describe() | {"throughput_scale": round(scale, 6)}))
+
+    rows = []
+    abs_pct_errors = []
+    cal_preds = []
+    for obs, raw_p, meas in zip(observations, raw_preds, measured):
+        cal_p = raw_p * scale
+        err = (cal_p - meas) / meas
+        abs_pct_errors.append(abs(err))
+        cal_preds.append(cal_p)
+        rows.append(
+            dict(
+                plan=obs["plan"],
+                measured_tok_s=round(meas, 3),
+                predicted_tok_s=round(cal_p, 3),
+                rel_error=round(err, 4),
+            )
+        )
+
+    return dict(
+        params=calibrated,
+        throughput_scale=round(scale, 6),
+        mape=round(sum(abs_pct_errors) / len(abs_pct_errors), 4),
+        max_abs_rel_error=round(max(abs_pct_errors), 4),
+        spearman_rank=_spearman(cal_preds, measured),
+        rows=rows,
+    )
+
