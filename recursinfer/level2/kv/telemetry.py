@@ -95,3 +95,65 @@ class KVTelemetryTracker:
             "pressure": pressure,
             "features": features,
         }
+
+
+import socket
+import time
+
+
+class LESMissReader:
+    """Non-blocking listener for live LES expert_miss_rate from vllm-ascend#4 (`pressure.py`).
+
+    Listens on the Linux abstract Unix DGRAM endpoint `\0vllm-tiered-{instance_id}` where
+    `MissReporter` publishes 1-byte quantized miss rates (`round(255 * rate)`). Falls back
+    safely to `0.0` when unbound, stale (> `stale_s`), or running on non-Linux hosts.
+    """
+
+    def __init__(self, instance_id=None, stale_s=1.0):
+        check(stale_s > 0, "stale_s")
+        self.instance_id = instance_id
+        self.stale_s = float(stale_s)
+        self.sock = None
+        self.rate = 0.0
+        self.last_update = 0.0
+        self.samples = 0
+        if instance_id is not None and hasattr(socket, "AF_UNIX"):
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sock.setblocking(False)
+                sock.bind(f"\0vllm-tiered-{instance_id}")
+                self.sock = sock
+            except OSError:
+                self.sock = None
+
+    def feed(self, rate, now=None):
+        """Inject a miss rate sample directly (useful for offline replay and unit tests)."""
+        ts = time.monotonic() if now is None else float(now)
+        self.rate = max(0.0, min(1.0, float(rate)))
+        self.last_update = ts
+        self.samples += 1
+        return self.rate
+
+    def read(self, now=None):
+        """Drain pending DGRAM updates and return the current live expert_miss_rate in [0, 1]."""
+        ts = time.monotonic() if now is None else float(now)
+        if self.sock is not None:
+            for _ in range(16):
+                try:
+                    msg = self.sock.recv(1)
+                except (BlockingIOError, OSError):
+                    break
+                if msg:
+                    self.rate = msg[0] / 255.0
+                    self.last_update = ts
+                    self.samples += 1
+        if self.samples == 0 or (ts - self.last_update) > self.stale_s:
+            return 0.0
+        return round(self.rate, 4)
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            finally:
+                self.sock = None
