@@ -6,7 +6,9 @@ Each plan is launched through ``serve.sh`` with the stock vLLM scheduler
 """
 
 import json
+import math
 import os
+import statistics as st
 import sys
 from argparse import ArgumentParser
 from pathlib import Path
@@ -14,7 +16,11 @@ from pathlib import Path
 from ...replay import SLO, Policy, Replay, digest, workload
 from ...runtime import graph_env, service
 from . import accuracy
+from .comm_model import calibrate_comm_params
+from .hardware import get_hardware, get_model
+from .pareto import dominance_report
 from .plan import plan as make_plan, write
+from .topology import ascend_a3_topology, parse_devices
 
 REPO = Path(__file__).resolve().parents[3]
 SPEEDUP_FLOOR = 1.05
@@ -23,6 +29,33 @@ SPEEDUP_FLOOR = 1.05
 def traces(seed, waves=6, count=16):
     """Wave workloads shared by every plan; identical seeds across plans."""
     return [workload(seed + wave, count) for wave in range(waves)]
+
+
+def wave_stability(rows):
+    """Per-wave throughput stability: mean, sd, CV, min/max spread, and linear drift slope."""
+    vals = [float(r["tok_s"]) for r in rows]
+    n = len(vals)
+    if n == 0:
+        return dict(waves=0, mean_tok_s=0.0, sd_tok_s=None, cv=None, spread_pct=0.0, drift_slope=0.0)
+    mean_v = st.mean(vals)
+    sd_v = st.stdev(vals) if n >= 2 else None
+    cv = (sd_v / mean_v) if (sd_v is not None and mean_v > 0) else None
+    spread = ((max(vals) - min(vals)) / mean_v) if mean_v > 0 else 0.0
+    if n >= 2:
+        xs = list(range(n))
+        mx = (n - 1) / 2.0
+        denom = sum((x - mx) ** 2 for x in xs)
+        slope = sum((x - mx) * (y - mean_v) for x, y in zip(xs, vals)) / denom if denom else 0.0
+    else:
+        slope = 0.0
+    return dict(
+        waves=n,
+        mean_tok_s=round(mean_v, 4),
+        sd_tok_s=round(sd_v, 4) if sd_v is not None else None,
+        cv=round(cv, 4) if cv is not None else None,
+        spread_pct=round(spread * 100.0, 3),
+        drift_slope=round(slope, 4),
+    )
 
 
 def aggregate(rows):
@@ -40,6 +73,47 @@ def aggregate(rows):
         ttft_ms=max(r["ttft"] for r in rows),
         tpot_ms=max(r["tpot"] for r in rows),
         output_hash=digest([r["output_hash"] for r in rows]),
+        stability=wave_stability(rows),
+    )
+
+
+def calibrate_sweep(report, model_name="Qwen4-35B-A3B", hardware_name="ascend-910c-a3"):
+    """Calibrate the HCCL/roofline comm model against measured plan rows in a bench report."""
+    plans = report.get("plans") or []
+    if not plans:
+        return None
+    dev_ids = parse_devices(report.get("devices", "0,1"))
+    topo = ascend_a3_topology(num_dies=len(dev_ids), devices=dev_ids)
+    model_spec = get_model(model_name)
+    hw_spec = get_hardware(hardware_name)
+    obs = []
+    for item in plans:
+        deg = item.get("degrees") or {}
+        if not deg:
+            p = make_plan(item["plan"], dev_ids)
+            tp, dp, ep, groups = p.tp, p.dp, p.ep, p.devices
+        else:
+            tp, dp, ep = int(deg["tp"]), int(deg["dp"]), int(deg["ep"])
+            groups = tuple(tuple(dev_ids[i : i + tp]) for i in range(0, len(dev_ids), tp))
+        obs.append(
+            dict(
+                plan=item["plan"],
+                tp=tp,
+                dp=dp,
+                ep=ep,
+                devices=groups,
+                measured_tok_s=float(item["tok_s"]),
+            )
+        )
+    cal = calibrate_comm_params(obs, model_spec, hw_spec, topo)
+    return dict(
+        model=model_spec.name,
+        hardware=hw_spec.name,
+        throughput_scale=cal["throughput_scale"],
+        mape=cal["mape"],
+        max_abs_rel_error=cal["max_abs_rel_error"],
+        spearman_rank=cal["spearman_rank"],
+        rows=cal["rows"],
     )
 
 
@@ -135,8 +209,15 @@ def run_plan(root, model, devices, spec, port, wave_traces, timeout=3600, warm_t
     root.mkdir(parents=True, exist_ok=True)
     plan_obj = make_plan(spec, devices)
     write(root / "parallel_plan.json", plan_obj)
+    prev_plan = os.environ.get("RSI_PLAN")
     os.environ["RSI_PLAN"] = spec
-    env = graph_env(root, Path(model), devices, port, True, blocks=48, memory_fraction="0.78")
+    try:
+        env = graph_env(root, Path(model), devices, port, True, blocks=48, memory_fraction="0.78")
+    finally:
+        if prev_plan is None:
+            os.environ.pop("RSI_PLAN", None)
+        else:
+            os.environ["RSI_PLAN"] = prev_plan
     with service(["bash", str(REPO / "serve.sh")], env, root / "server.log", timeout=timeout):
         replay = Replay(root, port, SLO, native=True)
         for index, trace in enumerate(warm_traces):
@@ -204,7 +285,10 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
         plans=summary,
         failures=failures,
         verdict=verdict(summary) if summary else dict(baseline=None, plans=[], improved=False),
+        pareto=dominance_report(summary, label_key="plan") if summary else None,
     )
+    if summary:
+        report["calibration"] = calibrate_sweep(report)
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     (out / "report.md").write_text(markdown(report))
     print(json.dumps(report["verdict"], indent=2))
