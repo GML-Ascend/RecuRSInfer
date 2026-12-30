@@ -312,3 +312,97 @@ def paired(base_rows, cand_rows, key="id"):
         non_inferior=bool(delta >= -ACC_MARGIN and (b <= c or p >= ALPHA)),
         identical=exact == len(shared),
     )
+
+
+def _normal_cdf(z):
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def newcombe_wilson_paired_ci(n, base_ok_count, cand_ok_count, b, c, z=1.959963984540054):
+    """95% paired difference CI (cand - base) via Newcombe-Wilson score interval with correlation."""
+    if n <= 0:
+        return (0.0, 0.0)
+    p1 = cand_ok_count / n
+    p2 = base_ok_count / n
+    z2 = z * z
+
+    def wilson(p):
+        denom = 1.0 + z2 / n
+        center = (p + z2 / (2.0 * n)) / denom
+        half = (z / denom) * math.sqrt((p * (1.0 - p)) / n + z2 / (4.0 * n * n))
+        return max(0.0, center - half), min(1.0, center + half)
+
+    l1, u1 = wilson(p1)
+    l2, u2 = wilson(p2)
+    # Phi correlation for paired binary outcomes: a = both correct, d = both wrong.
+    a = base_ok_count - b
+    d = n - a - b - c
+    denom_phi = math.sqrt(max(0.0, (a + b) * (c + d) * (a + c) * (b + d)))
+    phi = ((a * d - b * c) / denom_phi) if denom_phi > 0 else 0.0
+    phi = max(-1.0, min(1.0, phi))
+
+    diff = p1 - p2
+    rad_lo = math.sqrt(max(0.0, (p1 - l1) ** 2 - 2.0 * phi * (p1 - l1) * (u2 - p2) + (u2 - p2) ** 2))
+    rad_hi = math.sqrt(max(0.0, (u1 - p1) ** 2 - 2.0 * phi * (u1 - p1) * (p2 - l2) + (p2 - l2) ** 2))
+    return (round(max(-1.0, diff - rad_lo), 6), round(min(1.0, diff + rad_hi), 6))
+
+
+def tost_non_inferiority(n, b, c, margin=ACC_MARGIN, alpha=ALPHA):
+    """One-sided paired non-inferiority test H0: (p_cand - p_base) <= -margin vs H1: > -margin."""
+    if n <= 0:
+        return dict(delta=0.0, se=0.0, z=0.0, p_value=1.0, margin=margin, passed=False)
+    delta = (c - b) / n
+    # Paired variance of (Y_cand - Y_base) in {-1, 0, +1}: Var = ((b+c)/n - delta^2) / n.
+    var = max(0.0, ((b + c) / n) - delta * delta) / n
+    se = math.sqrt(var)
+    if se == 0.0:
+        passed = delta > -margin
+        return dict(
+            delta=round(delta, 6), se=0.0, z=float("inf") if passed else float("-inf"),
+            p_value=0.0 if passed else 1.0, margin=margin, passed=passed,
+        )
+    z = (delta + margin) / se
+    p_val = 1.0 - _normal_cdf(z)
+    return dict(
+        delta=round(delta, 6),
+        se=round(se, 6),
+        z=round(z, 4),
+        p_value=round(p_val, 6),
+        margin=margin,
+        passed=bool(p_val < alpha and delta >= -margin),
+    )
+
+
+def stratified_paired(base_rows, cand_rows, key="id", margin=ACC_MARGIN, alpha=ALPHA):
+    """Global + per-kind G4 parity with Newcombe-Wilson CI and TOST non-inferiority."""
+    overall = paired(base_rows, cand_rows, key=key)
+    n = overall["requests"]
+    if n > 0:
+        base_map = {r[key]: r for r in base_rows}
+        cand_map = {r[key]: r for r in cand_rows}
+        shared = [k for k in base_map if k in cand_map]
+        b_ok = sum(_correct(base_map[k]) for k in shared)
+        c_ok = sum(_correct(cand_map[k]) for k in shared)
+        ci_lo, ci_hi = newcombe_wilson_paired_ci(
+            n, b_ok, c_ok, overall["discordant_base_only"], overall["discordant_cand_only"]
+        )
+        tost = tost_non_inferiority(
+            n, overall["discordant_base_only"], overall["discordant_cand_only"], margin=margin, alpha=alpha
+        )
+    else:
+        ci_lo, ci_hi = 0.0, 0.0
+        tost = tost_non_inferiority(0, 0, 0, margin=margin, alpha=alpha)
+
+    kinds = sorted({r.get("kind") for r in base_rows if r.get("kind")})
+    per_kind = {}
+    for kind in kinds:
+        b_sub = [r for r in base_rows if r.get("kind") == kind]
+        c_sub = [r for r in cand_rows if r.get("kind") == kind]
+        per_kind[kind] = paired(b_sub, c_sub, key=key)
+
+    return dict(
+        overall,
+        delta_ci_pp=(round(ci_lo * 100.0, 3), round(ci_hi * 100.0, 3)),
+        tost=tost,
+        per_kind=per_kind,
+    )
