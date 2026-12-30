@@ -8,8 +8,10 @@ from recursinfer.level1.distributed.dp_router import (
     compare_dp_policies,
     generate_multi_tenant_workload,
     jains_fairness_index,
+    recommend_dp_router_config,
     rolling_prefix_hashes,
     simulate_dp_routing,
+    sweep_sticky_slack,
 )
 
 
@@ -86,3 +88,45 @@ class DPRouterTests(TestCase):
         self.assertEqual(jains_fairness_index([10.0, 10.0, 10.0, 10.0]), 1.0)
         with self.assertRaises(ValueError):
             build_dp_router("unknown_policy")
+
+    def test_aclgraph_decode_cap_spillover_and_dp2_tp1_les_slack_recommendation(self):
+        # dp2-tp1-les recommends tight load_slack=1.0 and aclgraph_decode_cap=16.
+        cfg = recommend_dp_router_config("dp2-tp1-les", les_slots=128, top_k_experts=8, dp_size=2)
+        self.assertEqual(cfg["policy"], "prefix_sticky")
+        self.assertEqual(cfg["load_slack"], 1.0)
+        self.assertEqual(cfg["aclgraph_decode_cap"], 16)
+
+        # Router spills off warm rank when warm rank hits aclgraph_decode_cap=16 while peer is below cap.
+        router = StickyDPPrefixRouter(dp_size=2, load_slack=1.0, aclgraph_decode_cap=16)
+        prefix = list(range(100, 700))
+        router.route(prefix, [RankLoadState(0, 0, 0, 0.1), RankLoadState(1, 1, 0, 0.1)], now=0.0)
+        d_cap = router.route(prefix, [RankLoadState(0, 16, 0, 0.4), RankLoadState(1, 15, 0, 0.4)], now=1.0)
+        self.assertEqual(d_cap.rank, 1)
+        self.assertEqual(d_cap.reason, "spillover_graph_cap")
+
+        # Simulator with aclgraph_decode_cap=16 at c~32 boundary: Sticky(slack=1.0) eliminates
+        # graph overflows and beats both RR and loose Sticky(slack=2.5) on throughput.
+        reqs = generate_multi_tenant_workload(
+            num_tenants=9, turns_per_tenant=12, shared_prefix_tokens=1536,
+            unique_tail_tokens=192, output_tokens=64, arrival_rate_rps=6.0, seed=20261230,
+        )
+        rr = simulate_dp_routing(reqs, policy="round_robin", dp_size=2, aclgraph_decode_cap=16)
+        st1 = simulate_dp_routing(
+            reqs, policy="prefix_sticky", dp_size=2, aclgraph_decode_cap=16,
+            router_kwargs=dict(load_slack=1.0),
+        )
+        st25 = simulate_dp_routing(
+            reqs, policy="prefix_sticky", dp_size=2, aclgraph_decode_cap=16,
+            router_kwargs=dict(load_slack=2.5),
+        )
+        self.assertGreater(st1["token_hit_rate"], rr["token_hit_rate"])
+        self.assertLess(st1["mixed_batch_graph_breaks"], rr["mixed_batch_graph_breaks"])
+        self.assertLess(st1["tpot_p50_ms"], rr["tpot_p50_ms"])
+        self.assertLess(st1["ttft_p95_ms"], rr["ttft_p95_ms"])
+        self.assertLessEqual(st1["graph_overflow_events"], rr["graph_overflow_events"])
+        self.assertGreater(st1["estimated_tok_s"], rr["estimated_tok_s"])
+        self.assertGreater(st1["estimated_tok_s"], st25["estimated_tok_s"])
+
+        sw = sweep_sticky_slack(reqs, dp_size=2, slacks=(1.0, 2.5), aclgraph_decode_cap=16)
+        self.assertEqual(sw["aclgraph_decode_cap"], 16)
+        self.assertEqual(len(sw["rows"]), 2)

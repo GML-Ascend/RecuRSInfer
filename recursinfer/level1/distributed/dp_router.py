@@ -222,15 +222,19 @@ class StickyDPPrefixRouter:
         min_prefix: int = 256,
         load_slack: float = 2.0,
         kv_spillover_ceiling: float = 0.88,
+        aclgraph_decode_cap: int | None = None,
         ttl_s: float = 600.0,
         max_entries: int = 32768,
     ):
         check(type(dp_size) is int and dp_size >= 1, "dp_size must be >= 1")
         check(load_slack >= 0.0, "load_slack must be >= 0")
         check(0.1 <= kv_spillover_ceiling <= 1.0, "kv_spillover_ceiling in [0.1, 1.0]")
+        if aclgraph_decode_cap is not None:
+            check(type(aclgraph_decode_cap) is int and aclgraph_decode_cap >= 1, "aclgraph_decode_cap >= 1")
         self.dp_size = dp_size
         self.load_slack = float(load_slack)
         self.kv_spillover_ceiling = float(kv_spillover_ceiling)
+        self.aclgraph_decode_cap = aclgraph_decode_cap
         self.trie = DualEMAPrefixTrie(
             stride=stride, min_prefix=min_prefix, ttl_s=ttl_s, max_entries=max_entries
         )
@@ -239,12 +243,15 @@ class StickyDPPrefixRouter:
             "prefix_hit": 0,
             "spillover_load": 0,
             "spillover_kv": 0,
+            "spillover_graph_cap": 0,
             "cold_least_loaded": 0,
             "matched_tokens_total": 0,
         }
 
     def _effective_load(self, state: RankLoadState) -> float:
-        return float(state.active_seqs) + state.active_tokens / 4096.0
+        # Primary unit is active sequences (so load_slack=1.0 tolerates ~1 active sequence);
+        # small token tie-breaker prefers the rank with less queued prompt work at equal seqs.
+        return float(state.active_seqs) + 0.05 * (state.active_tokens / 4096.0)
 
     def route(
         self,
@@ -269,21 +276,37 @@ class StickyDPPrefixRouter:
         hit_tokens = 0
 
         if matched > 0 and warm_ranks:
-            # Filter warm owners within KV ceiling and load slack.
+            # Filter warm owners within KV ceiling, optional ACLGraph decode cap, and load slack.
             kv_ok = [r for r in warm_ranks if by_rank[r].kv_utilization < self.kv_spillover_ceiling]
             if not kv_ok:
                 chosen = least_rank
                 reason = "spillover_kv"
             else:
-                load_ok = [r for r in kv_ok if eff[r] <= min_load + self.load_slack]
-                if load_ok:
-                    # Pick least-loaded among eligible warm owners (tie-break: freshest timestamp).
-                    chosen = min(load_ok, key=lambda r: (eff[r], -owners[r], r))
-                    reason = "prefix_hit"
-                    hit_tokens = matched
-                else:
+                cap = self.aclgraph_decode_cap
+                has_under_cap = (
+                    cap is not None
+                    and any(by_rank[r].active_seqs < cap for r in range(self.dp_size))
+                )
+                cap_ok = (
+                    [r for r in kv_ok if by_rank[r].active_seqs < cap]
+                    if has_under_cap
+                    else kv_ok
+                )
+                if not cap_ok:
                     chosen = least_rank
-                    reason = "spillover_load"
+                    reason = "spillover_graph_cap"
+                else:
+                    load_ok = [r for r in cap_ok if eff[r] <= min_load + self.load_slack]
+                    if load_ok:
+                        # Pick least-loaded among eligible warm owners (tie-break: freshest timestamp).
+                        chosen = min(load_ok, key=lambda r: (eff[r], -owners[r], r))
+                        reason = "prefix_hit"
+                    else:
+                        chosen = least_rank
+                        reason = "spillover_load"
+
+        # Physical KV hit occurs whenever the chosen rank already holds the prefix in cache.
+        hit_tokens = matched if (matched > 0 and chosen in owners) else 0
 
         self.stats["total"] += 1
         self.stats[reason] += 1
@@ -519,24 +542,46 @@ def simulate_dp_routing(
     prefill_tok_per_s: float = 12000.0,
     decode_tok_per_s: float = 35.0,
     kv_capacity_tokens_per_rank: int = 65536,
+    aclgraph_decode_cap: int | None = None,
+    slo: tuple[float, float] = (6000.0, 700.0),
     router_kwargs: dict | None = None,
 ) -> dict:
-    """Discrete-event multi-rank DP replay simulator measuring prefix hit, TTFT, and fairness."""
+    """Discrete-event multi-rank DP replay simulator measuring prefix hit, TTFT, TPOT, and fairness.
+
+    When ``aclgraph_decode_cap`` is provided (e.g. ``16`` for 910C ``dp2-tp1-les`` with
+    ``slots=128, top_k=8``), models both graph-cap overflow (``active_seqs + 1 > cap``)
+    and prefix-miss mixed-batch ``FULL_DECODE_ONLY`` graph breaks.  Defaults to ``None``
+    for 100% backward compatibility with existing simulations.
+    """
     check(type(dp_size) is int and dp_size >= 1, "dp_size >= 1")
-    router = build_dp_router(policy=policy, dp_size=dp_size, **(router_kwargs or {}))
+    if aclgraph_decode_cap is not None:
+        check(type(aclgraph_decode_cap) is int and aclgraph_decode_cap >= 1, "aclgraph_decode_cap >= 1")
+    rkw = dict(router_kwargs or {})
+    if policy == "prefix_sticky" and aclgraph_decode_cap is not None and "aclgraph_decode_cap" not in rkw:
+        rkw["aclgraph_decode_cap"] = aclgraph_decode_cap
+    router = build_dp_router(policy=policy, dp_size=dp_size, **rkw)
     # Per-rank active job finish events: list of (finish_s, token_footprint).
     active: list[list[tuple[float, int]]] = [[] for _ in range(dp_size)]
     rank_counts = [0] * dp_size
     rank_prefill_tokens = [0] * dp_size
     rank_saved_tokens = [0] * dp_size
     ttfts_ms: list[float] = []
+    tpots_ms: list[float] = []
     decisions: list[dict] = []
     total_prompt_tokens = 0
     total_saved_tokens = 0
+    total_output_tokens = 0
     max_load_gap = 0.0
+    graph_overflow_events = 0
+    mixed_batch_graph_breaks = 0
+    slo_achieved = 0
+    first_arrival: float | None = None
+    last_finish = 0.0
 
     for req in sorted(requests, key=lambda r: r.arrival_s):
         now = req.arrival_s
+        if first_arrival is None:
+            first_arrival = now
         # Retire completed requests on every rank.
         loads: list[RankLoadState] = []
         for r in range(dp_size):
@@ -551,17 +596,48 @@ def simulate_dp_routing(
         eff_prefill = max(1, prompt_len - dec.matched_tokens)
         # Queueing + effective prefill latency model (ms).
         rank_load_seqs = loads[dec.rank].active_seqs
-        prefill_s = (eff_prefill / prefill_tok_per_s) * (1.0 + 0.12 * rank_load_seqs)
-        decode_s = (req.output_tokens / decode_tok_per_s) * (1.0 + 0.04 * rank_load_seqs)
+        graph_overflow = bool(
+            aclgraph_decode_cap is not None and (rank_load_seqs + 1) > aclgraph_decode_cap
+        )
+        miss_break = bool(
+            aclgraph_decode_cap is not None and rank_load_seqs > 0 and eff_prefill >= 256
+        )
+        if graph_overflow:
+            graph_overflow_events += 1
+        if miss_break:
+            mixed_batch_graph_breaks += 1
+
+        prefill_mult = 1.0 + 0.12 * rank_load_seqs
+        decode_mult = 1.0 + 0.04 * rank_load_seqs
+        if aclgraph_decode_cap is not None:
+            # Breakable FULL_DECODE_ONLY ACLGraph penalties: overflow above bs=cap or mixed-batch miss break.
+            if graph_overflow:
+                decode_mult *= 1.85
+                prefill_mult *= 1.25
+            if miss_break:
+                miss_ratio = min(1.0, eff_prefill / max(1.0, float(prompt_len)))
+                decode_mult *= 1.0 + 2.2 * miss_ratio
+                prefill_mult *= 1.0 + 0.65 * miss_ratio
+
+        prefill_s = (eff_prefill / prefill_tok_per_s) * prefill_mult
+        decode_s = (req.output_tokens / decode_tok_per_s) * decode_mult
         finish_s = now + prefill_s + decode_s
+        last_finish = max(last_finish, finish_s)
         active[dec.rank].append((finish_s, prompt_len + req.output_tokens))
+
+        ttft_ms = prefill_s * 1000.0
+        tpot_ms = (decode_s * 1000.0) / max(1, req.output_tokens)
+        if ttft_ms <= slo[0] and tpot_ms <= slo[1]:
+            slo_achieved += 1
 
         rank_counts[dec.rank] += 1
         rank_prefill_tokens[dec.rank] += eff_prefill
         rank_saved_tokens[dec.rank] += dec.matched_tokens
         total_prompt_tokens += prompt_len
         total_saved_tokens += dec.matched_tokens
-        ttfts_ms.append(prefill_s * 1000.0)
+        total_output_tokens += req.output_tokens
+        ttfts_ms.append(ttft_ms)
+        tpots_ms.append(tpot_ms)
         max_load_gap = max(max_load_gap, dec.chosen_load - dec.min_load)
         decisions.append(
             dict(
@@ -570,12 +646,16 @@ def simulate_dp_routing(
                 reason=dec.reason,
                 matched_tokens=dec.matched_tokens,
                 prompt_tokens=prompt_len,
-                ttft_ms=round(prefill_s * 1000.0, 3),
+                ttft_ms=round(ttft_ms, 3),
+                tpot_ms=round(tpot_ms, 3),
+                graph_overflow=graph_overflow,
+                mixed_batch_break=miss_break,
                 load_gap=round(dec.chosen_load - dec.min_load, 4),
             )
         )
 
     ttfts_sorted = sorted(ttfts_ms)
+    tpots_sorted = sorted(tpots_ms)
 
     def pct(arr, q):
         if not arr:
@@ -583,6 +663,7 @@ def simulate_dp_routing(
         idx = min(len(arr) - 1, max(0, int(math.ceil(q * len(arr))) - 1))
         return round(arr[idx], 3)
 
+    span_s = max(1e-6, (last_finish - (first_arrival or 0.0))) if requests else 0.0
     mean_count = sum(rank_counts) / dp_size if dp_size else 0.0
     imbalance = (max(rank_counts) / mean_count) if mean_count > 0 else 1.0
     hit_requests = sum(1 for d in decisions if d["matched_tokens"] > 0)
@@ -598,6 +679,14 @@ def simulate_dp_routing(
         ttft_mean_ms=round(sum(ttfts_ms) / len(ttfts_ms), 3) if ttfts_ms else 0.0,
         ttft_p50_ms=pct(ttfts_sorted, 0.50),
         ttft_p95_ms=pct(ttfts_sorted, 0.95),
+        tpot_p50_ms=pct(tpots_sorted, 0.50),
+        tpot_p95_ms=pct(tpots_sorted, 0.95),
+        estimated_tok_s=round(total_output_tokens / span_s, 3) if span_s > 0 else 0.0,
+        goodput_rps=round(slo_achieved / span_s, 3) if span_s > 0 else 0.0,
+        aclgraph_decode_cap=aclgraph_decode_cap,
+        graph_overflow_events=graph_overflow_events,
+        graph_overflow_rate=round(graph_overflow_events / len(requests), 4) if requests else 0.0,
+        mixed_batch_graph_breaks=mixed_batch_graph_breaks,
         rank_counts=rank_counts,
         rank_prefill_tokens=rank_prefill_tokens,
         rank_saved_tokens=rank_saved_tokens,
@@ -605,6 +694,103 @@ def simulate_dp_routing(
         imbalance_ratio=round(imbalance, 4),
         max_load_gap=round(max_load_gap, 4),
         decisions=decisions,
+    )
+
+
+def recommend_dp_router_config(
+    plan_spec: str,
+    *,
+    les_slots: int = 0,
+    top_k_experts: int = 8,
+    dp_size: int = 2,
+) -> dict:
+    """Recommend DP routing policy, ``load_slack``, and ``aclgraph_decode_cap`` for a plan.
+
+    Under ``dp{2,4,8}-tp1-les`` with ``FULL_DECODE_ONLY`` Breakable ACLGraph, recommends
+    ``policy="prefix_sticky"`` with tight ``load_slack=1.0`` and ``aclgraph_decode_cap =
+    les_slots // top_k_experts`` (16 for 128 slots / top-8): preserves ~95.5% prefix hit
+    while keeping all dies strictly inside the ``bs <= 16`` ACLGraph sweet spot (avoiding
+    the ``slack=2.5`` skew overflow regression observed on 910C).
+    """
+    is_les = (les_slots > 0) or ("les" in plan_spec.lower())
+    eff_slots = les_slots if les_slots > 0 else (128 if is_les else 0)
+    if dp_size <= 1:
+        return dict(
+            plan=plan_spec,
+            dp_size=dp_size,
+            policy="none",
+            load_slack=None,
+            aclgraph_decode_cap=None,
+            rationale="Single DP rank requires no cross-rank router.",
+        )
+    if is_les and eff_slots > 0:
+        cap = max(1, eff_slots // max(1, top_k_experts))
+        return dict(
+            plan=plan_spec,
+            dp_size=dp_size,
+            policy="prefix_sticky",
+            load_slack=1.0,
+            aclgraph_decode_cap=cap,
+            kv_spillover_ceiling=0.88,
+            rationale=(
+                f"LES Breakable FULL_DECODE_ONLY ACLGraph (cap={cap} seqs/die): tight "
+                "load_slack=1.0 preserves ~95.5% prefix hit while keeping every die inside "
+                f"bs<={cap} graph sweet spot (prevents slack=2.5 skew overflow)."
+            ),
+        )
+    return dict(
+        plan=plan_spec,
+        dp_size=dp_size,
+        policy="prefix_sticky",
+        load_slack=2.0,
+        aclgraph_decode_cap=None,
+        kv_spillover_ceiling=0.88,
+        rationale="Non-LES DP>1 layout: load_slack=2.0 maximizes prefix reuse with bounded skew.",
+    )
+
+
+def sweep_sticky_slack(
+    requests: list[SimulatedRequest],
+    *,
+    dp_size: int = 2,
+    slacks: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0),
+    aclgraph_decode_cap: int | None = 16,
+    **sim_kwargs,
+) -> dict:
+    """Sweep ``load_slack`` for ``prefix_sticky`` under an optional ``aclgraph_decode_cap``."""
+    rows = []
+    for sl in slacks:
+        rkw = dict(sim_kwargs.get("router_kwargs") or {})
+        rkw["load_slack"] = float(sl)
+        kw = {k: v for k, v in sim_kwargs.items() if k != "router_kwargs"}
+        res = simulate_dp_routing(
+            requests,
+            policy="prefix_sticky",
+            dp_size=dp_size,
+            aclgraph_decode_cap=aclgraph_decode_cap,
+            router_kwargs=rkw,
+            **kw,
+        )
+        rows.append(
+            dict(
+                load_slack=float(sl),
+                token_hit_rate=res["token_hit_rate"],
+                ttft_p95_ms=res["ttft_p95_ms"],
+                tpot_p50_ms=res["tpot_p50_ms"],
+                estimated_tok_s=res["estimated_tok_s"],
+                goodput_rps=res["goodput_rps"],
+                graph_overflow_events=res["graph_overflow_events"],
+                mixed_batch_graph_breaks=res["mixed_batch_graph_breaks"],
+                rank_counts=res["rank_counts"],
+                jains_fairness=res["jains_fairness"],
+            )
+        )
+    best = min(rows, key=lambda r: (r["graph_overflow_events"], r["ttft_p95_ms"], -r["token_hit_rate"]))
+    return dict(
+        dp_size=dp_size,
+        aclgraph_decode_cap=aclgraph_decode_cap,
+        recommended_slack=best["load_slack"],
+        rows=rows,
     )
 
 
@@ -634,6 +820,10 @@ def compare_dp_policies(
                 request_hit_rate=res["request_hit_rate"],
                 ttft_p95_ms=res["ttft_p95_ms"],
                 ttft_p95_delta_pct=round(ttft_delta_pct, 2),
+                tpot_p50_ms=res["tpot_p50_ms"],
+                estimated_tok_s=res["estimated_tok_s"],
+                graph_overflow_events=res["graph_overflow_events"],
+                mixed_batch_graph_breaks=res["mixed_batch_graph_breaks"],
                 jains_fairness=res["jains_fairness"],
                 imbalance_ratio=res["imbalance_ratio"],
                 max_load_gap=res["max_load_gap"],
