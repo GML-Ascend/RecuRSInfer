@@ -90,10 +90,11 @@ class DualEMAPrefixIndex:
         self._warm: OrderedDict[bytes, list] = OrderedDict()
         self.evictions = 0
 
-    def record(self, token_ids, now: float | None = None) -> int:
-        """Mark prefix chunks of ``token_ids`` warm and update Dual-EMA + TinyLFU heat."""
+    def record_hashes(self, hashes, now: float | None = None) -> int:
+        """Mark precomputed prefix chunk ``hashes`` warm and update Dual-EMA + TinyLFU heat."""
+        if not hashes:
+            return 0
         ts = time.monotonic() if now is None else float(now)
-        hashes = chunk_hashes(token_ids, unit=self.unit)
         for h in hashes:
             freq = self.sketch.increment(h)
             entry = self._warm.get(h)
@@ -120,6 +121,10 @@ class DualEMAPrefixIndex:
             self._evict_one()
         return len(hashes) * self.unit
 
+    def record(self, token_ids, now: float | None = None) -> int:
+        """Mark prefix chunks of ``token_ids`` warm and update Dual-EMA + TinyLFU heat."""
+        return self.record_hashes(chunk_hashes(token_ids, unit=self.unit), now=now)
+
     def _evict_one(self) -> None:
         """Two-pass eviction: drop oldest unprotected entry first, else oldest protected."""
         for k, entry in self._warm.items():
@@ -131,10 +136,11 @@ class DualEMAPrefixIndex:
             self._warm.popitem(last=False)
             self.evictions += 1
 
-    def match_info(self, token_ids, now: float | None = None) -> tuple[int, float]:
-        """Return ``(deepest_warm_tokens, combined_heat_score)`` for ``token_ids``."""
+    def match_info_hashes(self, hashes, now: float | None = None) -> tuple[int, float]:
+        """Return ``(deepest_warm_tokens, combined_heat_score)`` for precomputed ``hashes``."""
+        if not hashes:
+            return 0, 0.0
         ts = time.monotonic() if now is None else float(now)
-        hashes = chunk_hashes(token_ids, unit=self.unit)
         best = 0
         best_heat = 0.0
         for depth, h in enumerate(hashes, start=1):
@@ -149,6 +155,10 @@ class DualEMAPrefixIndex:
             freq_bonus = self.sketch.estimate(h) / 15.0
             best_heat = 0.45 * entry[2] + 0.30 * entry[3] + 0.25 * freq_bonus
         return best, round(best_heat, 6)
+
+    def match_info(self, token_ids, now: float | None = None) -> tuple[int, float]:
+        """Return ``(deepest_warm_tokens, combined_heat_score)`` for ``token_ids``."""
+        return self.match_info_hashes(chunk_hashes(token_ids, unit=self.unit), now=now)
 
     def match_depth(self, token_ids, now: float | None = None) -> int:
         depth, _ = self.match_info(token_ids, now=now)
@@ -199,12 +209,11 @@ def chunk_hashes(token_ids, unit: int = 128, max_tokens: int = 32768) -> list[by
     return out
 
 
-def decompose_shared_prefix_groups(
-    token_sequences,
+def decompose_shared_prefix_groups_hashes(
+    hash_sequences,
     unit: int = 128,
-    max_tokens: int = 32768,
 ) -> list[tuple[int, tuple[int, ...]]]:
-    """Build a compressed chunk-level prefix trie and emit disjoint incremental intervals.
+    """Build a compressed chunk-level prefix trie from precomputed chunk hashes.
 
     Handles prompts of *different* total lengths and *nested* shared prefixes
     with guaranteed zero double-counting:
@@ -214,8 +223,7 @@ def decompose_shared_prefix_groups(
     """
     # Node layout: [children: dict[bytes, node], members: list[int], depth_chunks: int]
     root: list = [{}, [], 0]
-    for idx, seq in enumerate(token_sequences):
-        hashes = chunk_hashes(seq, unit=unit, max_tokens=max_tokens)
+    for idx, hashes in enumerate(hash_sequences):
         if not hashes:
             continue
         node = root
@@ -251,6 +259,18 @@ def decompose_shared_prefix_groups(
     for top_child in root[0].values():
         walk(top_child, 0)
     return groups
+
+
+def decompose_shared_prefix_groups(
+    token_sequences,
+    unit: int = 128,
+    max_tokens: int = 32768,
+) -> list[tuple[int, tuple[int, ...]]]:
+    """Build a compressed chunk-level prefix trie and emit disjoint incremental intervals."""
+    return decompose_shared_prefix_groups_hashes(
+        (chunk_hashes(seq, unit=unit, max_tokens=max_tokens) for seq in token_sequences),
+        unit=unit,
+    )
 
 
 def detect_shared_junctions(
