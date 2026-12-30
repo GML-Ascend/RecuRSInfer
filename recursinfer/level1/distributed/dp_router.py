@@ -176,3 +176,128 @@ class DualEMAPrefixTrie:
         for k in empty_keys:
             del self._entries[k]
         return removed
+
+
+@dataclass
+class RankLoadState:
+    """Instantaneous load snapshot for one DP rank."""
+
+    rank: int
+    active_seqs: int = 0
+    active_tokens: int = 0
+    kv_utilization: float = 0.0
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """Auditable routing decision for one incoming request."""
+
+    rank: int
+    reason: str  # "prefix_hit" | "spillover_load" | "spillover_kv" | "cold_least_loaded" | ...
+    matched_tokens: int
+    heat: float
+    min_load: float
+    chosen_load: float
+    warm_candidates: tuple[int, ...] = ()
+
+    def describe(self) -> dict:
+        return asdict(self)
+
+
+class StickyDPPrefixRouter:
+    """Load-bounded prefix-affinity router preserving multi-rank warm owners on spillover.
+
+    A warm rank ``r`` is selected when ``load(r) <= min_load + load_slack`` and
+    ``kv_utilization(r) < kv_spillover_ceiling``.  If all warm ranks exceed the
+    bound, the request spills to the least-loaded rank while preserving existing
+    warm owners in the prefix trie (so future traffic can still hit the warm rank
+    once its load subsides).
+    """
+
+    def __init__(
+        self,
+        dp_size: int = 2,
+        *,
+        stride: int = 128,
+        min_prefix: int = 256,
+        load_slack: float = 2.0,
+        kv_spillover_ceiling: float = 0.88,
+        ttl_s: float = 600.0,
+        max_entries: int = 32768,
+    ):
+        check(type(dp_size) is int and dp_size >= 1, "dp_size must be >= 1")
+        check(load_slack >= 0.0, "load_slack must be >= 0")
+        check(0.1 <= kv_spillover_ceiling <= 1.0, "kv_spillover_ceiling in [0.1, 1.0]")
+        self.dp_size = dp_size
+        self.load_slack = float(load_slack)
+        self.kv_spillover_ceiling = float(kv_spillover_ceiling)
+        self.trie = DualEMAPrefixTrie(
+            stride=stride, min_prefix=min_prefix, ttl_s=ttl_s, max_entries=max_entries
+        )
+        self.stats = {
+            "total": 0,
+            "prefix_hit": 0,
+            "spillover_load": 0,
+            "spillover_kv": 0,
+            "cold_least_loaded": 0,
+            "matched_tokens_total": 0,
+        }
+
+    def _effective_load(self, state: RankLoadState) -> float:
+        return float(state.active_seqs) + state.active_tokens / 4096.0
+
+    def route(
+        self,
+        token_ids: tuple[int, ...] | list[int],
+        loads: list[RankLoadState],
+        now: float = 0.0,
+        record_after: bool = True,
+    ) -> RouteDecision:
+        check(len(loads) == self.dp_size, f"Expected {self.dp_size} RankLoadState entries")
+        by_rank = {s.rank: s for s in loads}
+        check(set(by_rank) == set(range(self.dp_size)), "Rank IDs must cover 0..dp_size-1")
+
+        eff = {r: self._effective_load(by_rank[r]) for r in range(self.dp_size)}
+        min_load = min(eff.values())
+        least_rank = min(range(self.dp_size), key=lambda r: (eff[r], by_rank[r].kv_utilization, r))
+
+        matched, owners, heat = self.trie.lookup(token_ids, now=now)
+        warm_ranks = sorted(r for r in owners if 0 <= r < self.dp_size)
+
+        chosen = least_rank
+        reason = "cold_least_loaded"
+        hit_tokens = 0
+
+        if matched > 0 and warm_ranks:
+            # Filter warm owners within KV ceiling and load slack.
+            kv_ok = [r for r in warm_ranks if by_rank[r].kv_utilization < self.kv_spillover_ceiling]
+            if not kv_ok:
+                chosen = least_rank
+                reason = "spillover_kv"
+            else:
+                load_ok = [r for r in kv_ok if eff[r] <= min_load + self.load_slack]
+                if load_ok:
+                    # Pick least-loaded among eligible warm owners (tie-break: freshest timestamp).
+                    chosen = min(load_ok, key=lambda r: (eff[r], -owners[r], r))
+                    reason = "prefix_hit"
+                    hit_tokens = matched
+                else:
+                    chosen = least_rank
+                    reason = "spillover_load"
+
+        self.stats["total"] += 1
+        self.stats[reason] += 1
+        self.stats["matched_tokens_total"] += hit_tokens
+
+        if record_after:
+            self.trie.record(token_ids, rank=chosen, now=now)
+
+        return RouteDecision(
+            rank=chosen,
+            reason=reason,
+            matched_tokens=hit_tokens,
+            heat=round(heat, 4),
+            min_load=round(min_load, 4),
+            chosen_load=round(eff[chosen], 4),
+            warm_candidates=tuple(warm_ranks),
+        )
