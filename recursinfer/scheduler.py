@@ -8,6 +8,7 @@ from time import perf_counter_ns, time_ns
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from .level2.kv.capacity import capacity
+from .level2.scheduling.kv_bridge import kv_bridge_from_env
 from .level2.scheduling.strategies import order_strategy_from_env, ppas_from_env, vel_from_env
 from .level2.scheduling.strategies.common import env_bool, request_id
 from .replay import Policy, scheduling_limits
@@ -29,6 +30,7 @@ class ReplayScheduler(Scheduler):
         self._velserve = vel_from_env()
         self._velserve_combo = env_bool("RSI_PPAS_VELSERVE_COMBO", False)
         self._strategy_seen_ns = {}
+        self._kv_bridge = kv_bridge_from_env(self)
         self.emit(
             "ready",
             limit=self.limit,
@@ -144,6 +146,8 @@ class ReplayScheduler(Scheduler):
                 budget = vel_budget
             else:
                 budget = min(budget, vel_budget)
+        if self._kv_bridge is not None:
+            return self._kv_bridge.clamp_budget(policy_budget, budget)
         return max(1, min(int(policy_budget), budget))
 
     def _load_planner(self, planner):
@@ -167,7 +171,7 @@ class ReplayScheduler(Scheduler):
 
             self._feedback = Feedback(self._model, False)
 
-    def _select(self, action):
+    def _select(self, action, kv_hint=None):
         if not self.waiting:
             return None
         start = perf_counter_ns()
@@ -187,8 +191,10 @@ class ReplayScheduler(Scheduler):
                 self._request_tags.get(r.request_id, -1),
             ]
 
-        live = [state(r) for r in self.running]
-        waiting = [state(r) for r in pending[:20]]
+        live_reqs = list(self.running)
+        pending_window = pending[:20]
+        live = [state(r) for r in live_reqs]
+        waiting = [state(r) for r in pending_window]
         snapshot = dict(
             pending=waiting,
             live=live,
@@ -197,7 +203,16 @@ class ReplayScheduler(Scheduler):
             protected=ages[pending[0].request_id] >= 24,
             **capacity(self.kv_cache_manager, self.kv_cache_config.num_blocks, live),
         )
-        snapshot["ages"] = [ages[r.request_id] for r in pending[:20]]
+        snapshot["ages"] = [ages[r.request_id] for r in pending_window]
+        if self._kv_bridge is not None:
+            snapshot = self._kv_bridge.enrich_snapshot(
+                snapshot,
+                live_reqs,
+                pending_window,
+                free_blocks=self.kv_cache_manager.block_pool.get_num_free_blocks(),
+            )
+            if kv_hint is not None:
+                snapshot["kv_hint"] = kv_hint
         planner = self._rsi_policy["planner"]
         candidate = self._candidate if planner == "experience" else None
         choice = self._feedback.decide(
@@ -211,6 +226,8 @@ class ReplayScheduler(Scheduler):
                 self.waiting.add_request(req)
             action["seqs"] = min(action["seqs"], max(1, len(live) + choice["plan"]["admit"]))
             self.scheduler_reserve_full_isl = False
+        if "full_guard" in snapshot:
+            snapshot = {k: v for k, v in snapshot.items() if k != "full_guard"}
         return dict(**choice, snapshot=snapshot, elapsed_us=(perf_counter_ns() - start) // 1000)
 
     def _free_request_blocks(self, request):
@@ -241,6 +258,8 @@ class ReplayScheduler(Scheduler):
         self._decision_ns = time_ns()
         lookahead = None
         effective_budget = None
+        kv_hint = None
+        kv_action = None
         reserve_full = getattr(self, "scheduler_reserve_full_isl", True)
         if self.seq is not None:
             before = dict(
@@ -249,19 +268,35 @@ class ReplayScheduler(Scheduler):
             action = scheduling_limits(
                 self._rsi_policy, before["R"], self.kv_cache_config.num_blocks
             )
+            kv_action = action
+            if self._kv_bridge is not None:
+                kv_action, kv_hint = self._kv_bridge.step_limits(
+                    self._rsi_policy,
+                    before["R"],
+                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                    self.kv_cache_config.num_blocks,
+                    expert_miss_rate=self._kv_bridge.read_expert_miss_rate(self),
+                )
             if self._rsi_policy.get("planner"):
-                lookahead = self._select(action)
+                lookahead = self._select(action, kv_hint=kv_hint)
             elif self._order_strategy is not None:
                 self._apply_order_strategy()
-            self._set_admission_limit(action["seqs"])
-            effective_budget = self._adjust_budget(action["budget"])
+            effective_seqs = min(action["seqs"], kv_action["seqs"])
+            effective_watermark = max(action["watermark"], kv_action["watermark"])
+            self._set_admission_limit(effective_seqs)
+            effective_budget = self._adjust_budget(kv_action["budget"])
             self.max_num_scheduled_tokens = effective_budget
-            self.kv_cache_manager.watermark_blocks = action["watermark"]
+            self.kv_cache_manager.watermark_blocks = effective_watermark
+        running_before = set(id(r) for r in self.running) if self._kv_bridge is not None else None
         started_ns = perf_counter_ns()
         try:
             result = super().schedule(*args, **kwargs)
         finally:
             self.scheduler_reserve_full_isl = reserve_full
+        if self._kv_bridge is not None and running_before is not None:
+            newly_admitted = [r for r in self.running if id(r) not in running_before]
+            if newly_admitted:
+                self._kv_bridge.record_admitted(newly_admitted)
         if (
             self._velserve is not None
             and self.seq is not None
@@ -269,10 +304,24 @@ class ReplayScheduler(Scheduler):
         ):
             self._velserve.observe((perf_counter_ns() - started_ns) / 1e6)
         if self.seq is not None and (self.requests or result.total_num_scheduled_tokens):
+            per_req = list(result.num_scheduled_tokens.values())
             if self._feedback is not None:
-                self._feedback.dispatched(
-                    self._decision_ns, list(result.num_scheduled_tokens.values())
+                self._feedback.dispatched(self._decision_ns, per_req)
+            extra = {}
+            preempt_n = len(getattr(result, "preempted_req_ids", None) or ())
+            if self._kv_bridge is not None:
+                used_b = (
+                    self.kv_cache_config.num_blocks
+                    - self.kv_cache_manager.block_pool.get_num_free_blocks()
                 )
+                self._kv_bridge.observe_step_outcome(
+                    preemptions=preempt_n,
+                    actual_used_blocks=used_b,
+                    per_request_tokens=per_req,
+                )
+                extra["kv_hint"] = kv_hint
+                extra["kv_action"] = kv_action
+                extra["kv_bridge"] = self._kv_bridge.audit_snapshot()
             self.emit(
                 "step",
                 decision_ns=self._decision_ns,
@@ -283,8 +332,9 @@ class ReplayScheduler(Scheduler):
                 running=len(self.running),
                 waiting=len(self.waiting),
                 tokens=result.total_num_scheduled_tokens,
-                per_request=list(result.num_scheduled_tokens.values()),
-                preemptions=len(getattr(result, "preempted_req_ids", None) or ()),
+                per_request=per_req,
+                preemptions=preempt_n,
                 kv=self.kv_cache_manager.usage,
+                **extra,
             )
         return result
