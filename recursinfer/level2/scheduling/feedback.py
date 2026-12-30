@@ -11,6 +11,17 @@ from ..kv.forecast import remaining
 from .admission import _cached_for, _pending_uncached_tokens, _projected_peak, optimize
 from .prefix_tree import cluster_by_prefix_affinity
 
+try:
+    from ..kv.forecast import tail_guarded_remaining as _tail_guarded_remaining
+except ImportError:
+
+    def _tail_guarded_remaining(slope, residuals, prompt, done, limit, fallback_horizon=256):
+        mid, upper, support = remaining(slope, residuals, prompt, done, limit)
+        if support > 0:
+            return mid, upper, support
+        cap = max(1, limit - done)
+        return min(cap, max(1, fallback_horizon // 2)), min(cap, max(1, fallback_horizon)), 0
+
 WINDOW = 80
 TIMINGS = 31
 AGE = 22
@@ -73,6 +84,7 @@ class Feedback:
     def refresh(self):
         self.key = digest(list(self.rows))
         self.estimate.cache_clear()
+        self.estimate_guarded.cache_clear()
 
     def release(self, prompt, generated, limit):
         if self.enabled and generated > 0:
@@ -112,6 +124,12 @@ class Feedback:
     def estimate(self, prompt, done, limit):
         return remaining(self.base["slope"], self.rows, prompt, done, limit)
 
+    @lru_cache(maxsize=2048)
+    def estimate_guarded(self, prompt, done, limit, fallback_horizon=256):
+        return _tail_guarded_remaining(
+            self.base["slope"], self.rows, prompt, done, limit, fallback_horizon=fallback_horizon
+        )
+
     def snapshot(self):
         """Persist observations, never an interval spanning two replay waves."""
         return dict(rows=list(self.rows), ticks={k: list(v) for k, v in self.ticks.items()})
@@ -127,16 +145,22 @@ class Feedback:
         model.refresh()
         return model
 
-    def decide(self, s, seen, now, candidate=None, watermark=0):
+    def decide(self, s, seen, now, candidate=None, watermark=0, kv_hint=None):
         pure, mixed = self.costs()
         pack, age, priority = 5, AGE, None
         due_ms = 0
         promote = 0
+        tail_guard = 0
+        if kv_hint is None:
+            kv_hint = s.get("kv_hint")
         if candidate is not None:
             pack, age = candidate["pack"], candidate["wait"]
             s = dict(s, cap=max(0, s["cap"] - watermark))
-            due_ms = int(candidate.get("slack_due", 0)) or int(candidate.get("slack", 0))
+            slack_due_ms = int(candidate.get("slack_due", 0))
+            due_ms = slack_due_ms or int(candidate.get("slack", 0))
             promote = int(candidate.get("promote", 0))
+            tail_guard = int(candidate.get("tail_guard", 0))
+            cached_tokens = s.get("cached_tokens")
 
             def deadline(j):
                 row = s["pending"][j]
@@ -144,8 +168,19 @@ class Feedback:
                 start = seen[tag] if isinstance(tag, int) and 0 <= tag < len(seen) else now
                 return start + SLO_TTFT_MS[0 if row[3] < SHORT_PROMPT else 1] * 1_000_000
 
+            def effective_due_ms(j):
+                if slack_due_ms > 0 and cached_tokens:
+                    row = s["pending"][j]
+                    raw_rem = max(1, row[0] - row[1])
+                    uncached = max(1, _pending_uncached_tokens(row, _cached_for(cached_tokens, j)))
+                    # Scale WISP latest-start-time guard proportionally to uncached prefill ratio
+                    # (bounded below at 50% so TTFT safety margin stays intact).
+                    ratio = max(0.5, min(1.0, uncached / raw_rem))
+                    return slack_due_ms * ratio
+                return due_ms
+
             def due(j):
-                return due_ms > 0 and deadline(j) - now <= due_ms * 1_000_000
+                return due_ms > 0 and deadline(j) - now <= effective_due_ms(j) * 1_000_000
 
             def priority():
                 order = queue_order(s, candidate["rank"])
@@ -163,7 +198,10 @@ class Feedback:
                 return urgent + [j for j in order if j not in urgent]
 
         def duration(model, prompt, done, limit):
-            mid, high, n = self.estimate(prompt, done, limit)
+            if tail_guard > 0:
+                mid, high, n = self.estimate_guarded(prompt, done, limit, tail_guard)
+            else:
+                mid, high, n = self.estimate(prompt, done, limit)
             if candidate is not None:
                 high = min(high, candidate["reserve"])
             return dict(
@@ -212,7 +250,18 @@ class Feedback:
             free_slots = self.free_slots(s, out, reserve_kv) if eligible else None
             if eligible:
                 delay = pure
-                gain = round(n * penalty - a * pure, 4)
+                eff_penalty = penalty
+                cached_tokens = s.get("cached_tokens")
+                if cached_tokens:
+                    raw_sum = sum(
+                        max(1, s["pending"][i][0] - s["pending"][i][1]) for i in out["order"][:a]
+                    )
+                    uncached_sum = sum(
+                        max(1, _pending_uncached_tokens(s["pending"][i], _cached_for(cached_tokens, i)))
+                        for i in out["order"][:a]
+                    )
+                    eff_penalty = penalty * min(1.0, uncached_sum / max(1, raw_sum))
+                gain = round(n * eff_penalty - a * pure, 4)
                 reason = "slots"
                 hold = bool(free_slots < slots and gain > 0 and not due_now)
                 if hold and lookahead > 0:
@@ -239,8 +288,9 @@ class Feedback:
                     # A lone open KV slot is often more expensive to fill now
                     # than to combine with the next releases. Recheck in one tick.
                     room = s["budget"] - n
+                    cached_tokens = s.get("cached_tokens")
                     used = sum(
-                        max(1, s["pending"][i][0] - s["pending"][i][1])
+                        max(1, _pending_uncached_tokens(s["pending"][i], _cached_for(cached_tokens, i)))
                         for i in out["order"][:a]
                     )
                     delay = pure
@@ -265,10 +315,17 @@ class Feedback:
                         reason = "arrival"
                     gain = round(n * penalty - a * delay, 4)
                     hold = gain > 0 and delay <= (age + 1 - max(s["ages"])) * pure
-        if hold:
+        kv_throttled = bool(kv_hint and kv_hint.get("throttle_prefill") and n > 0 and plan)
+        if kv_throttled:
+            reason = "kv_throttle"
+            if decode_only:
+                hold = True
             out["plan"] = dict(admit=0, peak=plan["peak"])
             out["order"] = list(range(q))
-        out["feedback"] = dict(
+        elif hold:
+            out["plan"] = dict(admit=0, peak=plan["peak"])
+            out["order"] = list(range(q))
+        feedback_meta = dict(
             samples=self.samples,
             updates=self.updates,
             key=self.key,
@@ -286,6 +343,10 @@ class Feedback:
             due_ms=due_ms,
             promote=promote,
         )
+        if kv_hint is not None:
+            feedback_meta["kv_pressure"] = kv_hint.get("pressure", "normal")
+            feedback_meta["kv_throttled"] = kv_throttled
+        out["feedback"] = feedback_meta
         return out
 
     @staticmethod
