@@ -51,6 +51,19 @@ def cmd_dp_sim(args) -> int:
         arrival_rate_rps=args.rps,
         seed=args.seed,
     )
+    if args.policy != "all":
+        res = dp_router.simulate_dp_routing(reqs, policy=args.policy, dp_size=args.dp)
+        if args.json:
+            compact = {k: v for k, v in res.items() if k != "decisions"}
+            print(json.dumps(compact, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"# DP={args.dp} Policy `{args.policy}` ({len(reqs)} requests): "
+                f"token_hit={res['token_hit_rate']*100:.1f}% | req_hit={res['request_hit_rate']*100:.1f}% | "
+                f"ttft_p95={res['ttft_p95_ms']:.1f} ms | jains={res['jains_fairness']:.4f} | "
+                f"imbalance={res['imbalance_ratio']:.3f}"
+            )
+        return 0
     comp = dp_router.compare_dp_policies(reqs, dp_size=args.dp)
     if args.json:
         compact = {k: v for k, v in comp.items() if k != "runs"}
@@ -101,7 +114,7 @@ def cmd_pd_solve(args) -> int:
 def cmd_les_cal(args) -> int:
     model = hardware.get_model(args.model)
     hw = hardware.get_hardware(args.hardware)
-    cal = comm_model.calibrate_les_aclgraph(model, hw, comm_model.ASCEND_910C_QWEN4_CALIBRATED)
+    cal = comm_model.calibrate_les_aclgraph(model, hw, comm_model.ASCEND_910C_QWEN4_STEADY_STATE)
     if args.json:
         print(json.dumps(cal, indent=2, ensure_ascii=False))
     else:
@@ -109,17 +122,18 @@ def cmd_les_cal(args) -> int:
             f"# Ascend 910C LES Breakable FULL_DECODE_ONLY ACLGraph Calibration ({cal['model']})"
         )
         print(
-            f"max_capture_bs={cal['max_capture_bs']} | capture_sizes={cal['capture_sizes']} | "
-            f"graph_memory_gb={cal['graph_memory_gb']} | speedup_MAPE={cal['speedup_mape']*100:.2f}% | "
+            f"provenance={cal['anchor_provenance']} | max_capture_bs={cal['max_capture_bs']} | "
+            f"capture_sizes={cal['capture_sizes']} | graph_memory_gb={cal['graph_memory_gb']} | "
+            f"speedup_MAPE={cal['speedup_mape']*100:.2f}% | abs_tok_s_MAPE={cal['abs_tok_s_mape']*100:.2f}% | "
             f"Sub1K dp2-tp1-les > tp2: {cal['sub1k_dp2_les_beats_tp2']}"
         )
-        print("| anchor | bs/die | regime | eager 1-die | ACLGraph 1-die | 2-die eq | meas speedup | pred speedup | rel_err |")
+        print("| anchor | bs/die | regime | meas 1-die | pred 1-die | abs_err | meas spd | pred spd | spd_err |")
         print("|---|---:|---|---:|---:|---:|---:|---:|---:|")
         for r in cal["rows"]:
             print(
                 f"| {r['anchor']} | {r['batch_seqs_per_die']} | {r['regime']} | "
-                f"{r['measured_eager_1die']:.2f} | {r['measured_aclgraph_1die']:.2f} | "
-                f"{r['measured_2die_eq']:.2f} | {r['measured_speedup']:.3f}x | "
+                f"{r['measured_aclgraph_1die']:.2f} | {r['predicted_aclgraph_1die']:.2f} | "
+                f"{r['abs_tok_s_rel_error']*100:+.2f}% | {r['measured_speedup']:.3f}x | "
                 f"{r['predicted_speedup']:.3f}x | {r['speedup_rel_error']*100:+.2f}% |"
             )
     return 0 if (cal["all_regimes_match"] and cal["sub1k_dp2_les_beats_tp2"]) else 2
@@ -216,6 +230,11 @@ def build_parser() -> ArgumentParser:
 
     p_dp = sub.add_parser("dp-sim", help="Simulate DP>1 prefix-affinity routing policies")
     p_dp.add_argument("--dp", type=int, default=2)
+    p_dp.add_argument(
+        "--policy",
+        default="all",
+        choices=("all", "round_robin", "least_loaded", "prefix_sticky", "power_of_two_prefix"),
+    )
     p_dp.add_argument("--tenants", type=int, default=12)
     p_dp.add_argument("--turns", type=int, default=6)
     p_dp.add_argument("--prefix-tokens", type=int, default=1024)

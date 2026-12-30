@@ -315,15 +315,18 @@ def sensitivity_matrix(
     chunk_budgets: tuple[int, ...] = (4096, 8192),
     objective: str = "throughput",
     include_les: bool = False,
+    max_ttft_ms: float | None = None,
 ) -> list[dict]:
     """Sweep ``(batch_size, chunk_budget)`` operating points and record the winning plan."""
     topo = topology or ascend_a3_topology(num_dies=2, devices="0,1")
     rows = []
     for bs in batch_sizes:
+        eff_ttft_slo = float(max_ttft_ms) if max_ttft_ms is not None else max(6000.0, bs * 140.0)
         for cb in chunk_budgets:
             c = PlannerConstraints(
                 max_num_seqs=bs,
                 max_num_batched_tokens=cb,
+                max_ttft_ms=eff_ttft_slo,
                 include_les=include_les,
             )
             rec = recommend_plan(topo, model=model, hardware=hardware, constraints=c, objective=objective)

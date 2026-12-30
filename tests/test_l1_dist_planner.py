@@ -118,3 +118,11 @@ class PlannerTests(TestCase):
         self.assertFalse(over.feasible)
         self.assertIn("les_aclgraph_constraints", over.violations)
         self.assertEqual(over.cost.les_aclgraph_regime, "capture_overflow")
+
+        # Sensitivity sweep shows 3-regime crossover: in-graph LES (bs=16) -> DP-EP (bs=48) -> KV-sharded TP (bs=96).
+        mat = sensitivity_matrix(batch_sizes=(16, 48, 96), chunk_budgets=(8192,), include_les=True)
+        by_bs = {r["batch_seqs"]: r for r in mat}
+        self.assertEqual(by_bs[16]["recommended"], "dp2-tp1-les")
+        self.assertEqual(by_bs[48]["recommended"], "dp2-ep2")
+        self.assertEqual(by_bs[96]["recommended"], "tp2")
+        self.assertEqual(by_bs[96]["feasible_count"], 4)

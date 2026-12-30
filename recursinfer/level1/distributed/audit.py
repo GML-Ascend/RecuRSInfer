@@ -325,13 +325,15 @@ def check_inv11_les_aclgraph_calibration(
         if cfg["graph_memory_gb"] > 0.5:
             errors.append(f"graph_memory_gb={cfg['graph_memory_gb']} exceeds 0.5 GiB")
 
-    cal = comm_model.calibrate_les_aclgraph(model, hardware, comm_model.ASCEND_910C_QWEN4_CALIBRATED)
+    cal = comm_model.calibrate_les_aclgraph(model, hardware, comm_model.ASCEND_910C_QWEN4_STEADY_STATE)
     if not cal["all_regimes_match"]:
         errors.append("LES ACLGraph regime classification mismatch against 910C anchors")
     if not cal["sub1k_dp2_les_beats_tp2"]:
         errors.append("Sub-1K dp2-tp1-les ACLGraph failed to beat non-LES tp2")
     if cal["speedup_mape"] > 0.08:
         errors.append(f"LES ACLGraph speedup MAPE {cal['speedup_mape']} > 0.08")
+    if cal["abs_tok_s_mape"] > 0.15:
+        errors.append(f"LES ACLGraph absolute 1-die tok/s MAPE {cal['abs_tok_s_mape']} > 0.15")
 
     # Verify both 2-die and 8-die LES plans pass HBM + multi-card host RAM conservation.
     for dp_deg in (2, 8):
@@ -346,11 +348,13 @@ def check_inv11_les_aclgraph_calibration(
         name="les_aclgraph_feasibility_and_calibration",
         passed=len(errors) == 0,
         detail=dict(
+            anchor_provenance=cal["anchor_provenance"],
             les_slots=les_slots,
             max_capture_bs=cal["max_capture_bs"],
             capture_sizes=cal["capture_sizes"],
             graph_memory_gb=cal["graph_memory_gb"],
             speedup_mape=cal["speedup_mape"],
+            abs_tok_s_mape=cal["abs_tok_s_mape"],
             sub1k_dp2_les_beats_tp2=cal["sub1k_dp2_les_beats_tp2"],
             errors=errors,
         ),

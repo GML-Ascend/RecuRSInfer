@@ -40,6 +40,15 @@ class CLITests(TestCase):
         self.assertEqual(data["dp_size"], 4)
         self.assertEqual(len(data["summary"]), 4)
 
+        # Single-policy invocation matches README §11.1 example verbatim.
+        buf_one = io.StringIO()
+        with contextlib.redirect_stdout(buf_one):
+            rc_one = cli.main(["dp-sim", "--dp", "2", "--policy", "prefix_sticky", "--json"])
+        self.assertEqual(rc_one, 0)
+        one = json.loads(buf_one.getvalue())
+        self.assertEqual(one["policy"], "prefix_sticky")
+        self.assertEqual(one["dp_size"], 2)
+
     def test_audit_golden_and_audit_dir(self):
         with TemporaryDirectory() as tmp:
             out = Path(tmp) / "audit.json"
