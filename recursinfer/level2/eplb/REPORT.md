@@ -1,202 +1,215 @@
-# 基于实测时延与迁移成本的 MoE 专家动态负载均衡工程阶段报告
+# 基于实测时延与迁移成本的 MoE 专家动态负载均衡优化
 
-负责人：姚俊杰  
-时间：2026 年 12 月 30 日  
-所属项目：RecuRSInfer  
-所属模块：L2-EPLB
+**所属项目：** RecuRSInfer<br>
+**所属模块：** Level 2 — EPLB<br>
+**负责人：** 姚俊杰<br>
+**时间：** 2026 年 12 月 30 日<br>
+**实验平台：** Ascend 910C<br>
+**实验模型：** Qwen4-35B-A3B BF16<br>
+**关联计划：** [PR #8](https://github.com/GML-Ascend/RecuRSInfer/pull/8)<br>
+**前一阶段实现：** [PR #10](https://github.com/GML-Ascend/RecuRSInfer/pull/10)
 
 ## 1. 项目简介与摘要
 
-L2-EPLB 面向 MoE 专家并行推理中的专家激活偏斜、Rank 间执行时间差异和同步等待问题。模块在 RecuRSInfer 中负责接收逻辑/物理专家计数，识别持续失衡层，使用硬件时延桶模型评价候选布局，并在安全点通过迁移回调完成专家权重交换、映射更新和恢复。本阶段完成了配置、负载采集、布局校验、候选交换搜索、时延与迁移成本评价、经验记录接口以及 Ascend callback 适配。独立 Qwen4 layer-0 真机实验使用真实专家权重、真实 NPU MLP 和 HCCL 通信完成了默认布局、Token 贪心交换和时延/迁移成本感知策略对照。256 Token、8 次预热、20 次重复下，55:45、60:40、70:30、80:20 负载的 Rank 偏斜度分别降低 64.5%、74.1%、43.9% 和 33.3%。单次真实权重迁移约 0.67–0.85 ms。完整 Qwen4 服务能够加载权重并监听端口，真实请求仍受 torch2.10 与 QSA 自定义核组合的 Ascend 507035 vector-core 错误影响，本阶段未宣称完整模型端到端吞吐或正确率收益。
+MoE 专家并行推理会受到专家激活频率不均、Rank 间工作量差异以及通信关键路径的影响。L2-EPLB 在 RecuRSInfer 中负责采集逻辑和物理专家负载，识别持续失衡层，搜索容量合法的专家布局，并根据硬件执行时延和权重迁移成本决定是否更新布局。实现包含窗口化负载统计、偏斜度计算、时延评估、有限候选搜索、Ascend HCCL 权重交换、映射恢复和经验反馈。
 
-## 2. 环境配置
+本次交付在真实 Qwen4 专家权重上增加 Ascend Grouped MatMul 专家执行路径，并完成双 Rank HCCL Dispatch/Combine、专家权重交换和恢复验证。在 80:20 人工路由负载下，1024 Token 和 4096 Token 的离线候选独立复测分别获得约 10.19% 和 7.49% 的单层执行时间降低。256 Token 候选复测出现回退，说明短序列测量波动会抵消部分布局收益。上述数据属于独立 MoE 层候选复测结果，不能替代完整 Qwen4 端到端吞吐验收。
 
-| 配置项 | 实验配置 |
-|---|---|
-| 硬件平台 | Ascend 910C，A3 双 Die |
-| 计算设备 | 物理设备 2、3，双 Rank |
-| 模型 | Qwen4-35B-A3B |
-| 权重精度 | BF16 |
-| vLLM | 0.35.0 私有源码副本 |
-| vLLM-Ascend | 0.35.0 私有源码副本 |
-| CANN | 9.3 beta.2 / 9.3 overlay |
-| PyTorch | 2.10.0+cpu |
-| torch_npu | 2.10.x 私有环境，运行记录分别为 post2 和 post9 |
-| Python | 3.12.13 |
-| 通信后端 | HCCL |
-| 并行策略 | DP=2、EP=2、TP=1 |
-| 专家数量 | 256 个路由专家 |
-| 每个 Rank 专家数量 | 128 |
-| 路由方式 | Top-8 |
-| Qwen4 MoE 层数 | 40 |
-| 当前功能提交 | `fd7bdfb` |
-| 当前本地测试提交 | `9155e0c` |
+## 2. 实现范围与提交内容
 
-完整模型服务使用私有 v0.35 环境和 Qwen4 权重。独立 MoE 层实验只读取第 0 层真实专家权重，运行自包含的专家 MLP 和 HCCL 通信，不依赖 HTTP 服务。虚拟环境、模型权重、CANN overlay、编译产物和原始日志均保留在私有目录，没有纳入 Git 提交。
+本 PR 从最新 `upstream/main` 创建独立分支，合入计划、L2-EPLB 核心实现、Ascend 迁移适配、第二阶段时延和净收益控制、专项性能审计、第三阶段 Grouped MatMul 路径、实验汇总工具和统一报告。核心历史提交为 `fd7bdfb`、`9155e0c`、`d5584d9`、`68c5c9a` 和 `1af0a6f`。虚拟环境、模型权重、CANN 文件、编译产物、Profiler 原始文件和私有配置未提交。
 
-## 3. 技术参考与开源实现
+## 3. 技术方案
 
-| 论文或开源项目 | 年份 | 核心方法 | 本项目借鉴或复用内容 | 论文链接 | 源码链接 |
-|---|---:|---|---|---|---|
-| MoEving | 2026 | 硬件时延感知评估、增量交换收益、有限预算搜索和运行时布局更新 | 采用候选交换、增量评价和有限搜索思路，Ascend 参数使用本机实测数据 | [arXiv:2612.37069](https://arxiv.org/abs/2612.37069) | [moeving](https://github.com/myonie-git/moeving) |
-| MoETuner | 2025 | 专家计算与通信代价联合优化 | 将计算关键路径和通信代价纳入候选布局评分 | [arXiv:2502.06643](https://arxiv.org/abs/2502.06643) | [项目检索入口](https://arxiv.org/abs/2502.06643) |
-| FreeBalance | 2026 | 预测残余负载并约束迁移数量 | 参考迁移数量约束和迁移成本过滤 | [arXiv:2608.14205](https://arxiv.org/abs/2608.14205) | —（本阶段未复用其源码） |
-| vLLM | 2025–2026 | FusedMoE、专家并行和模型运行时 | 作为上游推理框架和模型执行路径 | — | [vllm](https://github.com/vllm-project/vllm) |
-| vLLM-Ascend | 2025–2026 | Ascend EPLB、权重重排、物理映射和 HCCL 通信 | 复用后端权重迁移边界，要求 `apply_expert_placement` 确认真实交换 | — | [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend) |
-| RecuRSInfer | 2026 | RSI 调度、经验记录和性能回放 | 接入 L2-EPLB 控制器、经验日志和验收框架 | — | [RecuRSInfer](https://github.com/GML-Ascend/RecuRSInfer) |
-
-MoEving 的评估器和搜索器是算法参考。RecuRSInfer 重新实现了无 CUDA 依赖的布局、负载、迁移成本和收益接口。Ascend 侧使用 `torch.npu.Event`、HCCL 和真实权重交换测量，未使用 NVIDIA 标定数据。
-
-## 4. 具体实现方案
-
-### 4.1 专家负载采集
-
-`collector.py` 以窗口方式记录 Layer、Rank、逻辑专家、物理专家、阶段、步号、时间戳以及计算、Dispatch、Combine 计时。输入可以是路由 ID，也可以是设备侧已经聚合的计数向量。对于 256 Token、Top-8 路由，每一步包含 2048 次专家分配。独立实验中的 55:45 负载对应 Rank 0/1 初始分配 1128/920，80:20 对应 1640/408。迁移后统计根据当前逻辑到物理槽位映射重新计算本地实际执行量。
-
-### 4.2 专家负载偏斜度评估
-
-代码采用以下定义：
-
-`I = max(L_r) / mean(L_r) - 1`
-
-其中 `L_r` 是目标层 Rank `r` 的有效专家路由分配数量。`I=0` 表示两个 Rank 负载相等，数值越大表示最慢 Rank 可能承担更多路由工作。偏斜度改善率使用 `(I_before-I_after)/I_before` 计算。独立实验中 55:45、60:40、70:30、80:20 的改善率分别为 64.5%、74.1%、43.9% 和 33.3%。
-
-### 4.3 硬件时延感知评估
-
-`profiler.py` 优先使用 NPU Event 记录设备时间。独立层脚本分别测量真实 HCCL all-to-all token buffer 作为 Dispatch 计时、专家 MLP 计算和 all-reduce 作为 Combine 计时，并以计算与通信重叠后的关键路径作为完整层时间。`LatencyEvaluator` 使用专家 Token 数、通信 Token 数、专家权重大小和迁移更新开销构造估计值。当前第一版是轻量化桶模型，实测时延用于记录和校正，预测模型仍会高估部分候选收益，报告保留预测误差，不把预测结果当作实测加速。
-
-### 4.4 专家重映射与候选搜索
-
-`SwapOptimizer` 先按层偏斜度排序，再从热点专家和低负载专家中生成跨 Rank、等容量交换候选。`Placement.swap` 校验 Rank 容量和专家覆盖约束。独立实验中 80:20 负载选择逻辑专家 0 与 136 交换，Rank 负载由 1640/408 变为 1435/613。交换后的逻辑专家仍由原 Router 产生，物理槽位和权重同时更新。
-
-### 4.5 专家迁移成本与净收益评估
-
-决策使用以下公式：
-
-`NetGain(H) = H × (T_before - T_after) - T_migration - T_decision`
-
-`H` 是预计有效步数，`T_before` 和 `T_after` 是单步关键路径时间，迁移和决策开销使用微秒统一计算。80:20 时延策略实测单步节省约 167.96 μs，迁移耗时约 670.08 μs，回本步数约 3.99。对应 32、64、128、256、512 步累计净收益约为 4.70、10.08、20.83、42.33、85.32 ms。55:45、60:40 和 70:30 的时延策略实测没有形成正的单步节省，净收益按负迁移成本保留。
-
-### 4.6 专家权重迁移与映射恢复
-
-独立实验通过双 Rank HCCL send/recv 交换真实 `gate_up_proj` 和 `down_proj` 专家权重，更新逻辑专家到本地物理槽位的映射，再执行恢复交换。项目适配调用链为：
-
-`EplbController → SwapOptimizer → LatencyEvaluator → CallbackMigrationBackend → ascend_mapping_callback`
-
-`CallbackMigrationBackend` 只接受返回 `MigrationResult(applied=True)` 的回调。独立实验使用与项目相同的 `ascend_mapping_callback`，由一个真实张量状态适配器承接 HCCL 交换。该脚本不是完整 vLLM-Ascend engine，因此报告将其标记为 standalone callback path。完整在线 engine 的 `AscendEplbState` 入口仍需在匹配的 vLLM-Ascend 版本中完成注入验证。
-
-### 4.7 RecuRSInfer 框架集成
-
-| 模块 | 文件 | 主要功能 | 当前状态 |
-|---|---|---|---|
-| 配置 | `config.py` | 从模型配置读取层数、专家数、Top-K 和并行参数 | 已实现 |
-| 负载采集 | `collector.py` | 低频窗口统计逻辑/物理专家和设备计时 | 已实现，独立层已使用 |
-| 布局 | `placement.py` | 容量校验、交换、快照和恢复 | 已实现 |
-| 评估 | `evaluator.py` | 计算、通信、迁移成本和关键路径估计 | 已实现，预测模型待校准 |
-| 搜索 | `optimizer.py` | 有界热点/冷点交换搜索 | 已实现 |
-| 控制器 | `controller.py` | 采集、决策、迁移、恢复和经验日志 | 已实现 |
-| 迁移适配 | `migration.py`、`adapter.py` | 真实 callback 边界和 Ascend 映射转换 | 已实现，独立层已调用 |
-| 经验记录 | `experience.py` | 决策和迁移事件 JSONL 记录 | 已实现 |
-| 完整 vLLM 在线接入 | vLLM-Ascend worker | engine 内请求排空点和 communicator-backed callback | 尚未完成 |
+### 3.1 总体流程
 
 ```mermaid
-flowchart LR
-  A[真实路由计数] --> B[窗口负载与偏斜分析]
-  B --> C[候选交换搜索]
-  C --> D[时延与迁移成本评估]
-  D --> E{净收益为正?}
-  E -- 是 --> F[安全点 HCCL 权重迁移]
-  E -- 否 --> G[保持当前布局]
-  F --> H[映射更新与恢复校验]
-  H --> I[真实层性能反馈]
-  I --> B
+flowchart TD
+    A[MoE 路由与专家负载] --> B[窗口化负载采集]
+    B --> C[负载偏斜与热点专家识别]
+    C --> D[候选专家布局搜索]
+    D --> E[硬件时延与通信代价评估]
+    E --> F[迁移净收益计算]
+    F --> G{候选满足收益条件}
+    G -->|是| H[安全点 HCCL 权重迁移]
+    G -->|否| I[保持当前布局]
+    H --> J[映射更新与恢复校验]
+    I --> K[真实硬件执行]
+    J --> K
+    K --> L[实际收益与预测误差记录]
+    L --> M[经验更新与后续决策]
+    M --> D
 ```
 
-## 5. 测试方案
+### 3.2 负载采集和偏斜分析
 
-### 5.1 功能正确性测试
+`collector.py` 记录 Layer、Rank、逻辑专家、物理专家、阶段、窗口步号、时间戳以及计算、Dispatch、Combine 计时。目标层的 Rank 负载偏斜度定义为
 
-专项测试覆盖负载统计、偏斜度、布局合法性、交换容量、路由守恒、候选搜索、增量评估、迁移成本、净收益、恢复和多 Rank 一致性。独立层实验额外校验真实专家权重交换、恢复后输出差异和 HCCL 同步。
+```text
+I = max(L_r) / mean(L_r) - 1
+```
 
-### 5.2 独立 MoE 层真机性能测试
+其中 `L_r` 是 Rank `r` 的有效专家路由分配数量。独立实验中，256 Token、Top-8 路由包含 2048 次专家分配。55:45、60:40、70:30 和 80:20 的 Rank 负载分别为 1128/920、1232/816、1432/616 和 1640/408。
 
-| 测试配置 | 参数 |
+### 3.3 时延感知评估
+
+`profiler.py` 优先使用 NPU Event 记录设备时间。`evaluator.py` 结合专家 Token 数、活跃专家数、跨 Rank 通信量、专家权重大小和迁移更新开销估计关键路径。第一版采用低开销桶模型和增量候选评估，真实 NPU 数据用于独立校验。当前模型不能准确解释所有 Grouped MatMul 形状和通信重叠，因此预测结果不直接作为实测收益。
+
+### 3.4 候选搜索和迁移决策
+
+`optimizer.py` 在固定 Rank 容量约束下，从热点专家和冷门专家中生成同层、等数量交换候选。保持当前布局始终是合法候选。控制器使用
+
+```text
+NetGain(H) = H × (T_before - T_after)
+             - T_migration - T_decision - T_collection
+```
+
+计算净收益。当候选预测收益不足、历史实际收益为负、回本步数超过窗口或关键路径没有变快时，`controller.py` 拒绝迁移。`record_outcome` 会把真实配对结果写入 JSONL，后续同一工作负载和布局会读取最近实际收益。
+
+### 3.5 Ascend 专家执行和通信
+
+`grouped.py` 新增 `AscendGroupedSwiGLUExecutor`，将 Qwen4 专家权重转换为 Ascend Grouped MatMul 布局，按专家分组排序 Token，执行两次 `torch_npu.npu_grouped_matmul` 和一次 `torch_npu.npu_swiglu`，最后恢复 Token 顺序并应用 Top-K 路由权重。
+
+真实 vLLM-Ascend 参考源码中，`token_dispatcher.py` 的 259 行和 364 行分别调用 `npu_moe_distribute_dispatch_v2` 与 `npu_moe_distribute_combine_v2`，`routed_experts.py` 的 253 行和 316 行调用 `npu_grouped_matmul`。本 PR 的独立层路径使用相同的 Ascend 算子和权重布局约定，并执行真实 HCCL Dispatch/Combine。完整 vLLM-Ascend Model Runner 的运行时回调尚未接通，因此独立层结果用于收益空间验证，不宣称完整 engine 集成已完成。
+
+### 3.6 专家权重迁移和恢复
+
+项目调用链为
+
+```text
+EplbController -> SwapOptimizer -> LatencyEvaluator
+               -> CallbackMigrationBackend -> ascend_mapping_callback
+```
+
+真实独立层实验通过双 Rank HCCL 交换 `gate_up_proj` 和 `down_proj` 权重，更新逻辑专家到物理槽位的映射，执行相同路由输入，再通过同一回调恢复原映射。交换前后输出最大绝对误差在现有实验中不超过 `1.19e-7`。
+
+## 4. 工程文件
+
+| 文件 | 功能 |
 |---|---|
-| 模型权重 | Qwen4-35B-A3B 第 0 层真实专家权重 |
-| 计算平台 | Ascend 910C 双 Die |
-| 通信方式 | HCCL |
-| Token 数量 | 256 |
-| 专家数量 | 256 |
-| Top-K | 8 |
-| 预热次数 | 8 |
-| 重复次数 | 20 |
-| 负载分布 | 55:45、60:40、70:30、80:20 |
-| 对照策略 | 默认布局、Token 贪心策略 |
-| 实验策略 | 时延与迁移成本感知策略 |
+| `config.py` | 模型配置、并行参数和窗口配置 |
+| `collector.py` | 负载窗口、阶段、计时和守恒统计 |
+| `placement.py` | 逻辑/物理映射、容量校验、交换和恢复 |
+| `evaluator.py` | 计算、通信和迁移成本评估 |
+| `optimizer.py` | 有限预算候选交换搜索 |
+| `controller.py` | 采集、决策、迁移、回退和反馈记录 |
+| `migration.py`、`adapter.py` | callback 迁移边界和 Ascend 映射适配 |
+| `experience.py` | 决策和实测结果 JSONL 存储 |
+| `grouped.py` | Ascend Grouped MatMul 独立专家执行 |
+| `l2_eplb_moe_layer_phase2.py` | 双 Rank HCCL、迁移和候选扫描脚本 |
+| `l2_eplb_grouped_single_bench.py` | 单 Die Python/Grouped 对照脚本 |
+| `phase3_summary.py` | 原始 JSON 到 CSV 的可复现汇总 |
+| `tests/test_l2_eplb_*.py` | L2-EPLB 专项单元测试 |
 
-每个策略使用同一逻辑路由输入和同一份真实专家权重。所有 NPU Event 在读取前同步，迁移时间包含双 Rank 权重搬运、映射更新和同步。原生 EPLB 在独立层脚本中没有独立 engine 调用入口，因此未作为有效实验组填写。
+## 5. 真机实验环境
 
-### 5.3 完整模型端到端测试方案
+| 配置项 | 实际配置 |
+|---|---|
+| 硬件 | Ascend 910C，双 Die，双 Rank |
+| 模型 | Qwen4-35B-A3B BF16，第 0 层真实专家权重 |
+| 专家并行 | EP=2，TP=1，独立层使用真实 HCCL |
+| 专家规模 | 256 个路由专家，每 Rank 128 个槽位 |
+| 路由 | Top-K=8 |
+| 框架参考 | vLLM 0.35.0、vLLM-Ascend 0.35.0 私有源码副本 |
+| 通信 | HCCL |
+| 数据目录 | `runs/l2-eplb/`，不纳入 Git |
+| 代码基线 | `68c5c9a` |
+| 本次提交 | 以本分支 HEAD 为准 |
 
-完整 Qwen4 端到端验收仍按 DP2、EP2、TP1、并发 16、4096→256 和 1024→1024 三组策略配对执行。当前服务已完成权重加载和 API 监听，但真实请求在 QSA 自定义事务执行阶段触发 vector-core 507035，HTTP 状态为 500。因此 TTFT、TPOT、吞吐和输出正确率暂不填入本阶段结果。
+实验环境副本和模型权重位于工程目录之外的私有位置，提交中只保留环境变量和命令行参数形式的复现说明。
 
-## 6. 测试结果
+## 6. 实验结果
 
-### 6.1 专家负载均衡效果
+### 6.1 Grouped MatMul 与 Python 参考路径
 
-| 初始负载比例 | 调整前 Rank 负载 | 调整后 Rank 负载 | 调整前偏斜度 | 调整后偏斜度 | 偏斜度改善率 |
-|---|---:|---:|---:|---:|---:|
-| 55:45 | 1128/920 | 987/1061 | 0.102 | 0.036 | 64.5% |
-| 60:40 | 1232/816 | 1078/970 | 0.203 | 0.053 | 74.1% |
-| 70:30 | 1432/616 | 1253/795 | 0.398 | 0.224 | 43.9% |
-| 80:20 | 1640/408 | 1435/613 | 0.602 | 0.401 | 33.3% |
+单 Die 实验使用真实 Qwen4 第 0 层专家权重、10 次预热和 20 次重复。
 
-### 6.2 时延与通信结果
+| Token | Python 平均 ms | Grouped 平均 ms | 观察加速 | 最大绝对误差 |
+|---:|---:|---:|---:|---:|
+| 256 | 20.9956 | 1.4746 | 14.24x | 0.0078125 |
+| 1024 | 22.2847 | 2.9811 | 7.48x | 0.0078125 |
 
-| 初始负载 | 策略 | Dispatch ms | 专家计算 ms | Combine ms | 最慢 Rank 完整耗时 ms | 迁移 ms |
-|---|---|---:|---:|---:|---:|---:|
-| 55:45 | 时延迁移 | 0.184→0.184 | 18.612→19.382 | 0.557→1.252 | 18.879→19.634 | 0.685 |
-| 60:40 | 时延迁移 | 0.193→0.185 | 19.450→19.941 | 1.024→1.919 | 19.809→20.208 | 0.690 |
-| 70:30 | 时延迁移 | 0.206→0.177 | 18.831→19.663 | 0.681→1.565 | 19.090→19.912 | 0.675 |
-| 80:20 | 时延迁移 | 0.193→0.171 | 19.810→19.634 | 1.048→1.308 | 20.063→19.895 | 0.670 |
+4096 Token 的单 Die 测量存在异步抖动，未据此宣称稳定加速。双 Rank 重映射实验全部使用 Grouped 路径并单独记录专家布局收益。
 
-80:20 负载下最慢 Rank 执行时间降低约 0.84%。其余负载的完整层时间分别增加约 4.0%、2.0% 和 4.3%。这说明 Token 负载均衡与通信、算子调度和实际关键路径时间之间仍存在差异。
+### 6.2 负载偏斜改善
 
-### 6.3 迁移净收益
+| 初始负载 | 调整前 Rank 负载 | 调整后 Rank 负载 | 偏斜度改善率 |
+|---|---:|---:|---:|
+| 55:45 | 1128/920 | 987/1061 | 64.5% |
+| 60:40 | 1232/816 | 1078/970 | 74.1% |
+| 70:30 | 1432/616 | 1253/795 | 43.9% |
+| 80:20 | 1640/408 | 1435/613 | 33.3% |
 
-| 初始负载 | 32 步 | 64 步 | 128 步 | 256 步 | 512 步 |
-|---|---:|---:|---:|---:|---:|
-| 55:45 | -0.685 ms | -0.685 ms | -0.685 ms | -0.685 ms | -0.685 ms |
-| 60:40 | -0.690 ms | -0.690 ms | -0.690 ms | -0.690 ms | -0.690 ms |
-| 70:30 | -0.675 ms | -0.675 ms | -0.675 ms | -0.675 ms | -0.675 ms |
-| 80:20 | 4.705 ms | 10.079 ms | 20.828 ms | 42.327 ms | 85.324 ms |
+### 6.3 候选布局独立复测
 
-### 6.4 功能正确性及工程测试结果
+离线扫描从 32 个跨 Rank 单对交换候选中选取候选布局，再使用独立测量轮次复测。
 
-| 测试项目 | 测试结果 | 状态 |
-|---|---|---|
-| 双 Rank HCCL 通信 | 独立层真实执行 | 通过 |
-| 专家权重交换 | 真实权重 P2P 交换 | 通过 |
-| 专家映射恢复 | 交换后恢复原映射 | 通过 |
-| 交换及恢复最大绝对误差 | 既有独立验证最大值 ≤2.98×10⁻⁸ | 通过 |
-| GDN 算子 FP32 校验 | 直接算子 `v_new` 最大误差 0 | 通过 |
-| L2-EPLB 专项测试 | 11 passed，2 skipped | 通过 |
-| 全仓库测试 | 288 passed，2 skipped | 通过 |
-| `scope.py --check` | 通过 | 通过 |
-| `git diff --check` | 通过 | 通过 |
-| 完整 Qwen4 HTTP 正确性 | HTTP 500，QSA 507035 | 未完成 |
+| Token | 负载 | 默认 ms | 扫描最佳 ms | 扫描提升 | 独立复测 ms | 独立复测提升 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 80:20 | 1.2046 | 1.0852 | 9.91% | 1.1419 | -1.69% |
+| 1024 | 80:20 | 1.9989 | 1.8933 | 5.28% | 1.7960 | 10.19% |
+| 4096 | 80:20 | 11.7979 | 10.1982 | 13.56% | 10.5758 | 7.49% |
 
-## 7. 最终效果与阶段验收
+4096 Token 候选 `(1,128)` 在两个独立种子测量中均优于默认布局。1024 Token 候选 `(0,130)` 在当前独立复测中获得 10.19% 单层收益。256 Token 扫描最佳候选在独立复测中回退，因此不作为稳定收益结论。
 
-| 验收项目 | 原定目标 | 实际结果 | 完成状态 |
+### 6.4 迁移与决策开销
+
+| Token | 负载 | 单步节省 us | 迁移 ms | 决策约 ms | 不含决策回本步数 | 64 步净收益 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 80:20 | -19.1 | 1.264 | 456 | 不可回本 | 负 |
+| 1024 | 80:20 | 203.9 | 0.827 | 456 | 4.1 | 负 |
+| 4096 | 80:20 | 855.6 | 1.509 | 456 | 1.8 | 负 |
+
+当前搜索决策仍在控制路径内，约 450–460 ms 的决策时间会使短执行窗口无法获得正净收益。控制器已经保留当前布局并拒绝历史负收益候选，避免把离线单层加速直接误判为在线收益。
+
+## 7. 测试与验收
+
+| 检查项 | 结果 |
+|---|---|
+| 全仓库单元测试 | 292 passed，2 skipped |
+| L2-EPLB 控制器专项测试 | 通过 |
+| 双 Rank HCCL Dispatch/Combine | 真实独立层执行通过 |
+| 专家权重交换与恢复 | 通过 |
+| 映射和路由一致性 | 通过 |
+| `python tools/scope.py --check` | 通过 |
+| `git diff --check` | 通过 |
+| 完整 Qwen4 HTTP 正确性 | 仍受 QSA vector-core 507035 阻塞 |
+
+| 原始验收指标 | 目标 | 当前结果 | 状态 |
 |---|---|---|---|
-| 功能完整性 | 负载采集、候选映射、交换及恢复 | 独立层链路已完成，完整 engine callback 尚未接通 | 部分完成 |
-| 专家负载均衡 | 偏斜度降低 10%以上 | 目标负载下降 33.3%–74.1% | 达标 |
-| 专家执行效率 | 最慢 Rank 耗时降低 5%以上 | 80:20 降低约 0.84%，其余负载增加 | 未达标 |
-| 端到端推理性能 | 输出吞吐提升 3%以上 | 完整 Qwen4 请求被 QSA 507035 阻塞 | 未验证 |
+| 真实负载采集、候选、交换、恢复 | 完成闭环 | 独立层完成，完整 engine 回调未接入 | 部分完成 |
+| 目标层偏斜度 | 降低 10% 以上 | 降低 33.3%–74.1% | 达标 |
+| 最慢 Rank 平均耗时 | 降低 5% 以上 | 80:20 约降低 0.84%，其他负载回退 | 未达标 |
+| 完整模型输出吞吐 | 提升 3% 以上 | 完整请求尚未通过 | 未验证 |
 
-阶段结论是，L2-EPLB 已经完成独立真实专家层的负载采集、算法选型、HCCL 权重迁移、映射更新、恢复和收益核算。Token 负载偏斜显著改善，但单层真实关键路径没有在所有负载上同步改善，当前时延模型需要引入更准确的通信重叠、算子形状和 Rank 等待特征。下一阶段应优先获得匹配的 torch2.13/torch_npu 运行环境，完成 QSA 兼容性修复，再进行完整模型三组端到端实验，并利用实际反馈过滤预测为正但真实为负的候选布局。
+## 8. 已知边界和复现方式
 
-## 8. 实验产物与复现说明
+本交付没有把 standalone Grouped/HCCL 实验描述为完整 vLLM-Ascend engine 集成。完整 engine 仍需要在匹配的 vLLM-Ascend 版本中接收真实路由状态，在请求排空安全点调用迁移 callback，并由所有 EP Rank 同步刷新专家映射。Qwen4 端到端结果未填入吞吐、TTFT、TPOT 或正确率表格。阶段实验显示，后续应优先异步化候选搜索、复用已验证布局、提高时延模型对通信重叠和 Grouped MatMul 形状的解释能力。
 
-主要实验产物位于 `runs/l2-eplb/`，包括 `independent_moe_perf_256_repeat20.json`、对应 CSV、`independent_moe_layer_private.json`、`gdn_op_validation.json`、`real_inference_correctness_v035.json` 和兼容补丁记录。环境、模型权重、CANN overlay、编译产物和原始 Profiler 文件不提交到 Git。复现实验需要在 Ascend 910C、CANN 9.3、vLLM/vLLM-Ascend 0.35 环境中设置 `ASCEND_RT_VISIBLE_DEVICES=2,3`，初始化 HCCL 后运行独立 MoE 层基准脚本。该脚本依赖本地 Qwen4 权重和设备环境，未将权重、环境或含私有路径的脚本提交到仓库。复现时应将脚本中的模型路径、项目根目录和输出目录替换为本地路径，并使用 `RSI_MODEL`、`RSI_EPLB_PERF_OUT`、`RSI_MOE_TOKENS`、`RSI_MOE_WARMUPS` 和 `RSI_MOE_REPEATS` 参数。报告对应的本地功能实现版本为 `fd7bdfb`，测试修订为 `9155e0c`。
+主要原始数据位于 `runs/l2-eplb/`，该目录被 Git 忽略。模型路径、设备号和输出目录均通过环境变量或命令行参数提供，模型权重、虚拟环境和原始运行日志不属于提交内容。
+
+```bash
+cd "$RECURSINFER_ROOT"
+export ASCEND_RT_VISIBLE_DEVICES=2,3
+export RSI_MOE_BACKEND=grouped
+export RSI_EPLB_DECISION_COST_US=500000
+
+python recursinfer/level2/eplb/l2_eplb_grouped_single_bench.py \
+  --tokens 256 --warmups 10 --repeats 20 \
+  --output runs/l2-eplb/grouped_single_256.json
+
+torchrun --nproc_per_node=2 \
+  recursinfer/level2/eplb/l2_eplb_moe_layer_phase2.py \
+  --tokens 4096 --warmups 10 --repeats 20 \
+  --output runs/l2-eplb/phase3_grouped_4096_repeat20.json
+
+RSI_EPLB_SWEEP_COUNT=32 RSI_EPLB_SWEEP_ONLY_RATIO=0.8 \
+torchrun --nproc_per_node=2 \
+  recursinfer/level2/eplb/l2_eplb_moe_layer_phase2.py \
+  --tokens 4096 --warmups 2 --repeats 5 \
+  --output runs/l2-eplb/phase3_sweep_4096_80.json
+
+python -m recursinfer.level2.eplb.phase3_summary \
+  --run-dir runs/l2-eplb \
+  --output runs/l2-eplb/phase3_summary.csv
+```
