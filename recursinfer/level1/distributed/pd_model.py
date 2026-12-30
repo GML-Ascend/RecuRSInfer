@@ -9,7 +9,7 @@ Models startup-time P/D pool partitioning on 4+ die Ascend 910C/A3 clusters:
 from dataclasses import asdict, dataclass
 
 from ...records import check
-from .comm_model import CommParams, predict_plan_performance
+from .comm_model import ASCEND_910C_QWEN4_CALIBRATED, CommParams, predict_plan_performance
 from .hardware import ASCEND_910C_A3, QWEN4_35B_A3B, HardwareSpec, ModelSpec, request_kv_blocks
 from .topology import FABRIC_SPECS, ascend_a3_topology, recommend_tp_placement
 
@@ -68,14 +68,26 @@ def evaluate_pd_partition(
     batch_seqs_per_replica: int = 16,
     chunk_budget: int = 8192,
     fabric: str = "hccs_mesh",
-    params: CommParams = CommParams(),
+    decode_mode: str = "dp2-ep2",
+    params: CommParams | None = None,
 ) -> PDPartitionResult:
-    """Evaluate a startup PD partition assigning ``prefill_dies`` to prefill and rest to decode."""
+    """Evaluate a startup PD partition assigning ``prefill_dies`` to prefill and rest to decode.
+
+    ``decode_mode`` selects the decode pool layout: ``"dp2-ep2"`` (2-die EP), ``"tp1-les"``
+    (single-die LES with Breakable FULL_DECODE_ONLY ACLGraph when supported), or ``"auto"``
+    (picks the faster decode pool between the two).
+    """
     check(type(total_dies) is int and total_dies >= 4 and total_dies % 2 == 0, "total_dies must be even >= 4")
+    check(decode_mode in ("dp2-ep2", "tp1-les", "auto"), f"Unknown decode_mode {decode_mode}")
     decode_dies = total_dies - prefill_dies
     check(prefill_dies >= 2 and decode_dies >= 2 and prefill_dies % 2 == 0, "Need >=2 dies per pool (even)")
+    eff_params = (
+        params
+        if params is not None
+        else (ASCEND_910C_QWEN4_CALIBRATED if (model.name == "Qwen4-35B-A3B" and hardware.name == "ascend-910c-a3") else CommParams())
+    )
 
-    # Prefill pool uses TP=2 per card (low TTFT); Decode pool uses DP-EP (high decode throughput).
+    # Prefill pool uses TP=2 per card (low TTFT); Decode pool uses DP-EP or single-die LES ACLGraph.
     p_replicas = prefill_dies // 2
     d_replicas = decode_dies // 2
     topo2 = ascend_a3_topology(num_dies=2, devices="0,1")
@@ -86,17 +98,50 @@ def evaluate_pd_partition(
         avg_prompt_tokens=avg_prompt_tokens,
         avg_output_tokens=avg_output_tokens,
         chunk_budget=chunk_budget,
-        params=params,
+        params=eff_params,
     )
-    d_cost = predict_plan_performance(
+    d_cost_ep = predict_plan_performance(
         model, hardware, topo2, recommend_tp_placement(topo2, 1, 2),
         plan_spec="dp2-ep2", tp=1, dp=2, ep=2,
         batch_seqs=batch_seqs_per_replica,
         avg_prompt_tokens=avg_prompt_tokens,
         avg_output_tokens=avg_output_tokens,
         chunk_budget=chunk_budget,
-        params=params,
+        params=eff_params,
     )
+    use_les = (decode_mode == "tp1-les" and model.supports_les)
+    if decode_mode == "auto" and model.supports_les:
+        d_cost_les = predict_plan_performance(
+            model, hardware, topo2, recommend_tp_placement(topo2, 1, 2),
+            plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+            batch_seqs=batch_seqs_per_replica,
+            avg_prompt_tokens=avg_prompt_tokens,
+            avg_output_tokens=avg_output_tokens,
+            chunk_budget=chunk_budget,
+            les_slots=model.les_default_slots,
+            les_aclgraph=True,
+            params=eff_params,
+        )
+        if d_cost_les.predicted_tpot_ms < d_cost_ep.predicted_tpot_ms:
+            use_les = True
+            d_cost = d_cost_les
+        else:
+            d_cost = d_cost_ep
+    elif use_les:
+        d_cost = predict_plan_performance(
+            model, hardware, topo2, recommend_tp_placement(topo2, 1, 2),
+            plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+            batch_seqs=batch_seqs_per_replica,
+            avg_prompt_tokens=avg_prompt_tokens,
+            avg_output_tokens=avg_output_tokens,
+            chunk_budget=chunk_budget,
+            les_slots=model.les_default_slots,
+            les_aclgraph=True,
+            params=eff_params,
+        )
+    else:
+        d_cost = d_cost_ep
+    decode_plan_label = f"{decode_dies}x(tp1-les)" if use_les else f"{d_replicas}x(dp2-ep2)"
 
     kv_mb, kv_ms = kv_transfer_cost(model, avg_prompt_tokens, fabric=fabric)
     # Prefill pool processes pure prefill waves without decode interference.
@@ -122,7 +167,7 @@ def evaluate_pd_partition(
         prefill_dies=prefill_dies,
         decode_dies=decode_dies,
         prefill_plan=f"{p_replicas}x(tp2)",
-        decode_plan=f"{d_replicas}x(dp2-ep2)",
+        decode_plan=decode_plan_label,
         fabric=fabric,
         kv_transfer_mb=kv_mb,
         kv_transfer_ms=kv_ms,
@@ -144,7 +189,8 @@ def optimize_pd_ratio(
     avg_prompt_tokens: int = 1024,
     avg_output_tokens: int = 64,
     fabric: str = "hccs_mesh",
-    params: CommParams = CommParams(),
+    decode_mode: str = "dp2-ep2",
+    params: CommParams | None = None,
 ) -> dict:
     """Search all valid even ``(P, D)`` partitions on ``total_dies`` and pick peak throughput."""
     check(type(total_dies) is int and total_dies >= 4 and total_dies % 2 == 0, "total_dies must be even >= 4")
@@ -154,7 +200,7 @@ def optimize_pd_ratio(
             model=model, hardware=hardware,
             avg_prompt_tokens=avg_prompt_tokens,
             avg_output_tokens=avg_output_tokens,
-            fabric=fabric, params=params,
+            fabric=fabric, decode_mode=decode_mode, params=params,
         )
         for p_dies in range(2, total_dies, 2)
     ]

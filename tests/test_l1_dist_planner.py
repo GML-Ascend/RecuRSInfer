@@ -85,3 +85,36 @@ class PlannerTests(TestCase):
         self.assertGreaterEqual(
             by_key[(16, 8192)]["predicted_tok_s"], by_key[(16, 4096)]["predicted_tok_s"]
         )
+
+    def test_single_die_and_eight_die_qwen4_with_les_breakable_aclgraph(self):
+        # 1-die Qwen4 supports tp1-les with Breakable FULL_DECODE_ONLY ACLGraph.
+        topo1 = ascend_a3_topology(num_dies=1, devices="0")
+        rec1 = recommend_plan(topo1, model=QWEN4_35B_A3B, hardware=ASCEND_910C_A3)
+        self.assertEqual(rec1["recommended"], "tp1-les")
+        self.assertEqual(rec1["ranked"][0]["les_aclgraph_regime"], "full_decode_aclgraph")
+
+        # 8-die (4-card) Qwen4 has all 6 plans feasible once multi-card host RAM is modeled.
+        topo8 = ascend_a3_topology(num_dies=8)
+        rec8 = recommend_plan(topo8, model=QWEN4_35B_A3B, hardware=ASCEND_910C_A3)
+        self.assertEqual(rec8["feasible_count"], 6)
+        self.assertEqual(rec8["recommended"], "dp8-tp1-les")
+
+        # Violating sparse_pipeline=False rejects LES Breakable ACLGraph constraint.
+        topo2 = ascend_a3_topology(num_dies=2, devices="0,1")
+        bad_sparse = check_plan_feasibility(
+            "dp2-tp1-les", topo2,
+            constraints=PlannerConstraints(les_aclgraph=True, les_sparse_pipeline=True),
+        )
+        self.assertFalse(bad_sparse.feasible)
+        self.assertIn("les_aclgraph_constraints", bad_sparse.violations)
+
+        # Strict in-bounds capture check rejects c=48/die (96 total on dp=2 > 16*2=32).
+        over = check_plan_feasibility(
+            "dp2-tp1-les", topo2,
+            constraints=PlannerConstraints(
+                max_num_seqs=96, les_aclgraph=True, require_les_aclgraph_in_bounds=True
+            ),
+        )
+        self.assertFalse(over.feasible)
+        self.assertIn("les_aclgraph_constraints", over.violations)
+        self.assertEqual(over.cost.les_aclgraph_regime, "capture_overflow")

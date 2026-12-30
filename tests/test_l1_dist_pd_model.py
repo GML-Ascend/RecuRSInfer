@@ -33,3 +33,14 @@ class PDModelTests(TestCase):
         self.assertEqual(sum(glm_opt["optimal_split"]), 8)
         with self.assertRaises(ValueError):
             evaluate_pd_partition(2, 2)
+
+    def test_pd_decode_pool_supports_les_breakable_aclgraph_and_auto(self):
+        les_part = evaluate_pd_partition(
+            8, 2, model=QWEN4_35B_A3B, decode_mode="tp1-les", avg_prompt_tokens=1024, avg_output_tokens=64
+        )
+        self.assertEqual(les_part.decode_plan, "6x(tp1-les)")
+        auto_part = evaluate_pd_partition(
+            8, 2, model=QWEN4_35B_A3B, decode_mode="auto", avg_prompt_tokens=1024, avg_output_tokens=64
+        )
+        self.assertIn(auto_part.decode_plan, ("6x(tp1-les)", "3x(dp2-ep2)"))
+        self.assertGreater(auto_part.system_tok_s, 0.0)

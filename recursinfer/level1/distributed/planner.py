@@ -8,7 +8,12 @@ feasibility proofs, and ranks feasible plans under configurable objectives.
 from dataclasses import asdict, dataclass
 
 from ...records import check
-from .comm_model import CommParams, StepCost, predict_plan_performance
+from .comm_model import (
+    ASCEND_910C_QWEN4_CALIBRATED,
+    CommParams,
+    StepCost,
+    predict_plan_performance,
+)
 from .hardware import (
     ASCEND_910C_A3,
     QWEN4_35B_A3B,
@@ -38,9 +43,26 @@ class PlannerConstraints:
     include_les: bool = True
     require_aclgraph_safe: bool = True
     kv_blocks_override: int | None = None
+    les_aclgraph: bool = True
+    les_sparse_pipeline: bool = False
+    les_lookahead: int = 0
+    les_compile_mode: int = 0
+    require_les_aclgraph_in_bounds: bool = False
 
     def describe(self) -> dict:
         return asdict(self)
+
+
+def _default_comm_params(
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    comm_params: CommParams | None,
+) -> CommParams:
+    if comm_params is not None:
+        return comm_params
+    if model.name == "Qwen4-35B-A3B" and hardware.name == "ascend-910c-a3":
+        return ASCEND_910C_QWEN4_CALIBRATED
+    return CommParams()
 
 
 @dataclass(frozen=True)
@@ -73,9 +95,10 @@ def check_plan_feasibility(
     model: ModelSpec = QWEN4_35B_A3B,
     hardware: HardwareSpec = ASCEND_910C_A3,
     constraints: PlannerConstraints = PlannerConstraints(),
-    comm_params: CommParams = CommParams(),
+    comm_params: CommParams | None = None,
 ) -> FeasibilityProof:
     """Evaluate every physical, memory, topology, and SLO constraint for ``spec``."""
+    eff_params = _default_comm_params(model, hardware, comm_params)
     raw = make_extended_plan(spec, topology.device_ids())
     groups = recommend_tp_placement(topology, raw.tp, raw.dp)
     placed = ExtendedParallelPlan(
@@ -93,6 +116,7 @@ def check_plan_feasibility(
         max_num_batched_tokens=constraints.max_num_batched_tokens,
         max_num_seqs=constraints.max_num_seqs,
         les_slots=placed.les_slots,
+        les_aclgraph=constraints.les_aclgraph,
         dp_shared_memory=constraints.dp_shared_memory,
         kv_blocks_override=constraints.kv_blocks_override,
     )
@@ -112,8 +136,24 @@ def check_plan_feasibility(
         chunk_budget=constraints.max_num_batched_tokens,
         les_slots=placed.les_slots,
         aclgraph_full_decode=constraints.require_aclgraph_safe,
-        params=comm_params,
+        les_aclgraph=constraints.les_aclgraph,
+        les_sparse_pipeline=constraints.les_sparse_pipeline,
+        les_lookahead=constraints.les_lookahead,
+        les_compile_mode=constraints.les_compile_mode,
+        params=eff_params,
     )
+
+    seqs_per_dp = max(1.0, constraints.max_num_seqs / max(1, placed.dp))
+    les_max_bs = model.les_aclgraph_max_batch(placed.les_slots) if placed.les_slots > 0 else 0
+    les_ag_ok = True
+    if placed.les_slots > 0 and constraints.les_aclgraph:
+        les_ag_ok = bool(
+            not constraints.les_sparse_pipeline
+            and int(constraints.les_lookahead) == 0
+            and int(constraints.les_compile_mode) == 0
+        )
+        if constraints.require_les_aclgraph_in_bounds:
+            les_ag_ok = les_ag_ok and (seqs_per_dp <= les_max_bs)
 
     checks = {
         "head_divisibility": (
@@ -125,6 +165,7 @@ def check_plan_feasibility(
         ),
         "eplb_dp_compatible": not (constraints.enable_eplb and placed.dp > 1),
         "les_supported": (placed.les_slots == 0 or model.supports_les),
+        "les_aclgraph_constraints": les_ag_ok,
         "hbm_fits": memory.fits_hbm,
         "kv_blocks_floor": memory.estimated_kv_blocks >= constraints.min_kv_blocks,
         "ple_shm_safe": memory.ple_shm_safe,
@@ -154,7 +195,7 @@ def enumerate_feasible_plans(
     model: ModelSpec = QWEN4_35B_A3B,
     hardware: HardwareSpec = ASCEND_910C_A3,
     constraints: PlannerConstraints = PlannerConstraints(),
-    comm_params: CommParams = CommParams(),
+    comm_params: CommParams | None = None,
     specs: tuple[str, ...] | None = None,
 ) -> list[FeasibilityProof]:
     """Evaluate all candidate plans for ``topology`` and return every proof (feasible + infeasible)."""
@@ -208,7 +249,7 @@ def recommend_plan(
     model: ModelSpec = QWEN4_35B_A3B,
     hardware: HardwareSpec = ASCEND_910C_A3,
     constraints: PlannerConstraints = PlannerConstraints(),
-    comm_params: CommParams = CommParams(),
+    comm_params: CommParams | None = None,
     objective: str = "throughput",
     specs: tuple[str, ...] | None = None,
 ) -> dict:
@@ -249,6 +290,7 @@ def recommend_plan(
                 estimated_kv_blocks=p.memory.estimated_kv_blocks,
                 weight_gb=p.memory.weight_gb,
                 bottleneck=p.cost.bottleneck,
+                les_aclgraph_regime=p.cost.les_aclgraph_regime,
                 intra_card_ratio=p.placement["intra_card_ratio"],
                 proof=p.describe(),
             )
@@ -307,14 +349,14 @@ def format_recommendation_markdown(rec: dict) -> str:
         f"目标: `{rec['objective']}` | 可行方案: {rec['feasible_count']}/{rec['total_evaluated']} | "
         f"推荐方案: **`{rec['recommended']}`**",
         "",
-        "| 方案 | 预测 tok/s | 预测 TPOT ms | 预测 TTFT ms | 估算 KV 块 | 单 Die 权重 GB | 瓶颈 | 评分 |",
-        "|---|---:|---:|---:|---:|---:|---|---:|",
+        "| 方案 | 预测 tok/s | 预测 TPOT ms | 预测 TTFT ms | 估算 KV 块 | 单 Die 权重 GB | 瓶颈 | LES ACLGraph | 评分 |",
+        "|---|---:|---:|---:|---:|---:|---|---|---:|",
     ]
     for r in rec["ranked"]:
         lines.append(
             f"| {r['spec']} | {r['predicted_tok_s']:.2f} | {r['predicted_tpot_ms']:.1f} | "
             f"{r['predicted_ttft_ms']:.1f} | {r['estimated_kv_blocks']} | "
-            f"{r['weight_gb']:.2f} | {r['bottleneck']} | {r['score']:.4f} |"
+            f"{r['weight_gb']:.2f} | {r['bottleneck']} | {r.get('les_aclgraph_regime', 'not_applicable')} | {r['score']:.4f} |"
         )
     if rec["rejected"]:
         lines += ["", "## 淘汰方案及约束违背"]
