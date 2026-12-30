@@ -6,6 +6,8 @@ where single-block-size guards under-count every request by 5 physical blocks.
 
 from __future__ import annotations
 
+from math import ceil
+
 from ...level1.kv.layout import GroupSpec, blocks, shared_prefix_savings
 
 
@@ -157,3 +159,30 @@ def compute_cow_guard(
             sub_hits += 1
     total = max(0, int(base_cow_guard)) + min(max(0, int(max_dynamic)), sub_hits)
     return total, sub_hits
+
+
+def predict_chunk_stalls(
+    uncached_prefill_tokens_list,
+    budget: int,
+    running_decodes: int = 0,
+    pure_ms: float = 25.0,
+    mixed_ms: float = 320.0,
+) -> dict:
+    """Estimate eager mixed-batch steps & decode stall tax under FULL_DECODE_ONLY ACLGraph.
+
+    Under 910C FULL_DECODE_ONLY ACLGraph, every step carrying >= 1 prefill token exits
+    ACLGraph into eager mixed-batch mode. Smaller ``budget`` splits long prefills into
+    more mixed steps, multiplying total decode stall cost.
+    """
+    eff_room = max(1, int(budget) - max(0, int(running_decodes)))
+    total_uncached = sum(max(0, int(t)) for t in (uncached_prefill_tokens_list or ()))
+    mixed_steps = ceil(total_uncached / eff_room) if total_uncached > 0 else 0
+    penalty_per_step = max(0.0, float(mixed_ms) - float(pure_ms))
+    decode_stall_ms = round(mixed_steps * penalty_per_step * max(0, int(running_decodes)), 2)
+    return {
+        "total_uncached_tokens": total_uncached,
+        "effective_prefill_room": eff_room,
+        "mixed_steps": mixed_steps,
+        "decode_stall_req_ms": decode_stall_ms,
+        "aclgraph_dominated": int(budget) < 4096 and mixed_steps > 1,
+    }
