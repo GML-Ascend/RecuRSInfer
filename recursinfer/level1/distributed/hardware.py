@@ -203,3 +203,160 @@ def get_model(name: str = "Qwen4-35B-A3B") -> ModelSpec:
         if k.lower() == key:
             return spec
     raise ValueError(f"Unknown model profile: {name}")
+
+
+@dataclass(frozen=True)
+class MemoryBudget:
+    """Per-die HBM and host /dev/shm memory accounting for a startup parallel plan."""
+
+    weight_gb: float
+    activation_gb: float
+    runtime_overhead_gb: float
+    usable_hbm_gb: float
+    kv_pool_gb: float
+    kv_bytes_per_block: int
+    estimated_kv_blocks: int
+    fits_hbm: bool
+    hbm_headroom_gb: float
+    ple_shm_required_gb: float
+    ple_shm_available_gb: float
+    ple_shm_safe: bool
+    ple_host_ram_required_gb: float
+    ple_host_ram_safe: bool
+    feasible: bool
+    advisories: tuple[str, ...] = ()
+
+    def describe(self) -> dict:
+        return asdict(self)
+
+
+def request_kv_blocks(model: ModelSpec, seq_len: int) -> dict[str, int]:
+    """Compute per-group and total logical blocks required by one sequence of length ``seq_len``."""
+    check(type(seq_len) is int and seq_len >= 1, "seq_len must be a positive int")
+    breakdown: dict[str, int] = {}
+    for g in model.kv_groups:
+        if g.fixed_per_seq_blocks > 0:
+            blocks = g.fixed_per_seq_blocks
+        else:
+            blocks = (seq_len + g.block_tokens - 1) // g.block_tokens
+        breakdown[g.name] = blocks
+    breakdown["total"] = sum(breakdown.values())
+    return breakdown
+
+
+def estimate_memory_budget(
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    *,
+    tp: int,
+    dp: int,
+    ep: int,
+    memory_fraction: float = 0.78,
+    max_num_batched_tokens: int = 8192,
+    max_num_seqs: int = 16,
+    les_slots: int = 0,
+    dp_shared_memory: bool = False,
+    kv_blocks_override: int | None = None,
+) -> MemoryBudget:
+    """Estimate per-die HBM usage, KV block capacity, and PLE /dev/shm feasibility."""
+    check(type(tp) is int and tp >= 1, "tp must be >= 1")
+    check(type(dp) is int and dp >= 1, "dp must be >= 1")
+    check(type(ep) is int and ep >= 0, "ep must be >= 0")
+    check(max_num_batched_tokens >= 128, "max_num_batched_tokens must be >= 128")
+    check(max_num_seqs >= 1, "max_num_seqs must be >= 1")
+    check(type(les_slots) is int and les_slots >= 0, "les_slots must be >= 0")
+
+    advisories: list[str] = []
+    usable = hardware.usable_hbm_gb(memory_fraction)
+
+    # Dense weights shard across TP only; MoE expert weights shard across EP (when enabled) or TP.
+    dense_gb = (model.dense_params_b * model.dtype_bytes) / tp
+    expert_divisor = ep if ep > 0 else tp
+    expert_gb = (model.expert_params_b * model.dtype_bytes) / expert_divisor
+
+    if les_slots > 0:
+        if not model.supports_les:
+            advisories.append(f"Model {model.name} does not declare LES support")
+        else:
+            # LES retains active/cached expert slots in HBM and offloads cold experts to host RAM.
+            keep_ratio = min(1.0, max(0.15, les_slots / max(1, model.num_routed_experts)))
+            offload_saved = min(
+                expert_gb * (1.0 - keep_ratio),
+                model.les_weight_offload_gb_tp1 / max(1, expert_divisor),
+            )
+            expert_gb = max(0.5, expert_gb - offload_saved)
+
+    weight_gb = round(dense_gb + expert_gb, 3)
+
+    # Activation & workspace buffers scale with batched tokens, hidden dim, and concurrency.
+    act_bytes = (
+        max_num_batched_tokens * model.hidden_size * model.dtype_bytes * 14
+        + max_num_seqs * model.hidden_size * model.dtype_bytes * 8
+    ) / max(1, tp)
+    activation_gb = round(max(1.2, act_bytes / (1024**3)), 3)
+
+    # ACLGraph capture + HCCL communicator scratchpad per die.
+    comm_domains = (1 if tp > 1 else 0) + (1 if dp > 1 else 0) + (1 if ep > 0 else 0)
+    runtime_overhead_gb = round(1.8 + 0.45 * comm_domains, 3)
+
+    fixed_hbm = weight_gb + activation_gb + runtime_overhead_gb
+    kv_pool_gb = round(usable - fixed_hbm, 3)
+    kv_bpb = model.kv_bytes_per_block(tp=tp)
+    if kv_blocks_override is not None:
+        check(type(kv_blocks_override) is int and kv_blocks_override >= 1, "kv_blocks_override >= 1")
+        req_kv_gb = (kv_blocks_override * kv_bpb) / (1024**3)
+        est_blocks = kv_blocks_override
+        fits_hbm = kv_pool_gb >= req_kv_gb
+        headroom = round(kv_pool_gb - req_kv_gb, 3)
+    else:
+        est_blocks = max(0, int((kv_pool_gb * (1024**3)) // max(1, kv_bpb))) if kv_pool_gb > 0 else 0
+        fits_hbm = kv_pool_gb > 0.5 and est_blocks >= 8
+        headroom = round(kv_pool_gb, 3)
+
+    if not fits_hbm:
+        advisories.append(
+            f"HBM insufficient on {hardware.name}: weights={weight_gb:.2f}G + act={activation_gb:.2f}G "
+            f"+ rt={runtime_overhead_gb:.2f}G vs usable={usable:.2f}G"
+        )
+
+    # Qwen4 PLE Engram host table /dev/shm check (aclrtHostRegisterV2 rc=107017 guard).
+    ranks_per_node = tp * dp
+    if model.ple_host_table_gb > 0 and dp > 1 and dp_shared_memory:
+        ple_shm_req = round(model.ple_host_table_gb * dp, 2)
+        ple_shm_safe = ple_shm_req <= hardware.shm_gb
+        if not ple_shm_safe:
+            advisories.append(
+                f"PLE dp_shared_memory=True requires {ple_shm_req:.1f} GiB /dev/shm "
+                f"(> {hardware.shm_gb:.1f} GiB); set RECURSINFER_DISABLE_DP_SHARED_MEMORY=1"
+            )
+    else:
+        ple_shm_req = 0.0
+        ple_shm_safe = True
+
+    ple_host_req = round(model.ple_host_table_gb * ranks_per_node, 2)
+    ple_host_safe = ple_host_req <= hardware.host_ram_gb * 0.85
+    if not ple_host_safe:
+        advisories.append(
+            f"PLE private host buffers require {ple_host_req:.1f} GiB (> 85% of {hardware.host_ram_gb:.1f} GiB RAM)"
+        )
+
+    feasible = bool(fits_hbm and ple_shm_safe and ple_host_safe)
+    return MemoryBudget(
+        weight_gb=weight_gb,
+        activation_gb=activation_gb,
+        runtime_overhead_gb=runtime_overhead_gb,
+        usable_hbm_gb=round(usable, 3),
+        kv_pool_gb=kv_pool_gb,
+        kv_bytes_per_block=kv_bpb,
+        estimated_kv_blocks=est_blocks,
+        fits_hbm=fits_hbm,
+        hbm_headroom_gb=headroom,
+        ple_shm_required_gb=ple_shm_req,
+        ple_shm_available_gb=hardware.shm_gb,
+        ple_shm_safe=ple_shm_safe,
+        ple_host_ram_required_gb=ple_host_req,
+        ple_host_ram_safe=ple_host_safe,
+        feasible=feasible,
+        advisories=tuple(advisories),
+    )
+
