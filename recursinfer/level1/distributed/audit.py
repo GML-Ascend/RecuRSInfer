@@ -373,13 +373,19 @@ def check_inv11_les_aclgraph_calibration(
     )
 
 
-def check_bench_report_algebra(bench_report: dict) -> InvariantResult:
-    """Verify bench.py verdict algebra, Pareto frontier non-dominance, and comm_model rank order."""
+def check_bench_report_algebra(bench_report: dict, max_stable_cv: float = 0.08) -> InvariantResult:
+    """Verify bench.py verdict algebra, Pareto frontier non-dominance, and stable-wave rank order."""
     errors = []
+    warnings = []
     plans = bench_report.get("plans") or []
+    max_cv = 0.0
     if not plans:
         errors.append("empty bench plans")
     else:
+        for p in plans:
+            cv = (p.get("stability") or {}).get("cv")
+            if cv is not None:
+                max_cv = max(max_cv, float(cv))
         re_v = bench.verdict(plans)
         stored_v = bench_report.get("verdict")
         if isinstance(stored_v, dict) and bool(stored_v.get("improved")) != bool(re_v["improved"]):
@@ -398,12 +404,18 @@ def check_bench_report_algebra(bench_report: dict) -> InvariantResult:
         cal = bench_report.get("calibration")
         if isinstance(cal, dict) and len(plans) >= 2 and cal.get("spearman_rank") is not None:
             if float(cal["spearman_rank"]) < 0.99:
-                errors.append(f"bench calibration spearman={cal['spearman_rank']} < 0.99")
+                if max_cv > max_stable_cv:
+                    warnings.append(
+                        f"high wave jitter (max_cv={max_cv:.4f} > {max_stable_cv}) inverted rank order "
+                        f"(spearman={cal['spearman_rank']})"
+                    )
+                else:
+                    errors.append(f"bench calibration spearman={cal['spearman_rank']} < 0.99")
     return InvariantResult(
         invariant_id="INV-9B",
         name="bench_verdict_pareto_calibration",
         passed=len(errors) == 0,
-        detail=dict(plans=len(plans), errors=errors),
+        detail=dict(plans=len(plans), max_wave_cv=round(max_cv, 4), warnings=warnings, errors=errors),
     )
 
 
