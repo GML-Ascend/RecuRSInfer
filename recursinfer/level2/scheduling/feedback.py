@@ -4,11 +4,12 @@ from collections import deque
 from functools import lru_cache
 from statistics import median
 
-from ...level1.kv.layout import blocks
+from ...level1.kv.layout import blocks, shared_prefix_savings
 from ...replay import digest
 from ..kv.capacity import peak_blocks
 from ..kv.forecast import remaining
 from .admission import _cached_for, _pending_uncached_tokens, _projected_peak, optimize
+from .hybrid_guard import to_group_specs
 from .prefix_tree import cluster_by_prefix_affinity
 
 try:
@@ -370,7 +371,9 @@ class Feedback:
         first_tokens = max(1, s["pending"][first_idx][0])
         cached_first = _cached_for(s.get("cached_tokens"), first_idx)
         if cached_first > 0:
-            saved_blocks = blocks(sizes, min(cached_first, max(0, first_tokens - 1)))
+            saved_blocks = shared_prefix_savings(
+                to_group_specs(sizes), min(cached_first, max(0, first_tokens - 1)), 2
+            )
             per = max(1, blocks(sizes, first_tokens) - saved_blocks)
         else:
             per = max(1, blocks(sizes, first_tokens))
