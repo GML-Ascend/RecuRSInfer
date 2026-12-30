@@ -291,7 +291,7 @@ def main() -> None:
             table_path = os.environ.get("RSI_EPLB_LATENCY_TABLE")
             latency_table = HardwareLatencyTable.read(table_path) if table_path else None
             controller = EplbController(config, placement=base, profile=profile, workload_key="phase2-layer",
-                                        latency_table=latency_table)
+                                        latency_table=latency_table, run_dir=OUT.parent)
             route_cpu = route.cpu().tolist()
             source_counts = []
             for source_rank in range(WORLD):
@@ -309,7 +309,9 @@ def main() -> None:
                                      dispatch_us=baseline_metric["dispatch_ms"] * 1000,
                                      combine_us=baseline_metric["combine_ms"] * 1000)
                     sample_step += 1
+            decision_start = time.perf_counter()
             keep_or_candidate = controller.decide()
+            decision_ms = (time.perf_counter() - decision_start) * 1000.0
             latency_pair = None if keep_or_candidate is None or keep_or_candidate.is_keep_current else keep_or_candidate.swaps[0]
             decision_reason = controller.last_decision_reason
             decision_meta = {
@@ -317,6 +319,7 @@ def main() -> None:
                 "predicted_gross_gain_us": keep_or_candidate.evaluation.gross_gain_us if keep_or_candidate else None,
                 "predicted_before_us": keep_or_candidate.evaluation.before.critical_path_us if keep_or_candidate else None,
                 "predicted_after_us": keep_or_candidate.evaluation.after.critical_path_us if keep_or_candidate else None,
+                "decision_ms": decision_ms,
             }
         else:
             latency_pair, decision_reason, decision_meta = None, "broadcast_from_rank0", None
@@ -324,7 +327,21 @@ def main() -> None:
         dist.broadcast_object_list(holder, src=0)
         latency_pair, decision_reason, decision_meta = holder
         offline_pair = (0, 136)
-        for strategy, pair in (("default", None), ("phase2_latency", latency_pair), ("offline_reference", offline_pair)):
+        strategy_pairs = [("default", None), ("phase2_latency", latency_pair), ("offline_reference", offline_pair)]
+        sweep_count = int(os.environ.get("RSI_EPLB_SWEEP_COUNT", "0"))
+        sweep_only_ratio = os.environ.get("RSI_EPLB_SWEEP_ONLY_RATIO")
+        if sweep_count > 0 and (sweep_only_ratio is None or abs(float(sweep_only_ratio) - ratio) < 1e-9):
+            # The synthetic route activates logical experts 0..7 and 128..135.
+            # Enumerate valid cross-Rank one-pair layouts first.  This is an
+            # offline reference sweep only.  It never bypasses the callback or
+            # changes the online controller's acceptance decision.
+            sweep_pairs = [
+                (hot, cold)
+                for hot in range(TOPK)
+                for cold in range(128, 128 + TOPK)
+            ][:sweep_count]
+            strategy_pairs.extend((f"offline_sweep_{index:02d}", pair) for index, pair in enumerate(sweep_pairs))
+        for strategy, pair in strategy_pairs:
             mapping = dict(base_map)
             migration_ms = 0.0
             if pair is not None:
@@ -345,14 +362,30 @@ def main() -> None:
                 backend.restore(new, old)
             if RANK == 0:
                 step_saving_us = (baseline_metric["complete_ms"] - metric["complete_ms"]) * 1000
+                if strategy == "phase2_latency" and controller.last_candidate is not None:
+                    controller.record_outcome(
+                        controller.last_candidate,
+                        actual_before_us=baseline_metric["complete_ms"] * 1000,
+                        actual_after_us=metric["complete_ms"] * 1000,
+                        actual_migration_us=migration_ms * 1000,
+                        actual_decision_us=(decision_meta or {}).get("decision_ms", 0.0) * 1000,
+                        effective_steps=64,
+                        kept=pair is None,
+                    )
                 all_results.append({"ratio": ratio, "strategy": strategy, "pair": pair,
                     "decision_reason": decision_reason, "baseline": baseline_metric, "after": metric,
                     "baseline_counts": baseline_counts, "after_counts": counts, "migration_ms": migration_ms,
                     "max_abs_output_delta": float(error.cpu()),
                     **(decision_meta or {}),
                     "step_saving_us": step_saving_us,
+                    "decision_ms": (decision_meta or {}).get("decision_ms", 0.0),
                     "break_even_steps": migration_ms * 1000 / step_saving_us if step_saving_us > 0 else None,
-                    "net_gain_by_horizon_ms": {str(h): h * step_saving_us / 1000 - migration_ms for h in HORIZONS}})
+                    "net_gain_by_horizon_ms": {
+                        str(h): h * step_saving_us / 1000
+                        - migration_ms
+                        - (decision_meta or {}).get("decision_ms", 0.0)
+                        for h in HORIZONS
+                    }})
         dist.barrier()
     if RANK == 0:
         OUT.parent.mkdir(parents=True, exist_ok=True)
