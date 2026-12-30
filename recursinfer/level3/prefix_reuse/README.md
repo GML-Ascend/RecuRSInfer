@@ -159,3 +159,23 @@ Verified live on Ascend 910C (`Qwen4-35B-A3B` BF16, NPU 3 Dies 6,7, clean cold-s
 - **Layer 2 (`L2-KV` PR #6 x `L2-SCHED` PR #7)**: both `TP=1 LES (slots=128) + Breakable FULL_DECODE_ONLY ACLGraph` replicas running `ReplayScheduler` (`RSI_KV_BRIDGE=1, RSI_KV_FULL_GUARD=1, RSI_KV_AIMD=1, rank="lpm", tail_guard=256, slots=2, budget=8192`) — **`10/10` formal invariants PASS on BOTH replicas** (`rep0` 399 steps / `rep1` 462 steps, `0` preemptions, `0.0` KV leak, `2,938` prefix groups detected, `36,895` prefix blocks saved est).
 - **Cold-Start Shuffled 9-Session Agent (`216 req, c=32`)**: `native_rr` `150.13 tok/s` (`TPOT P50 154.9 ms`, `goodput 4.670`) -> **Full-Stack `170.96 tok/s` (`+13.9%`)**, **`goodput 5.244` (`+12.3%`)**, **`TPOT P50 114.3 ms` (`-26.2%`)**, `215/216` correct, `0` preemptions, **paired `S = 1.1308` (`PASS`)**.
 - **Diagnostic Note (Low-Pressure `c=48` Big-Batch, `max_util = 25.6%`)**: `190.60 -> 181.58 tok/s` (`S = 0.8502`, `0` preemptions) due to `slots=2` hold + `~3.7 ms/step` bridge trie overhead under zero KV pressure; motivates adding a low-utilization fast-path bypass (`util < 0.40`) and wiring PR #6 `LESMissReader` into PR #7 `KVBridge.read_expert_miss_rate()`.
+
+### 3-Layer Full-Stack Optimization: Adaptive Fast-Path Bypass & Live `LESMissReader` Socket Bridge (910C Silicon, `PR #6 + PR #7 + PR #11`)
+
+Building on the initial 3-layer full-stack E2E run above, we implemented and verified both targeted follow-up optimizations on **Ascend 910C** (`Qwen4-35B-A3B` BF16, 2-Die `DP=2 × TP=1 LES (128/256)` + `Breakable FULL_DECODE_ONLY ACLGraph`, `539` KV blocks/Die, `max_util=25.6%`):
+
+1. **Two-Tier Adaptive Fast-Path Bypass in `KVBridge.enrich_snapshot()`** (`kv_bridge_fastpath_and_les_socket.patch`, 404/404 merged unit tests):
+   - **Fast-Path A (`slots_full`)**: When `len(live) >= slot_cap` and `cow_guard == 0`, bypasses all trie/guard work in `<5 µs`.
+   - **Fast-Path B (`low_pressure`, `cap > 128`, `free >= 50%`, `util < 40%`)**: Always skips heavy sub-block CoW & `full_guard` (cannot trigger at `<40%` util), and adaptively gates `prefix_groups` on deep cold-burst queues (`len(pending) > 6 and pending_hit_ratio < 0.55`) so sibling-prefix packing stays active for multi-turn Agent while preventing cold-anchor fragmentation on Big-Batch bursts.
+2. **Live `LESMissReader` Socket Bridge + Upstream `instance_id` Drift Fix**:
+   - Wired PR #6 `LESMissReader` (` vllm-tiered-{instance_id}`) into PR #7 `KVBridge.read_expert_miss_rate()`.
+   - Diagnosed an upstream `vllm` / `vllm-ascend#4` silent mismatch: `VllmConfig.__post_init__` generates `instance_id = f"{time.time_ns()}"`, causing `NPUModelRunner` (`MissReporter`) and `ReplayScheduler` (`LESMissReader` / `Admission`) created ~127s apart to bind different socket names. Adding deterministic `RSI_LES_INSTANCE_ID` aligned both endpoints immediately.
+
+| Variant (2-Die `dp2-tp1-les` + ACLGraph) | Agent `c=32` (`tok/s` / `TPOT P50` / `Correct`) | Big-Batch `c=48` (`tok/s` / `TPOT P50` / `TTFT P95`) | `select_mean_us` (`rep0/rep1`) | Live `LES` Telemetry (`samples` / `med` / `max` miss) | Formal Invariants |
+|---|---:|---:|---:|---:|---|
+| `native_rr` (Baseline) | `150.13` / `154.9 ms` / `215/216` | `190.60` / `113.4 ms` / `8,587 ms` | `0` | N/A | `20/20` PASS |
+| `fullstack` (Pre-opt `PR #6+#7+#11`) | **`170.96`** (`+13.9%`) / `114.3 ms` / `215/216` | `181.58` (`-4.7%`) / `120.6 ms` / `9,267 ms` | `3,653 / 3,751 µs` | `0` / `0.0%` / `0.0%` | `20/20` PASS |
+| `fullstack_opt` (Fast-Path A+B always skip groups) | `153.90` / `148.9 ms` / `212/216` | **`207.34`** (`+8.8%` vs native, `+14.2%` vs pre-opt) / **`99.9 ms`** / **`8,130 ms`** | **`1,010 / 1,012 µs`** (`3.6×`, P50 `368 µs` **`10.2×`**) | `0` (before `RSI_LES_INSTANCE_ID`) | `20/20` PASS |
+| `fullstack_opt3` (**Adaptive Fast-Path + Live `LESMissReader`**) | **`156.74`** (`+4.4%` vs native) / `131.7 ms` / **`215/216`** (`S=1.0045` PASS) | **`197.83`** (**`+3.8%`** vs native, **`+9.0%`** vs pre-opt) / **`100.8 ms`** / **`8,349 ms`** (`S_vs_prev=1.0935` PASS) | **`1,330 / 1,404 µs`** (`2.7×`, `247` skips/rep) | **`326 / 391` DGRAM** · steady med **`1.57%`** (**`98.43%` hit**) · cold peak **`53.73%`** (auto `critical` throttle `1` step, `0` preempt) | **`20/20` PASS** |
+
+- Clean 230-line `L2-SCHED` patch exported for PR #7 integration: `/data_work/codex_kv_baseline_20261215/fullstack_6_7_11_20261230/kv_bridge_fastpath_and_les_socket.patch`.
