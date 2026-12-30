@@ -81,3 +81,79 @@ class HybridKVAdmissionGuard:
                 defer.append(idx)
                 self.deferred += 1
         return admit, defer
+
+    def select_admissions_shared(
+        self,
+        free_blocks: int,
+        running,
+        waiting,
+        prefix_groups=None,
+        cow_guard: int = 0,
+        p90_remaining: int | None = None,
+    ):
+        """Like ``select_admissions``, deducting shared prefix blocks across active+admitted.
+
+        ``prefix_groups`` uses indices into ``list(running) + list(waiting)``.
+        Prevents false rejections on high-overlap multi-turn Agent workloads while
+        preserving zero-preemption guarantees via ``cow_guard``.
+        """
+        if not prefix_groups:
+            return self.select_admissions(free_blocks, running, waiting, p90_remaining=p90_remaining)
+
+        n_run = len(running)
+        raw_committed = sum(self.extra_blocks(p, c, p90_remaining) for p, c in running)
+        active_indices: set[int] = set(range(n_run))
+        remaining_free = max(0, int(free_blocks))
+        admit: list[int] = []
+        defer: list[int] = []
+
+        def shared_savings(idx_set: set[int]) -> int:
+            saved = 0
+            for delta, members in prefix_groups:
+                sharers = sum(1 for m in members if m in idx_set)
+                saved += shared_prefix_savings(self.specs, delta, sharers)
+            return saved
+
+        for idx, (p, c) in enumerate(waiting):
+            need = max(1, self.extra_blocks(p, c, p90_remaining))
+            row_id = n_run + idx
+            if not active_indices:
+                admit.append(idx)
+                raw_committed += need
+                active_indices.add(row_id)
+                self.admitted += 1
+                continue
+            cand_set = active_indices | {row_id}
+            net_need = max(0, raw_committed + need - shared_savings(cand_set)) + max(0, int(cow_guard))
+            if net_need + self.min_free_reserve <= remaining_free:
+                admit.append(idx)
+                raw_committed += need
+                active_indices.add(row_id)
+                self.admitted += 1
+            else:
+                defer.append(idx)
+                self.deferred += 1
+        return admit, defer
+
+
+def compute_cow_guard(
+    cached_tokens_list,
+    block_size: int = 1152,
+    subblock_min: int = 512,
+    base_cow_guard: int = 0,
+    max_dynamic: int = 4,
+) -> tuple[int, int]:
+    """Compute ``(total_cow_guard_blocks, subblock_hit_count)`` for active sub-block hits.
+
+    Full-block native APC hits (``cached % block_size == 0``) incur zero CoW tax;
+    sub-block checkpoint hits (``(cached % block_size) >= subblock_min``) reserve
+    1 dynamic CoW block each (capped at ``max_dynamic``).
+    """
+    bsize = max(1, int(block_size))
+    sub_hits = 0
+    for c in cached_tokens_list or ():
+        ci = int(c or 0)
+        if ci > 0 and (ci % bsize) >= subblock_min:
+            sub_hits += 1
+    total = max(0, int(base_cow_guard)) + min(max(0, int(max_dynamic)), sub_hits)
+    return total, sub_hits
