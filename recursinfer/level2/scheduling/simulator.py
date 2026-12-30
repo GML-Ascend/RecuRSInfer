@@ -210,6 +210,8 @@ def simulate_qwen4_wave(
             if choice["plan"]:
                 waiting = [waiting[i] for i in choice["order"]] + waiting[len(wait_rows) :]
                 action["seqs"] = min(action["seqs"], max(1, len(running) + choice["plan"]["admit"]))
+            if "full_guard" in snap:
+                snap = {k: v for k, v in snap.items() if k != "full_guard"}
             lookahead = dict(**choice, snapshot=snap)
 
         eff_seqs = min(action["seqs"], kv_action["seqs"])
