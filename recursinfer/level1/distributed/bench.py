@@ -16,7 +16,7 @@ from pathlib import Path
 from ...replay import SLO, Policy, Replay, digest, workload
 from ...runtime import graph_env, service
 from . import accuracy
-from .comm_model import calibrate_comm_params
+from .comm_model import ASCEND_910C_QWEN4_CALIBRATED, CommParams, calibrate_comm_params
 from .hardware import get_hardware, get_model
 from .pareto import dominance_report
 from .plan import plan as make_plan, write
@@ -77,7 +77,13 @@ def aggregate(rows):
     )
 
 
-def calibrate_sweep(report, model_name="Qwen4-35B-A3B", hardware_name="ascend-910c-a3"):
+def calibrate_sweep(
+    report,
+    model_name="Qwen4-35B-A3B",
+    hardware_name="ascend-910c-a3",
+    chunk_budget=None,
+    base_params=None,
+):
     """Calibrate the HCCL/roofline comm model against measured plan rows in a bench report."""
     plans = report.get("plans") or []
     if not plans:
@@ -86,6 +92,20 @@ def calibrate_sweep(report, model_name="Qwen4-35B-A3B", hardware_name="ascend-91
     topo = ascend_a3_topology(num_dies=len(dev_ids), devices=dev_ids)
     model_spec = get_model(model_name)
     hw_spec = get_hardware(hardware_name)
+    eff_budget = int(
+        chunk_budget
+        if chunk_budget is not None
+        else report.get("chunk_budget", int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "4096") or 4096))
+    )
+    eff_base = (
+        base_params
+        if base_params is not None
+        else (
+            ASCEND_910C_QWEN4_CALIBRATED
+            if (model_spec.name == "Qwen4-35B-A3B" and hw_spec.name == "ascend-910c-a3")
+            else CommParams()
+        )
+    )
     obs = []
     for item in plans:
         deg = item.get("degrees") or {}
@@ -101,14 +121,17 @@ def calibrate_sweep(report, model_name="Qwen4-35B-A3B", hardware_name="ascend-91
                 tp=tp,
                 dp=dp,
                 ep=ep,
+                les_slots=int(deg.get("les_slots", 0)),
+                chunk_budget=eff_budget,
                 devices=groups,
                 measured_tok_s=float(item["tok_s"]),
             )
         )
-    cal = calibrate_comm_params(obs, model_spec, hw_spec, topo)
+    cal = calibrate_comm_params(obs, model_spec, hw_spec, topo, base_params=eff_base)
     return dict(
         model=model_spec.name,
         hardware=hw_spec.name,
+        chunk_budget=eff_budget,
         throughput_scale=cal["throughput_scale"],
         mape=cal["mape"],
         max_abs_rel_error=cal["max_abs_rel_error"],
@@ -198,6 +221,34 @@ def markdown(report):
             "（Δacc ≥ −%.0fpp 且 McNemar p ≥ %.2f）才算通过。improved=%s"
             % ((SPEEDUP_FLOOR - 1.0) * 100.0, accuracy.ACC_MARGIN * 100.0, accuracy.ALPHA, report["verdict"]["improved"]),
         ]
+        stab_parts = [
+            "%s CV=%.2f%%" % (item["plan"], 100.0 * item["stability"]["cv"])
+            for item in report["plans"]
+            if (item.get("stability") or {}).get("cv") is not None
+        ]
+        if stab_parts:
+            lines.append("波次稳定度: " + " | ".join(stab_parts))
+        pareto_info = report.get("pareto")
+        if isinstance(pareto_info, dict) and pareto_info.get("frontier"):
+            lines.append(
+                "Pareto 前沿: `%s` | 推荐拐点: `%s` | 2D 超体积: `%.4f`"
+                % (
+                    pareto_info["frontier"],
+                    pareto_info.get("knee"),
+                    float(pareto_info.get("hypervolume_2d") or 0.0),
+                )
+            )
+        cal_info = report.get("calibration")
+        if isinstance(cal_info, dict) and cal_info.get("mape") is not None:
+            lines.append(
+                "通信代价模型校准 (%s): Spearman=`%s` | MAPE=`%.2f%%` | 最大相对误差=`%.2f%%`"
+                % (
+                    cal_info.get("model", "Qwen4-35B-A3B"),
+                    cal_info.get("spearman_rank"),
+                    100.0 * float(cal_info["mape"]),
+                    100.0 * float(cal_info.get("max_abs_rel_error") or 0.0),
+                )
+            )
     for failure in report.get("failures", []):
         lines += ["", "启动失败: `%s` — %s" % (failure["plan"], failure["error"])]
     return "\n".join(lines) + "\n"

@@ -64,8 +64,17 @@ def markdown(verified, verdict):
     return "\n".join(lines) + "\n"
 
 
-def preflight_check(out, model, plans=("tp2",), devices="0,1", port=18861, episode=1):
-    """Validate output path, model path, parallel plans, and ports before allocating NPU hours."""
+def preflight_check(
+    out,
+    model,
+    plans=("tp2",),
+    devices="0,1",
+    port=18861,
+    episode=1,
+    rounds=8,
+    test_batches=12,
+):
+    """Validate output path, model path, parallel plans, ports, and schedule params before NPU runs."""
     errors = []
     out_p = Path(out)
     if out_p.exists():
@@ -84,7 +93,20 @@ def preflight_check(out, model, plans=("tp2",), devices="0,1", port=18861, episo
         errors.append(f"Port {port} outside [1024, 65000]")
     if int(episode) < 0:
         errors.append(f"Episode must be >= 0, got {episode}")
-    return dict(ok=len(errors) == 0, errors=errors, plans=list(plans), devices=devices, port=int(port))
+    if int(rounds) < 1:
+        errors.append(f"Rounds must be >= 1, got {rounds}")
+    tb = int(test_batches)
+    if not (4 <= tb <= 32 and tb % 4 == 0):
+        errors.append(f"test_batches must be in [4, 32] and a multiple of 4, got {tb}")
+    return dict(
+        ok=len(errors) == 0,
+        errors=errors,
+        plans=list(plans),
+        devices=devices,
+        port=int(port),
+        rounds=int(rounds),
+        test_batches=tb,
+    )
 
 
 def verify_report_algebra(report, verdict=None, rel_tol=1e-3):
@@ -196,12 +218,27 @@ def main(argv=None):
     parser.add_argument("--plans", default="tp2")
     parser.add_argument("--port", type=int, default=18861)
     parser.add_argument("--source", type=Path, default=None)
+    parser.add_argument("--preflight", action="store_true", help="Run preflight validation only and exit")
     args = parser.parse_args(argv)
+    plan_list = [s.strip() for s in args.plans.split(",") if s.strip()]
+    if args.preflight:
+        res = preflight_check(
+            args.out,
+            args.model,
+            plans=plan_list,
+            devices=args.devices,
+            port=args.port,
+            episode=args.episode,
+            rounds=args.rounds,
+            test_batches=args.test_batches,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        sys.exit(0 if res["ok"] else 2)
     summary = bench(
         args.out,
         args.model,
         devices=args.devices,
-        plans=[s.strip() for s in args.plans.split(",") if s.strip()],
+        plans=plan_list,
         episode=args.episode,
         rounds=args.rounds,
         test_batches=args.test_batches,

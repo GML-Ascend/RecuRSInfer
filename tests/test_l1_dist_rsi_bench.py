@@ -178,9 +178,12 @@ class PreflightAndAlgebraTests(TestCase):
             model_dir.mkdir()
             ok = rsi_bench.preflight_check(Path(tmp) / "fresh_out", model_dir, plans=("tp2", "dp2-ep2"))
             self.assertTrue(ok["ok"])
-            bad = rsi_bench.preflight_check(model_dir, Path(tmp) / "missing", plans=("tp4",), port=80)
+            bad = rsi_bench.preflight_check(
+                model_dir, Path(tmp) / "missing", plans=("tp4",), port=80, rounds=0, test_batches=6
+            )
             self.assertFalse(bad["ok"])
-            self.assertGreaterEqual(len(bad["errors"]), 3)
+            self.assertGreaterEqual(len(bad["errors"]), 5)
+            self.assertTrue(any("multiple of 4" in e for e in bad["errors"]))
 
     def test_verify_report_algebra_catches_leakage_and_mismatch(self):
         rep = fake_verified(0.10)

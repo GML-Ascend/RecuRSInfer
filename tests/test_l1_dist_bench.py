@@ -190,4 +190,25 @@ class BenchSweepTests(TestCase):
         cal = bench.calibrate_sweep(report)
         self.assertEqual(cal["model"], "Qwen4-35B-A3B")
         self.assertAlmostEqual(cal["spearman_rank"], 1.0, places=6)
+        self.assertLess(cal["mape"], 0.06)
         self.assertEqual(len(cal["rows"]), 3)
+
+        # Markdown renders stability CV, Pareto frontier, and comm_model calibration when present.
+        full_md = bench.markdown(
+            dict(
+                model="m",
+                devices="0,1",
+                waves=4,
+                warmup=1,
+                plans=[
+                    dict(plan="tp2", tok_s=79.36, goodput=9.92, ttft_ms=1425.0, tpot_ms=52.5, correct=64, total=64, output_hash="a", stability=dict(cv=0.0191)),
+                    dict(plan="dp2-ep2", tok_s=94.58, goodput=11.64, ttft_ms=1174.1, tpot_ms=75.1, correct=64, total=64, output_hash="a", stability=dict(cv=0.0239)),
+                ],
+                verdict=dict(baseline="tp2", improved=True, plans=[]),
+                pareto=dict(frontier=["tp2", "dp2-ep2"], knee="tp2", hypervolume_2d=0.5047),
+                calibration=cal,
+            )
+        )
+        self.assertIn("波次稳定度:", full_md)
+        self.assertIn("Pareto 前沿:", full_md)
+        self.assertIn("通信代价模型校准", full_md)
