@@ -37,8 +37,6 @@ DT_BF16;DT_BF16;FLOAT;UINT64;FLOAT;FLOAT16;FLOAT16;INT64
 ND;NCL;ND;ND;ND;ND;ND;ND
 ```
 
-D0F0、D1F0、两个 TP2 Rank 均观测到这些 shape。每个唯一 shape 在规格文件中记录 640 次。现有证据是原生算子逐元素回放结果，不代表已经测得 RSI 优化收益。
-
 ## RSI-002  GMM2 GroupedMatmul
 
 优先级高于 GMM1，优先覆盖 `M=8、128、512`。
@@ -60,10 +58,6 @@ DT_BF16;DT_BF16;FLOAT;UINT64;FLOAT;FLOAT16;FLOAT16;INT64
 ```text
 ND;NCL;ND;ND;ND;ND;ND;ND
 ```
-
-D0F0、D1F0、两个 TP2 Rank 均观测到这些 shape。每个唯一 shape 在规格文件中记录 640 次。graph size 64 Trace 中，GMM2 共享窗口总时长约为 38.15–39.12 μs。该数值是 Trace 窗口数据，不等同于纯 kernel elapsed。
-
-提前下投影只改变调度启动时机，没有降低 GMM2 本身总时长。本需求只要求优化 GMM2 kernel，不把调度收益归因给算子。
 
 ## RSI-003  MoeTokenUnpermute
 
