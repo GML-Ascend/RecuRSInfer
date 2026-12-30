@@ -9,9 +9,6 @@ vLLM-Ascend 的调用链在当前参考源码中是 `AscendEPLBController`、`As
 **协作**　通信域和初始专家分片由 L1-DIST 提供。只有可在线执行的重映射归本目录。
 
 **技术方案**　[基于实测时延与迁移成本的 MoE 专家动态负载均衡优化](PLAN.md)
-**协作**　通信域和初始专家分片由 L1-DIST 提供。只有可在线执行的重映射归本目录。
-
-**技术方案**　[基于实测时延与迁移成本的 MoE 专家动态负载均衡优化](PLAN.md)
 
 `update_mapping` 单独修改字典或 JSON 不被视为在线迁移成功。当前 vLLM-Ascend 版本若没有项目补丁提供的 `apply_expert_placement` hook，`ascend_mapping_callback` 会明确报错。此时只能使用静态 placement snapshot 重启验证，不能把静态重载标记为在线交换。
 
@@ -58,6 +55,6 @@ export RSI_EPLB_MODE=static
 
 ## 真机数据和验收
 
-真机运行应把 `environment.json`、三组 placement/迁移/决策日志、`performance_summary.csv` 和 `accuracy_summary.json` 放在 `runs/l2-eplb/`。本次容器的 `npu-smi` 返回 `dcmi module initialize failed (-8005)`，没有提交伪造的 910C 吞吐或在线迁移结果。CPU 侧测试只验证布局合法性、守恒、搜索、迁移成本和恢复语义。
+真机运行应把 `environment.json`、三组 placement/迁移/决策日志、`performance_summary.csv` 和 `accuracy_summary.json` 放在 `runs/l2-eplb/`。本阶段已在 Ascend 910C 物理设备 2、3 上完成独立 MoE 层 HCCL 权重交换、映射恢复和性能采样。完整 Qwen4 HTTP 请求仍受 QSA 自定义核的 Ascend 507035 vector-core 错误影响，因此没有将独立层结果写成完整模型吞吐收益。CPU 侧测试只验证布局合法性、守恒、搜索、迁移成本和恢复语义。
 
 **阶段报告**　[基于实测时延与迁移成本的 MoE 专家动态负载均衡工程阶段报告](REPORT.md)
