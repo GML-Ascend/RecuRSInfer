@@ -63,8 +63,10 @@ def serve_and_score(work, view, devices, spec, port, tasks, workers, extra_env=N
             os.environ.pop("RSI_PLAN", None)
         else:
             os.environ["RSI_PLAN"] = prev_plan
-    env["RSI_QWEN4"] = "1"
-    if extra_env:
+    if extra_env is None:
+        env["RSI_QWEN4"] = "1"
+    else:
+        env["RSI_QWEN4"] = extra_env.get("RSI_QWEN4", "0")
         env.update(extra_env)
     with service(["bash", str(REPO / "serve.sh")], env, work / "server.log", timeout=3600):
         base = f"http://127.0.0.1:{port}/v1"
@@ -89,6 +91,8 @@ def run(
     parity_plan=None,
     adapter="auto",
     g3_prompts=0,
+    g3_mode="hf_reference",
+    stratified=False,
 ):
     root = Path(root)
     check(not root.exists(), f"Choose a fresh work directory: {root}")
@@ -98,8 +102,8 @@ def run(
     write(root / "parallel_plan.json", plan_obj)
     tasks = accuracy.tasks()
     if limit:
-        tasks = tasks[:limit]
-    extra_env = info.get("env") or None
+        tasks = accuracy.stratified_subset(tasks, limit) if stratified else tasks[:limit]
+    extra_env = dict(info.get("env") or {})
     primary = serve_and_score(
         root, root / "model", devices, plan, port, tasks, workers,
         extra_env=extra_env, g3_prompts=g3_prompts,
@@ -111,6 +115,7 @@ def run(
         plan=plan_obj.describe(),
         port=port,
         restricted=bool(limit),
+        stratified=bool(stratified),
         gates=gates,
         samples=[dict(id=r["id"], kind=r["kind"], ok=r["text"].strip() == r["answer"]) for r in primary["rows"]],
     )
@@ -124,7 +129,9 @@ def run(
             extra_env=extra_env, g3_prompts=g3_prompts,
         )
         if g3_prompts and primary.get("logits") and second.get("logits"):
-            report["gates"]["G3"] = accuracy.logit_parity_gate(primary["logits"], second["logits"])
+            report["gates"]["G3"] = accuracy.logit_parity_gate(
+                primary["logits"], second["logits"], mode=g3_mode
+            )
         report["gates"]["G4"] = parity_gate(
             primary["rows"], second["rows"], parity_plan, copy_exact=second["metrics"]["copy_exact"]
         )
@@ -170,6 +177,8 @@ def main(argv=None):
     parser.add_argument("--parity-plan", default=None)
     parser.add_argument("--adapter", default="auto")
     parser.add_argument("--g3-prompts", type=int, default=0)
+    parser.add_argument("--g3-mode", default="hf_reference", choices=("hf_reference", "cross_plan"))
+    parser.add_argument("--stratified", action="store_true")
     parser.add_argument("--port", type=int, default=18861)
     parser.add_argument("--limit", type=int, default=None)
     args = parser.parse_args(argv)
@@ -183,6 +192,8 @@ def main(argv=None):
         parity_plan=args.parity_plan,
         adapter=args.adapter,
         g3_prompts=args.g3_prompts,
+        g3_mode=args.g3_mode,
+        stratified=args.stratified,
     )
     sys.exit(0 if report["passed"] else 2)
 

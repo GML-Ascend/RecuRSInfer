@@ -251,3 +251,46 @@ class UpgradedG3G4Tests(TestCase):
             self.assertEqual(report["gates"]["G3"]["prompts"], 2)
             self.assertTrue(report["gates"]["G4"]["passed"])
             self.assertIn("tost", report["gates"]["G4"])
+
+    def test_stratified_subset_g3_cross_plan_mode_and_generic_env_isolation(self):
+        sub = accuracy.stratified_subset(accuracy.tasks(), 64)
+        self.assertEqual(len(sub), 64)
+        counts = {k: sum(1 for r in sub if r["kind"] == k) for k in ("digits", "words", "sums")}
+        self.assertEqual(counts, {"digits": 24, "words": 24, "sums": 16})
+
+        # BF16 cross-plan reduction-order drift: same top-1, low JS, higher tail KL.
+        p = {"a": -0.08, "b": -2.6, "c": -4.2}
+        q_cross = {"a": -0.35, "b": -1.6, "c": -3.9}
+        strict = accuracy.logit_parity_gate(
+            [dict(id="p0", top_logprobs=p)], [dict(id="p0", top_logprobs=q_cross)], mode="hf_reference"
+        )
+        cross = accuracy.logit_parity_gate(
+            [dict(id="p0", top_logprobs=p)], [dict(id="p0", top_logprobs=q_cross)], mode="cross_plan"
+        )
+        self.assertFalse(strict["passed"])
+        self.assertTrue(cross["passed"])
+        self.assertFalse(cross["strict_hf_passed"])
+
+        # Generic HF adapter must NOT leak RSI_QWEN4=1 into serve_and_score.
+        seen_envs = []
+
+        def fake_service(cmd, env, log, timeout=3600):
+            seen_envs.append(dict(env))
+
+            class _Ctx:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+        with TemporaryDirectory() as tmp:
+            w = Path(tmp) / "w"
+            w.mkdir()
+            with mock.patch.object(migrate, "service", fake_service), mock.patch.object(
+                migrate, "models", return_value={"data": []}
+            ), mock.patch.object(accuracy, "evaluate", return_value=[]):
+                migrate.serve_and_score(w, w, "0,1", "tp2", 18891, [], 1, extra_env={})
+        self.assertEqual(seen_envs[0]["RSI_QWEN4"], "0")
