@@ -107,3 +107,103 @@ class AdaptiveHeadroomController:
         self.errors = deque((int(x) for x in state.get("errors", ())), maxlen=self.window)
         self.increases = max(0, int(state.get("increases", 0)))
         self.decreases = max(0, int(state.get("decreases", 0)))
+
+
+class LESRateLimiter:
+    """Hysteresis piecewise-linear LES ``expert_miss_rate`` admission rate limiter.
+
+    - ``normal`` (< elevated): full policy headroom.
+    - ``elevated`` ([elevated, critical)): piecewise-linear smooth damping from
+      ``1.0`` down to ``elevated_damp`` so TPOT stays flat before hitting critical.
+    - ``critical`` (>= critical): hard prefill throttle (``seqs = max(1, running)``).
+    Hysteresis deadband prevents tier oscillation at the 0.08 / 0.18 boundaries.
+    """
+
+    def __init__(
+        self,
+        elevated: float = 0.08,
+        critical: float = 0.18,
+        hysteresis: float = 0.02,
+        elevated_damp: float = 0.75,
+    ):
+        self.elevated = float(elevated)
+        self.critical = max(self.elevated + 0.01, float(critical))
+        self.hysteresis = max(0.0, min(0.5 * (self.critical - self.elevated), float(hysteresis)))
+        self.elevated_damp = max(0.1, min(1.0, float(elevated_damp)))
+        self.tier = "normal"
+        self.damp_steps = 0
+        self.throttle_steps = 0
+
+    def update(self, miss_rate: float) -> str:
+        miss = max(0.0, min(1.0, float(miss_rate)))
+        if self.tier == "normal":
+            if miss >= self.critical:
+                self.tier = "critical"
+            elif miss >= self.elevated:
+                self.tier = "elevated"
+        elif self.tier == "elevated":
+            if miss >= self.critical:
+                self.tier = "critical"
+            elif miss < self.elevated - self.hysteresis:
+                self.tier = "normal"
+        else:
+            if miss < self.elevated - self.hysteresis:
+                self.tier = "normal"
+            elif miss < self.critical - self.hysteresis:
+                self.tier = "elevated"
+        return self.tier
+
+    def apply(self, seqs: int, running: int, miss_rate: float) -> tuple[int, bool, bool]:
+        """Return ``(adjusted_seqs, damped, throttled)`` for current step."""
+        tier = self.update(miss_rate)
+        if tier == "critical":
+            self.throttle_steps += 1
+            return max(1, int(running)), False, True
+        if tier == "elevated" and seqs > running + 1:
+            span = max(1e-6, self.critical - self.elevated)
+            frac = max(0.0, min(1.0, (float(miss_rate) - self.elevated) / span))
+            # Interpolate smoothly from 1.0 -> elevated_damp across [elevated, critical)
+            factor = 1.0 - frac * (1.0 - self.elevated_damp)
+            headroom = int(seqs) - int(running)
+            damped_headroom = max(1, int(round(headroom * min(factor, self.elevated_damp))))
+            if running + damped_headroom < seqs:
+                self.damp_steps += 1
+                return int(running) + damped_headroom, True, False
+        return int(seqs), False, False
+
+
+class ACLGraphBudgetGuard:
+    """Enforces the Ascend 910C FULL_DECODE_ONLY ACLGraph Pareto floor (>= 4096).
+
+    Tracks pure-decode vs mixed-batch step ratio and counts floor clamps triggered
+    when dynamic strategies (PPAS / VelServe) attempt to drop below the floor.
+    """
+
+    def __init__(self, floor: int | None = 4096):
+        self.floor = max(1, int(floor)) if floor is not None else None
+        self.clamps = 0
+        self.pure_decode_steps = 0
+        self.mixed_batch_steps = 0
+
+    def clamp(self, policy_budget: int, candidate_budget: int) -> tuple[int, bool]:
+        ceiling = int(policy_budget)
+        val = max(1, min(ceiling, int(candidate_budget)))
+        if self.floor is not None:
+            eff_floor = min(ceiling, self.floor)
+            if val < eff_floor:
+                self.clamps += 1
+                return eff_floor, True
+        return val, False
+
+    def observe_step(self, per_request_tokens) -> None:
+        if not per_request_tokens:
+            return
+        if max(per_request_tokens) == 1:
+            self.pure_decode_steps += 1
+        else:
+            self.mixed_batch_steps += 1
+
+    @property
+    def aclgraph_decode_ratio(self) -> float:
+        total = self.pure_decode_steps + self.mixed_batch_steps
+        return round(self.pure_decode_steps / total, 4) if total else 0.0
