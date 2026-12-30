@@ -190,3 +190,19 @@ class PoolTests(TestCase):
             saved = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(saved["run_stats"]["n"], 2)
             self.assertIn("Run 级（n=2）", out_md.read_text(encoding="utf-8"))
+
+    def test_strict_filter_and_pool_extended(self):
+        r1 = fake_report(gain=0.09, passed=True)
+        r1["locked"] = {"slots": 8, "pack": 10}
+        r2 = fake_report(gain=0.07, passed=True)
+        r2["locked"] = {"slots": 8, "pack": 10}
+        r3 = fake_report(gain=0.06, passed=True)
+        r3["locked"] = {"slots": 4, "pack": 4}
+        filtered = pool.strict_filter({"r1": r1, "r2": r2, "r3": r3}, required_action={"slots": 8})
+        self.assertEqual(set(filtered.keys()), {"r1", "r2"})
+
+        ext = pool.pool_extended(filtered, n_bootstrap=500, seed=7)
+        self.assertTrue(ext["prereg"]["rule_c"])
+        self.assertGreater(ext["bootstrap"]["prob_ge_threshold"], 0.9)
+        self.assertTrue(ext["loo"]["all_ge_threshold"])
+        self.assertEqual(ext["fragility"]["full_pass"], 2)

@@ -166,3 +166,38 @@ class ChunkSweepTests(TestCase):
         text = chunk_sweep.markdown(report)
         self.assertIn("| 4096 | 100.00 |", text)
         self.assertIn("dp2-ep2", text)
+
+
+class PreflightAndAlgebraTests(TestCase):
+    def test_preflight_check_validates_paths_plans_and_ports(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            model_dir.mkdir()
+            ok = rsi_bench.preflight_check(Path(tmp) / "fresh_out", model_dir, plans=("tp2", "dp2-ep2"))
+            self.assertTrue(ok["ok"])
+            bad = rsi_bench.preflight_check(model_dir, Path(tmp) / "missing", plans=("tp4",), port=80)
+            self.assertFalse(bad["ok"])
+            self.assertGreaterEqual(len(bad["errors"]), 3)
+
+    def test_verify_report_algebra_catches_leakage_and_mismatch(self):
+        rep = fake_verified(0.10)
+        rep["comparisons"] = dict(native=dict(speedup=1.10))
+        rep["batches"] = dict(
+            native=[dict(tok_s=100.0, seconds=10.0)],
+            train=[dict(tok_s=110.0, seconds=10.0)],
+        )
+        rep["train_seeds"] = [1, 2, 3]
+        rep["test_seeds"] = [10, 11]
+        v = rsi_bench.gates(rep)
+        ok = rsi_bench.verify_report_algebra(rep, v)
+        self.assertTrue(ok["ok"])
+
+        # Seed leakage triggers algebraic failure.
+        leaked = dict(rep, test_seeds=[3, 11])
+        self.assertFalse(rsi_bench.verify_report_algebra(leaked, v)["checks"]["zero_seed_leakage"])
+        # Corrupt verdict fails verdict_matches.
+        bad_v = dict(v, passed=False)
+        self.assertFalse(rsi_bench.verify_report_algebra(rep, bad_v)["checks"]["verdict_matches"])
