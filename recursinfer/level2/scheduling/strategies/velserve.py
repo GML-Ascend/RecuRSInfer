@@ -43,10 +43,16 @@ class VelServeStrategy:
 
     @classmethod
     def from_env(cls) -> "VelServeStrategy":
+        aclgraph_floor = env_optional_int("RSI_ACLGRAPH_BUDGET_FLOOR")
+        min_budget = env_int("RSI_VELSERVE_MIN_BUDGET", 1024)
+        max_budget = env_int("RSI_VELSERVE_MAX_BUDGET", 2048)
+        if aclgraph_floor is not None and aclgraph_floor > 0:
+            min_budget = max(min_budget, aclgraph_floor)
+            max_budget = max(max_budget, min_budget)
         return cls(
             target_ms=env_float("RSI_VELSERVE_TARGET_MS", 140.0),
-            min_budget=env_int("RSI_VELSERVE_MIN_BUDGET", 1024),
-            max_budget=env_int("RSI_VELSERVE_MAX_BUDGET", 2048),
+            min_budget=min_budget,
+            max_budget=max_budget,
             window=env_int("RSI_VELSERVE_WINDOW", 128),
             calib_every=env_int("RSI_VELSERVE_CALIB_EVERY", 32),
             shrink=env_int("RSI_VELSERVE_SHRINK", 128),
