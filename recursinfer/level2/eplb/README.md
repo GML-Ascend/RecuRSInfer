@@ -16,6 +16,8 @@ vLLM-Ascend 的调用链在当前参考源码中是 `AscendEPLBController`、`As
 
 **第三阶段报告**　[真实 Grouped MatMul、候选布局和硬件反馈工程报告](REPORT_PHASE3.md)
 
+**完整工程报告**　[基于实测时延与迁移成本的 MoE 专家动态负载均衡](REPORT.md)
+
 `update_mapping` 单独修改字典或 JSON 不被视为在线迁移成功。当前 vLLM-Ascend 版本若没有项目补丁提供的 `apply_expert_placement` hook，`ascend_mapping_callback` 会明确报错。此时只能使用静态 placement snapshot 重启验证，不能把静态重载标记为在线交换。
 
 ## 文件

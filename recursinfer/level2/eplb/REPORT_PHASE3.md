@@ -13,7 +13,7 @@
 | 并行 | EP=2，TP=1，独立层使用真实 HCCL Dispatch/Combine |
 | 专家 | 256 个逻辑专家，双 Rank，每 Rank 128 个槽位，Top-K=8 |
 | CANN | 机器现有 Ascend CANN 9.x 运行时，未修改共享安装 |
-| Python 环境 | `/data_work/junjie_yao` 下的私有 v0.35 环境副本 |
+| Python 环境 | 私有 v0.35 环境副本，未纳入仓库 |
 | 代码基线 | `68c5c9a`，本阶段改动尚未推送远程 |
 | 原始数据 | `runs/l2-eplb/phase3_*.json` 及 `phase3_summary.csv` |
 
@@ -115,7 +115,7 @@ NetGain(H) = H * (T_before - T_after)
 以下命令在私有环境中运行，具体设备号按空闲设备调整。
 
 ```bash
-cd /data_work/junjie_yao/RecuRSInfer
+cd "$RECURSINFER_ROOT"
 export ASCEND_RT_VISIBLE_DEVICES=2,3
 export RSI_MOE_BACKEND=grouped
 export RSI_EPLB_DECISION_COST_US=500000
