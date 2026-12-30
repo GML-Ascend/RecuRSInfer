@@ -143,8 +143,6 @@ def gates(metrics):
 
 def kl_divergence(ref_top, cand_top):
     """KL(P_ref || P_cand) over the union of two top-k logprob maps (nats)."""
-    import math
-
     keys = sorted(set(ref_top) | set(cand_top))
 
     def probs(top):
@@ -156,17 +154,106 @@ def kl_divergence(ref_top, cand_top):
     return sum(p[k] * math.log(p[k] / q[k]) for k in keys if p[k] > 0 and q[k] > 0)
 
 
+def js_divergence(ref_top, cand_top):
+    """Symmetric Jensen-Shannon divergence JSD(P || Q) in nats (bounded in [0, ln 2])."""
+    keys = sorted(set(ref_top) | set(cand_top))
+    if not keys:
+        return 0.0
+
+    def probs(top):
+        raw = {k: math.exp(top.get(k, -30.0)) for k in keys}
+        total = sum(raw.values())
+        return {k: v / total for k, v in raw.items()}
+
+    p, q = probs(ref_top), probs(cand_top)
+    m = {k: 0.5 * (p[k] + q[k]) for k in keys}
+    kl_pm = sum(p[k] * math.log(p[k] / m[k]) for k in keys if p[k] > 0 and m[k] > 0)
+    kl_qm = sum(q[k] * math.log(q[k] / m[k]) for k in keys if q[k] > 0 and m[k] > 0)
+    return 0.5 * (kl_pm + kl_qm)
+
+
+def complete_logprobs(url, prompt, top_k=5, timeout=180):
+    """Fetch first-token top-k logprobs from an OpenAI-compatible ``/v1/completions`` endpoint."""
+    body = dict(
+        model="replay",
+        prompt=prompt,
+        temperature=0,
+        max_tokens=1,
+        logprobs=top_k,
+        stream=False,
+    )
+    req = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout) as response:
+        msg = json.loads(response.read().decode())
+    if "error" in msg:
+        raise RuntimeError(str(msg["error"])[:300])
+    choice = msg["choices"][0]
+    lp = choice.get("logprobs") or {}
+    top_list = lp.get("top_logprobs") or []
+    return dict(top_list[0]) if top_list and isinstance(top_list[0], dict) else {}
+
+
+def evaluate_logits(url, prompts, top_k=5, workers=4, timeout=180):
+    """Collect first-token top-k logprob maps across a set of prompts (in-engine G3 probe)."""
+    def one(item):
+        top = complete_logprobs(url, item["prompt"], top_k=top_k, timeout=timeout)
+        return dict(id=item["id"], top_logprobs=top)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(one, prompts))
+
+
 def logit_gate(ref_top, cand_top):
     """G3: top-1 must match; KL and the top-1 logprob delta stay below the ceilings."""
     best = max(ref_top, key=ref_top.get)
     top1 = best == max(cand_top, key=cand_top.get)
     delta = abs(ref_top[best] - cand_top.get(best, -30.0))
     kl = kl_divergence(ref_top, cand_top)
+    js = js_divergence(ref_top, cand_top)
     return dict(
         top1=top1,
         kl=kl,
+        js=js,
         delta=delta,
         passes=bool(top1 and kl <= KL_CEILING and delta <= LOGPROB_CEILING),
+    )
+
+
+def logit_parity_gate(ref_rows, cand_rows, top1_floor=TOP1_FLOOR, kl_ceiling=KL_CEILING, delta_ceiling=LOGPROB_CEILING):
+    """Aggregate G3 in-engine cross-plan or reference logit alignment across multiple prompts."""
+    ref_map = {r["id"]: r["top_logprobs"] for r in ref_rows if r.get("top_logprobs")}
+    cand_map = {r["id"]: r["top_logprobs"] for r in cand_rows if r.get("top_logprobs")}
+    shared = [k for k in ref_map if k in cand_map]
+    if not shared:
+        return dict(
+            prompts=0,
+            top1_rate=None,
+            mean_kl=None,
+            max_kl=None,
+            mean_js=None,
+            max_delta=None,
+            passed=None,
+            reference="unavailable",
+        )
+    per_prompt = [logit_gate(ref_map[k], cand_map[k]) for k in shared]
+    top1_rate = sum(1 for r in per_prompt if r["top1"]) / len(per_prompt)
+    kls = [r["kl"] for r in per_prompt]
+    jss = [r["js"] for r in per_prompt]
+    deltas = [r["delta"] for r in per_prompt]
+    passed = bool(
+        top1_rate >= top1_floor
+        and max(kls) <= kl_ceiling
+        and max(deltas) <= delta_ceiling
+    )
+    return dict(
+        prompts=len(shared),
+        top1_rate=round(top1_rate, 6),
+        mean_kl=round(sum(kls) / len(kls), 6),
+        max_kl=round(max(kls), 6),
+        mean_js=round(sum(jss) / len(jss), 6),
+        max_delta=round(max(deltas), 6),
+        passed=passed,
+        reference="in_engine_logprobs",
     )
 
 
