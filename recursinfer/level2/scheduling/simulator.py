@@ -10,12 +10,13 @@ from __future__ import annotations
 import random
 import types
 
-from ...level1.kv.layout import blocks
+from ...level1.kv.layout import blocks, shared_prefix_savings
 from .audit import audit_engine_events
 from .feedback import Feedback
 from .hybrid_guard import to_group_specs
 from .kv_bridge import KVBridge, KVBridgeConfig
 from .limits import ACLGRAPH_MIN_BUDGET, scheduling_limits
+from .prefix_tree import decompose_shared_prefix_groups
 
 QWEN4_HYBRID_SIZES = (None, 1152, 12288, 12288, 12288, 12288)
 QWEN4_MAMBA_GUARD = 4
@@ -135,6 +136,18 @@ def simulate_qwen4_wave(
             prompt_token_ids=r["tokens_ids"],
         )
 
+    def physical_used_blocks(active_reqs) -> int:
+        raw = sum(blocks(specs, max(1, r["computed"])) for r in active_reqs)
+        if not shared_prefix or len(active_reqs) < 2:
+            return raw
+        seqs = [
+            (r["tokens_ids"][: r["computed"]] if r["tokens_ids"] and r["computed"] > 0 else None)
+            for r in active_reqs
+        ]
+        groups = decompose_shared_prefix_groups(seqs, unit=128)
+        saved = sum(shared_prefix_savings(specs, d, len(m)) for d, m in groups)
+        return max(0, raw - saved)
+
     while ticks < max_ticks and not all(r["done"] for r in reqs):
         for r in reqs:
             if r["id"] not in arrived and r["arrival"] <= ticks:
@@ -144,7 +157,7 @@ def simulate_qwen4_wave(
             ticks += 1
             continue
 
-        used_blocks = sum(blocks(specs, max(1, r["computed"])) for r in running)
+        used_blocks = physical_used_blocks(running)
         free_blocks = max(0, total_blocks - used_blocks)
         before = {"K": int(round(100.0 * used_blocks / total_blocks)), "R": len(running), "Q": len(waiting)}
         action = scheduling_limits(policy, before["R"], total_blocks)
@@ -225,7 +238,7 @@ def simulate_qwen4_wave(
                 rem_budget -= 1
                 step_costs.append(1)
 
-        used_blocks = sum(blocks(specs, max(1, r["computed"])) for r in running)
+        used_blocks = physical_used_blocks(running)
         max_used = max(max_used, used_blocks)
         step_preempts = 0
         while used_blocks > total_blocks and len(running) > 1:
@@ -235,7 +248,7 @@ def simulate_qwen4_wave(
             waiting.insert(0, victim)
             preemptions += 1
             step_preempts += 1
-            used_blocks = sum(blocks(specs, max(1, r["computed"])) for r in running)
+            used_blocks = physical_used_blocks(running)
 
         extra = {}
         if bridge is not None:
@@ -256,7 +269,7 @@ def simulate_qwen4_wave(
             else:
                 still.append(r)
         running = still
-        used_after = sum(blocks(specs, max(1, r["computed"])) for r in running)
+        used_after = physical_used_blocks(running)
         events.append(
             {
                 "event": "step",
