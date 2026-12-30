@@ -23,9 +23,11 @@ class PPASStrategy:
     long_relief: bool = False
     relief_bmax: int = 4096
     short_threshold: int = 1024
+    min_budget: int = 1
 
     @classmethod
     def from_env(cls) -> "PPASStrategy":
+        aclgraph_floor = env_int("RSI_ACLGRAPH_BUDGET_FLOOR", 1)
         return cls(
             bmax=env_int("RSI_PPAS_BMAX", 4096),
             bcap=env_int("RSI_PPAS_BCAP", 2048),
@@ -35,6 +37,7 @@ class PPASStrategy:
             long_relief=env_bool("RSI_PPAS_LONG_RELIEF", False),
             relief_bmax=env_int("RSI_PPAS_RELIEF_BMAX", 4096),
             short_threshold=env_int("RSI_PPAS_SHORT_THRESHOLD", 1024),
+            min_budget=env_int("RSI_PPAS_MIN_BUDGET", aclgraph_floor),
         )
 
     @staticmethod
@@ -61,7 +64,7 @@ class PPASStrategy:
         return (p_count or p_large), n_prefill, n_decode, max_remaining
 
     def select(self, policy_budget: int, running, waiting) -> tuple[int, bool]:
-        """Return (effective_budget, pressure) clamped to ``policy_budget``."""
+        """Return (effective_budget, pressure) clamped to ``[min_budget, policy_budget]``."""
         pressure, _np, _nd, _rp = self.inspect(running, waiting)
         candidate = self.bmax
         if pressure:
@@ -73,5 +76,7 @@ class PPASStrategy:
                 )
                 if short_waiting == 0:
                     candidate = self.relief_bmax
-        effective = max(1, min(int(policy_budget), int(candidate)))
+        ceiling = int(policy_budget)
+        floor = min(ceiling, max(1, int(self.min_budget)))
+        effective = max(floor, min(ceiling, int(candidate)))
         return effective, pressure
