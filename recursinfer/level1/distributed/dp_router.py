@@ -445,3 +445,206 @@ def build_dp_router(policy: str = "prefix_sticky", dp_size: int = 2, **kwargs):
     if policy == "power_of_two_prefix":
         return PowerOfTwoPrefixRouter(dp_size=dp_size, **kwargs)
     return StickyDPPrefixRouter(dp_size=dp_size, **kwargs)
+
+
+@dataclass(frozen=True)
+class SimulatedRequest:
+    """One synthetic multi-tenant request for DP routing evaluation."""
+
+    req_id: str
+    tenant_id: int
+    arrival_s: float
+    token_ids: tuple[int, ...]
+    output_tokens: int = 64
+
+
+def generate_multi_tenant_workload(
+    num_tenants: int = 12,
+    turns_per_tenant: int = 6,
+    shared_prefix_tokens: int = 1024,
+    unique_tail_tokens: int = 256,
+    output_tokens: int = 64,
+    arrival_rate_rps: float = 8.0,
+    seed: int = 20261230,
+) -> list[SimulatedRequest]:
+    """Generate a shuffled multi-tenant Agent workload with deterministic shared prefixes."""
+    import random
+
+    rng = random.Random(seed)
+    check(num_tenants >= 1 and turns_per_tenant >= 1, "num_tenants and turns_per_tenant >= 1")
+    check(arrival_rate_rps > 0.0, "arrival_rate_rps must be > 0")
+    tenant_prefixes = [
+        tuple(10000 + t * 2000 + i for i in range(shared_prefix_tokens))
+        for t in range(num_tenants)
+    ]
+    schedule = [(t, turn) for t in range(num_tenants) for turn in range(turns_per_tenant)]
+    rng.shuffle(schedule)
+    requests = []
+    t_now = 0.0
+    for idx, (tenant, turn) in enumerate(schedule):
+        dt = rng.expovariate(arrival_rate_rps)
+        t_now += dt
+        tail = tuple(rng.randrange(1, 9000) for _ in range(unique_tail_tokens))
+        # Later turns append growing history onto the tenant system prefix.
+        history = tuple(50000 + tenant * 100 + k for k in range(turn * 64))
+        tokens = tenant_prefixes[tenant] + history + tail
+        requests.append(
+            SimulatedRequest(
+                req_id=f"t{tenant}-r{turn}-{idx}",
+                tenant_id=tenant,
+                arrival_s=round(t_now, 6),
+                token_ids=tokens,
+                output_tokens=output_tokens,
+            )
+        )
+    return requests
+
+
+def jains_fairness_index(values: list[float]) -> float:
+    """Jain's fairness index in ``(0, 1]`` (1.0 = perfectly balanced across ranks)."""
+    if not values:
+        return 1.0
+    s = sum(values)
+    sq = sum(v * v for v in values)
+    if sq == 0.0:
+        return 1.0
+    return round((s * s) / (len(values) * sq), 6)
+
+
+def simulate_dp_routing(
+    requests: list[SimulatedRequest],
+    *,
+    policy: str = "prefix_sticky",
+    dp_size: int = 2,
+    prefill_tok_per_s: float = 12000.0,
+    decode_tok_per_s: float = 35.0,
+    kv_capacity_tokens_per_rank: int = 65536,
+    router_kwargs: dict | None = None,
+) -> dict:
+    """Discrete-event multi-rank DP replay simulator measuring prefix hit, TTFT, and fairness."""
+    check(type(dp_size) is int and dp_size >= 1, "dp_size >= 1")
+    router = build_dp_router(policy=policy, dp_size=dp_size, **(router_kwargs or {}))
+    # Per-rank active job finish events: list of (finish_s, token_footprint).
+    active: list[list[tuple[float, int]]] = [[] for _ in range(dp_size)]
+    rank_counts = [0] * dp_size
+    rank_prefill_tokens = [0] * dp_size
+    rank_saved_tokens = [0] * dp_size
+    ttfts_ms: list[float] = []
+    decisions: list[dict] = []
+    total_prompt_tokens = 0
+    total_saved_tokens = 0
+    max_load_gap = 0.0
+
+    for req in sorted(requests, key=lambda r: r.arrival_s):
+        now = req.arrival_s
+        # Retire completed requests on every rank.
+        loads: list[RankLoadState] = []
+        for r in range(dp_size):
+            active[r] = [(fin, tok) for fin, tok in active[r] if fin > now]
+            act_seqs = len(active[r])
+            act_toks = sum(tok for _, tok in active[r])
+            kv_util = min(1.0, act_toks / max(1, kv_capacity_tokens_per_rank))
+            loads.append(RankLoadState(rank=r, active_seqs=act_seqs, active_tokens=act_toks, kv_utilization=kv_util))
+
+        dec = router.route(req.token_ids, loads, now=now)
+        prompt_len = len(req.token_ids)
+        eff_prefill = max(1, prompt_len - dec.matched_tokens)
+        # Queueing + effective prefill latency model (ms).
+        rank_load_seqs = loads[dec.rank].active_seqs
+        prefill_s = (eff_prefill / prefill_tok_per_s) * (1.0 + 0.12 * rank_load_seqs)
+        decode_s = (req.output_tokens / decode_tok_per_s) * (1.0 + 0.04 * rank_load_seqs)
+        finish_s = now + prefill_s + decode_s
+        active[dec.rank].append((finish_s, prompt_len + req.output_tokens))
+
+        rank_counts[dec.rank] += 1
+        rank_prefill_tokens[dec.rank] += eff_prefill
+        rank_saved_tokens[dec.rank] += dec.matched_tokens
+        total_prompt_tokens += prompt_len
+        total_saved_tokens += dec.matched_tokens
+        ttfts_ms.append(prefill_s * 1000.0)
+        max_load_gap = max(max_load_gap, dec.chosen_load - dec.min_load)
+        decisions.append(
+            dict(
+                req_id=req.req_id,
+                rank=dec.rank,
+                reason=dec.reason,
+                matched_tokens=dec.matched_tokens,
+                prompt_tokens=prompt_len,
+                ttft_ms=round(prefill_s * 1000.0, 3),
+                load_gap=round(dec.chosen_load - dec.min_load, 4),
+            )
+        )
+
+    ttfts_sorted = sorted(ttfts_ms)
+
+    def pct(arr, q):
+        if not arr:
+            return 0.0
+        idx = min(len(arr) - 1, max(0, int(math.ceil(q * len(arr))) - 1))
+        return round(arr[idx], 3)
+
+    mean_count = sum(rank_counts) / dp_size if dp_size else 0.0
+    imbalance = (max(rank_counts) / mean_count) if mean_count > 0 else 1.0
+    hit_requests = sum(1 for d in decisions if d["matched_tokens"] > 0)
+    return dict(
+        policy=policy,
+        dp_size=dp_size,
+        requests=len(requests),
+        hit_requests=hit_requests,
+        request_hit_rate=round(hit_requests / len(requests), 4) if requests else 0.0,
+        total_prompt_tokens=total_prompt_tokens,
+        total_saved_tokens=total_saved_tokens,
+        token_hit_rate=round(total_saved_tokens / total_prompt_tokens, 4) if total_prompt_tokens else 0.0,
+        ttft_mean_ms=round(sum(ttfts_ms) / len(ttfts_ms), 3) if ttfts_ms else 0.0,
+        ttft_p50_ms=pct(ttfts_sorted, 0.50),
+        ttft_p95_ms=pct(ttfts_sorted, 0.95),
+        rank_counts=rank_counts,
+        rank_prefill_tokens=rank_prefill_tokens,
+        rank_saved_tokens=rank_saved_tokens,
+        jains_fairness=jains_fairness_index([float(c) for c in rank_counts]),
+        imbalance_ratio=round(imbalance, 4),
+        max_load_gap=round(max_load_gap, 4),
+        decisions=decisions,
+    )
+
+
+def compare_dp_policies(
+    requests: list[SimulatedRequest],
+    dp_size: int = 2,
+    policies: tuple[str, ...] = ROUTING_POLICIES,
+    **sim_kwargs,
+) -> dict:
+    """Compare multiple DP routing policies on the identical request trace."""
+    runs = {
+        p: simulate_dp_routing(requests, policy=p, dp_size=dp_size, **sim_kwargs)
+        for p in policies
+    }
+    base = runs.get("round_robin") or next(iter(runs.values()))
+    summary = []
+    for p, res in runs.items():
+        ttft_delta_pct = (
+            (res["ttft_p95_ms"] / base["ttft_p95_ms"] - 1.0) * 100.0
+            if base["ttft_p95_ms"] > 0
+            else 0.0
+        )
+        summary.append(
+            dict(
+                policy=p,
+                token_hit_rate=res["token_hit_rate"],
+                request_hit_rate=res["request_hit_rate"],
+                ttft_p95_ms=res["ttft_p95_ms"],
+                ttft_p95_delta_pct=round(ttft_delta_pct, 2),
+                jains_fairness=res["jains_fairness"],
+                imbalance_ratio=res["imbalance_ratio"],
+                max_load_gap=res["max_load_gap"],
+            )
+        )
+    best = min(summary, key=lambda r: (r["ttft_p95_ms"], -r["token_hit_rate"]))
+    return dict(
+        dp_size=dp_size,
+        requests=len(requests),
+        baseline=base["policy"],
+        best_policy=best["policy"],
+        summary=summary,
+        runs=runs,
+    )
