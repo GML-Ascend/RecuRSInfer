@@ -59,3 +59,5 @@ export RSI_EPLB_MODE=static
 ## 真机数据和验收
 
 真机运行应把 `environment.json`、三组 placement/迁移/决策日志、`performance_summary.csv` 和 `accuracy_summary.json` 放在 `runs/l2-eplb/`。本次容器的 `npu-smi` 返回 `dcmi module initialize failed (-8005)`，没有提交伪造的 910C 吞吐或在线迁移结果。CPU 侧测试只验证布局合法性、守恒、搜索、迁移成本和恢复语义。
+
+**阶段报告**　[基于实测时延与迁移成本的 MoE 专家动态负载均衡工程阶段报告](REPORT.md)
