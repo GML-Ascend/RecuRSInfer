@@ -231,7 +231,22 @@ class RealStandaloneState:
         slot = self.mapping[local]
         recv_gu, recv_down = torch.empty_like(self.gate_up[slot]), torch.empty_like(self.down[slot])
         peer_rank = 1 - RANK
-        if RANK == 0:
+        if os.environ.get("RSI_PHASE4_WEIGHT_EXCHANGE", "point_to_point") == "batched":
+            # A single HCCL all-to-all moves both projections.  The self chunk
+            # is zero because each rank exchanges only the selected cross-rank
+            # expert.  This is an experimental standalone backend and does not
+            # replace the vLLM-Ascend communicator-backed migration hook.
+            payload = torch.cat((self.gate_up[slot].reshape(-1), self.down[slot].reshape(-1)))
+            chunk = payload.numel()
+            send = torch.zeros((WORLD * chunk,), dtype=payload.dtype, device=payload.device)
+            send[peer_rank * chunk:(peer_rank + 1) * chunk].copy_(payload)
+            recv = torch.empty_like(send)
+            dist.all_to_all_single(recv, send, [chunk] * WORLD, [chunk] * WORLD)
+            peer_payload = recv[peer_rank * chunk:(peer_rank + 1) * chunk]
+            gu_size = self.gate_up[slot].numel()
+            recv_gu.copy_(peer_payload[:gu_size].reshape_as(recv_gu))
+            recv_down.copy_(peer_payload[gu_size:].reshape_as(recv_down))
+        elif RANK == 0:
             dist.send(self.gate_up[slot].contiguous(), peer_rank); dist.recv(recv_gu, peer_rank)
             dist.send(self.down[slot].contiguous(), peer_rank); dist.recv(recv_down, peer_rank)
         else:

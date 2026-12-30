@@ -151,7 +151,8 @@ def main() -> None:
             "cold_decision_ms": cold_ms, "reuse_decision_ms": reuse_ms,
             "cold_reason": controller.last_decision_reason,
             "reuse_reason": reused_controller.last_decision_reason,
-            "wall_net_ms": baseline["wall_ms"] - candidate_metric["wall_ms"] - migration.elapsed_us / 1000.0,
+            "wall_net_before_decision_ms": baseline["wall_ms"] - candidate_metric["wall_ms"] - migration.elapsed_us / 1000.0,
+            "wall_net_ms": baseline["wall_ms"] - candidate_metric["wall_ms"] - migration.elapsed_us / 1000.0 - cold_ms,
             "wall_net_reuse_ms": baseline["wall_ms"] - candidate_metric["wall_ms"] - migration.elapsed_us / 1000.0 - reuse_ms,
             "max_abs_output_delta": None,
         }
