@@ -73,16 +73,25 @@ def policy_to_launch_config(policy, block_size=1152, match_unit=128, has_specula
         env["RSI_SCHED_RANK"] = "lpm"
     if policy.expert_cache_slots > 0:
         env["RSI_EXPERT_CACHE_SLOTS"] = str(policy.expert_cache_slots)
-        les_cfg = {
-            "expert_offload_config": {
-                "enabled": True,
-                "tiered": True,
-                "num_device_experts": policy.expert_cache_slots,
-                "sparse_pipeline": True,
-                "lookahead": 2,
-                "prefetch_min_requests": 8,
+        if policy.use_aclgraph_les:
+            les_cfg = {
+                "expert_offload_config": {
+                    "enabled": True,
+                    "tiered": True,
+                    "num_device_experts": policy.expert_cache_slots,
+                }
             }
-        }
+        else:
+            les_cfg = {
+                "expert_offload_config": {
+                    "enabled": True,
+                    "tiered": True,
+                    "num_device_experts": policy.expert_cache_slots,
+                    "sparse_pipeline": True,
+                    "lookahead": 2,
+                    "prefetch_min_requests": 8,
+                }
+            }
         cli_args = list(cli_args) + ["--additional-config", json.dumps(les_cfg, separators=(",", ":"))]
         if policy.use_aclgraph_les:
             # vllm-ascend#4 `_supports_graph_descriptor` requires num_tokens * top_k <= num_slots
