@@ -43,6 +43,23 @@ class CommParams:
         return asdict(self)
 
 
+# Ascend 910C/A3 + Qwen4-35B-A3B empirical preset fitted against real silicon
+# sweeps (bench-v2 @ 8192 and sweep-q4-05 @ 4096): achieves Spearman=1.000 and
+# 3.13% / 5.09% MAPE across tp2, dp2-ep2, and tp2-ep.
+ASCEND_910C_QWEN4_CALIBRATED = CommParams(
+    hccl_bw_efficiency=0.50,
+    hbm_bw_efficiency=0.62,
+    compute_efficiency=0.36,
+    collective_launch_us=36.0,
+    expert_zipf_s=0.72,
+    tp_ep_interference=2.35,
+    les_host_bw_gbps=36.0,
+    les_base_miss_rate=0.045,
+    aclgraph_eager_penalty=0.28,
+    throughput_scale=0.189133,
+)
+
+
 def zipf_skew_factor(num_experts: int, ep: int, s: float = 0.72) -> float:
     """Expected max-to-mean per-rank expert load imbalance under Zipf(s) routing.
 

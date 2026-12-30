@@ -1,6 +1,7 @@
 from unittest import TestCase
 
 from recursinfer.level1.distributed.comm_model import (
+    ASCEND_910C_QWEN4_CALIBRATED,
     CommParams,
     all_reduce_ms,
     all_to_all_ms,
@@ -92,3 +93,34 @@ class CommModelTests(TestCase):
         self.assertAlmostEqual(cal["spearman_rank"], 1.0, places=6)
         self.assertLess(cal["mape"], 0.35)
         self.assertEqual(len(cal["rows"]), 3)
+
+    def test_silicon_calibrated_preset_matches_bench_v2_and_sweep_q4_05(self):
+        obs_v2 = [
+            dict(plan="tp2", tp=2, dp=1, ep=0, devices=(("0", "1"),), measured_tok_s=79.358, chunk_budget=8192),
+            dict(plan="dp2-ep2", tp=1, dp=2, ep=2, devices=(("0",), ("1",)), measured_tok_s=94.580, chunk_budget=8192),
+            dict(plan="tp2-ep", tp=2, dp=1, ep=2, devices=(("0", "1"),), measured_tok_s=63.849, chunk_budget=8192),
+        ]
+        obs_h1 = [
+            dict(plan="tp2", tp=2, dp=1, ep=0, devices=(("0", "1"),), measured_tok_s=81.63, chunk_budget=4096),
+            dict(plan="dp2-ep2", tp=1, dp=2, ep=2, devices=(("0",), ("1",)), measured_tok_s=95.16, chunk_budget=4096),
+            dict(plan="tp2-ep", tp=2, dp=1, ep=2, devices=(("0", "1"),), measured_tok_s=60.60, chunk_budget=4096),
+        ]
+        c_v2 = calibrate_comm_params(
+            obs_v2, QWEN4_35B_A3B, ASCEND_910C_A3, self.topo2, base_params=ASCEND_910C_QWEN4_CALIBRATED
+        )
+        c_h1 = calibrate_comm_params(
+            obs_h1, QWEN4_35B_A3B, ASCEND_910C_A3, self.topo2, base_params=ASCEND_910C_QWEN4_CALIBRATED
+        )
+        self.assertAlmostEqual(c_v2["spearman_rank"], 1.0, places=6)
+        self.assertAlmostEqual(c_h1["spearman_rank"], 1.0, places=6)
+        self.assertLess(c_v2["mape"], 0.04)
+        self.assertLess(c_h1["mape"], 0.06)
+        # Direct un-recalibrated predictions with ASCEND_910C_QWEN4_CALIBRATED stay within 6% on bench-v2.
+        for obs in obs_v2:
+            pred = predict_plan_performance(
+                QWEN4_35B_A3B, ASCEND_910C_A3, self.topo2, obs["devices"],
+                plan_spec=obs["plan"], tp=obs["tp"], dp=obs["dp"], ep=obs["ep"],
+                chunk_budget=obs["chunk_budget"], params=ASCEND_910C_QWEN4_CALIBRATED,
+            )
+            rel_err = abs(pred.predicted_tok_s - obs["measured_tok_s"]) / obs["measured_tok_s"]
+            self.assertLess(rel_err, 0.06, msg=f"{obs['plan']}: {pred.predicted_tok_s} vs {obs['measured_tok_s']}")
