@@ -261,3 +261,81 @@ def spearman_corr(xs: list[float], ys: list[float]) -> float | None:
     if dx == 0.0 or dy == 0.0:
         return None
     return round(max(-1.0, min(1.0, num / (dx * dy))), 6)
+
+
+def mean_threshold_power(mu: float, sigma: float, n: int, floor: float = 0.05) -> float:
+    """Probability ``P(X_bar >= floor)`` under ``X_i ~ N(mu, sigma^2)`` for ``n`` runs."""
+    check(sigma > 0.0 and type(n) is int and n >= 1, "sigma > 0 and n >= 1 required")
+    se = sigma / math.sqrt(n)
+    z = (mu - floor) / se
+    return round(normal_cdf(z), 6)
+
+
+def required_runs_for_power(
+    mu: float,
+    sigma: float,
+    target_power: float = 0.80,
+    floor: float = 0.05,
+    max_n: int = 500,
+) -> int | None:
+    """Minimum number of independent runs ``n`` achieving ``P(X_bar >= floor) >= target_power``."""
+    check(0.5 < target_power < 1.0, "target_power must be in (0.5, 1.0)")
+    check(sigma > 0.0, "sigma must be > 0")
+    if mu <= floor:
+        return None
+    z_req = normal_ppf(target_power)
+    n_exact = ((z_req * sigma) / (mu - floor)) ** 2
+    n = max(1, math.ceil(n_exact))
+    return n if n <= max_n else None
+
+
+def power_curve(
+    mu: float,
+    sigma: float,
+    ns: tuple[int, ...] = (1, 2, 3, 5, 7, 10),
+    floor: float = 0.05,
+) -> list[dict]:
+    """Evaluate statistical power (and false-pass probability when mu < floor) across ``ns``."""
+    return [
+        dict(n=n, power=mean_threshold_power(mu, sigma, n, floor=floor), se=round(sigma / math.sqrt(n), 6))
+        for n in ns
+    ]
+
+
+def detect_series_drift(values: list[float], alpha: float = 0.05) -> dict:
+    """Non-parametric Mann-Kendall trend test + OLS slope for session/run drift detection."""
+    vals = [float(v) for v in values]
+    n = len(vals)
+    if n < 3:
+        return dict(n=n, mk_s=0, mk_z=0.0, p_two_sided=1.0, slope=0.0, drift_detected=False, direction="none")
+    s = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            if vals[j] > vals[i]:
+                s += 1
+            elif vals[j] < vals[i]:
+                s -= 1
+    var_s = n * (n - 1) * (2 * n + 5) / 18.0
+    if s > 0:
+        z = (s - 1.0) / math.sqrt(var_s)
+    elif s < 0:
+        z = (s + 1.0) / math.sqrt(var_s)
+    else:
+        z = 0.0
+    p_two = min(1.0, 2.0 * (1.0 - normal_cdf(abs(z))))
+    xs = list(range(n))
+    mx = (n - 1) / 2.0
+    my = st.mean(vals)
+    denom = sum((x - mx) ** 2 for x in xs)
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, vals)) / denom if denom else 0.0
+    detected = bool(p_two < alpha)
+    direction = ("up" if s > 0 else "down") if detected else "none"
+    return dict(
+        n=n,
+        mk_s=s,
+        mk_z=round(z, 4),
+        p_two_sided=round(p_two, 6),
+        slope=round(slope, 6),
+        drift_detected=detected,
+        direction=direction,
+    )
