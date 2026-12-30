@@ -301,3 +301,147 @@ class StickyDPPrefixRouter:
             chosen_load=round(eff[chosen], 4),
             warm_candidates=tuple(warm_ranks),
         )
+
+
+class RoundRobinDPRouter:
+    """Baseline stateless round-robin dispatcher across DP ranks."""
+
+    def __init__(self, dp_size: int = 2, *, stride: int = 128, min_prefix: int = 256):
+        check(type(dp_size) is int and dp_size >= 1, "dp_size must be >= 1")
+        self.dp_size = dp_size
+        self._cursor = 0
+        self.trie = DualEMAPrefixTrie(stride=stride, min_prefix=min_prefix)
+
+    def route(
+        self,
+        token_ids: tuple[int, ...] | list[int],
+        loads: list[RankLoadState],
+        now: float = 0.0,
+        record_after: bool = True,
+    ) -> RouteDecision:
+        check(len(loads) == self.dp_size, f"Expected {self.dp_size} RankLoadState entries")
+        by_rank = {s.rank: s for s in loads}
+        eff = {r: float(by_rank[r].active_seqs) + by_rank[r].active_tokens / 4096.0 for r in range(self.dp_size)}
+        chosen = self._cursor % self.dp_size
+        self._cursor += 1
+        matched, owners, heat = self.trie.lookup(token_ids, now=now)
+        hit = matched if chosen in owners else 0
+        if record_after:
+            self.trie.record(token_ids, rank=chosen, now=now)
+        return RouteDecision(
+            rank=chosen,
+            reason="round_robin_hit" if hit > 0 else "round_robin",
+            matched_tokens=hit,
+            heat=round(heat, 4),
+            min_load=round(min(eff.values()), 4),
+            chosen_load=round(eff[chosen], 4),
+            warm_candidates=tuple(sorted(owners)),
+        )
+
+
+class LeastLoadedDPRouter:
+    """Load-only dispatcher selecting the rank with lowest active sequence/token pressure."""
+
+    def __init__(self, dp_size: int = 2, *, stride: int = 128, min_prefix: int = 256):
+        check(type(dp_size) is int and dp_size >= 1, "dp_size must be >= 1")
+        self.dp_size = dp_size
+        self.trie = DualEMAPrefixTrie(stride=stride, min_prefix=min_prefix)
+
+    def route(
+        self,
+        token_ids: tuple[int, ...] | list[int],
+        loads: list[RankLoadState],
+        now: float = 0.0,
+        record_after: bool = True,
+    ) -> RouteDecision:
+        check(len(loads) == self.dp_size, f"Expected {self.dp_size} RankLoadState entries")
+        by_rank = {s.rank: s for s in loads}
+        eff = {r: float(by_rank[r].active_seqs) + by_rank[r].active_tokens / 4096.0 for r in range(self.dp_size)}
+        chosen = min(range(self.dp_size), key=lambda r: (eff[r], by_rank[r].kv_utilization, r))
+        matched, owners, heat = self.trie.lookup(token_ids, now=now)
+        hit = matched if chosen in owners else 0
+        if record_after:
+            self.trie.record(token_ids, rank=chosen, now=now)
+        return RouteDecision(
+            rank=chosen,
+            reason="least_loaded_hit" if hit > 0 else "least_loaded",
+            matched_tokens=hit,
+            heat=round(heat, 4),
+            min_load=round(min(eff.values()), 4),
+            chosen_load=round(eff[chosen], 4),
+            warm_candidates=tuple(sorted(owners)),
+        )
+
+
+class PowerOfTwoPrefixRouter:
+    """Hybrid Power-of-Two choices router balancing prefix-saved prefill cost vs queue load."""
+
+    def __init__(
+        self,
+        dp_size: int = 2,
+        *,
+        stride: int = 128,
+        min_prefix: int = 256,
+        load_weight: float = 1.0,
+        prefix_bonus_per_1k: float = 1.5,
+    ):
+        check(type(dp_size) is int and dp_size >= 1, "dp_size must be >= 1")
+        self.dp_size = dp_size
+        self.load_weight = float(load_weight)
+        self.prefix_bonus_per_1k = float(prefix_bonus_per_1k)
+        self.trie = DualEMAPrefixTrie(stride=stride, min_prefix=min_prefix)
+
+    def route(
+        self,
+        token_ids: tuple[int, ...] | list[int],
+        loads: list[RankLoadState],
+        now: float = 0.0,
+        record_after: bool = True,
+    ) -> RouteDecision:
+        check(len(loads) == self.dp_size, f"Expected {self.dp_size} RankLoadState entries")
+        by_rank = {s.rank: s for s in loads}
+        eff = {r: float(by_rank[r].active_seqs) + by_rank[r].active_tokens / 4096.0 for r in range(self.dp_size)}
+        matched, owners, heat = self.trie.lookup(token_ids, now=now)
+
+        # Candidate pair: least-loaded rank vs best warm rank (if any).
+        least_rank = min(range(self.dp_size), key=lambda r: (eff[r], by_rank[r].kv_utilization, r))
+        candidates = [least_rank]
+        warm_ranks = sorted(r for r in owners if 0 <= r < self.dp_size)
+        if warm_ranks:
+            best_warm = min(warm_ranks, key=lambda r: (eff[r], -owners[r], r))
+            if best_warm != least_rank:
+                candidates.append(best_warm)
+
+        def score(r):
+            bonus = (matched / 1000.0) * self.prefix_bonus_per_1k if r in owners else 0.0
+            kv_pen = 4.0 if by_rank[r].kv_utilization >= 0.88 else 0.0
+            return self.load_weight * eff[r] + kv_pen - bonus
+
+        chosen = min(candidates, key=lambda r: (score(r), r))
+        hit = matched if chosen in owners else 0
+        if record_after:
+            self.trie.record(token_ids, rank=chosen, now=now)
+        return RouteDecision(
+            rank=chosen,
+            reason="pot_prefix_hit" if hit > 0 else "pot_least_loaded",
+            matched_tokens=hit,
+            heat=round(heat, 4),
+            min_load=round(min(eff.values()), 4),
+            chosen_load=round(eff[chosen], 4),
+            warm_candidates=tuple(warm_ranks),
+        )
+
+
+ROUTING_POLICIES = ("round_robin", "least_loaded", "prefix_sticky", "power_of_two_prefix")
+
+
+def build_dp_router(policy: str = "prefix_sticky", dp_size: int = 2, **kwargs):
+    """Factory constructing a DP router by policy name."""
+    check(policy in ROUTING_POLICIES, f"Unknown DP routing policy {policy}; choose from {ROUTING_POLICIES}")
+    if policy == "round_robin":
+        return RoundRobinDPRouter(dp_size=dp_size, **kwargs)
+    if policy == "least_loaded":
+        return LeastLoadedDPRouter(dp_size=dp_size, **kwargs)
+    if policy == "power_of_two_prefix":
+        return PowerOfTwoPrefixRouter(dp_size=dp_size, **kwargs)
+    return StickyDPPrefixRouter(dp_size=dp_size, **kwargs)
