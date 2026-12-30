@@ -1,0 +1,2100 @@
+{
+  "schema": "l1-dist-golden/1.0",
+  "model": "Qwen4-35B-A3B",
+  "hardware": "ascend-910c-a3",
+  "source_sha256_prefix": {
+    "rsi-q4-mix-08_report.json": "c33c238ed1b350a3",
+    "rsi-q4-mix-09_report.json": "725f4f2266270e24",
+    "rsi-q4-mix-10_report.json": "8434c7e63f1724ad",
+    "rsi-q4-mix-11_report.json": "e81cc3f39bc4c987",
+    "rsi-q4-mix-12_report.json": "6b0a4b139053ca79",
+    "rsi-q4-mix-13_report.json": "a650d46a7bf8234b",
+    "rsi-q4-mix-14_report.json": "4f6ed75ce1f3c1bc",
+    "rsi-q4-mix-15_report.json": "7a76c196b6991866",
+    "rsi-q4-mix-16_report.json": "325424cc84e27c8b",
+    "rsi-q4-mix-17_report.json": "6c3d0c0b2dab6093",
+    "rsi-q4-mix-18_report.json": "2feb094d81010916",
+    "rsi-q4-mix-19_report.json": "60c8e66bd2691a68",
+    "rsi-q4-mix-20_report.json": "b9c3cb95c7fe4429",
+    "rsi-q4-mix-21_report.json": "545abb5ee0f680ac",
+    "rsi-q4-mix-22_report.json": "69f5e8f86443c46d",
+    "rsi-q4-mix-23_report.json": "6035ad64c000d715",
+    "rsi-q4-mix-24_report.json": "f5aa649d7f9bfeec",
+    "rsi-q4-mix-25_report.json": "d96cfd54cc8e03f2",
+    "sweep-q4-05_report.json": "5be29963f0aa0c53",
+    "chunk-q4-01_report.json": "f4751eecb8b093a9",
+    "migrate-q4-08_report.json": "0504cffa5e84e2e0"
+  },
+  "expected": {
+    "all18_total": 18,
+    "all18_full_pass": 12,
+    "all18_adoption_pass": 14,
+    "drain11_n": 11,
+    "drain11_mean": 0.067723,
+    "drain11_full_pass": 8,
+    "drain11_rule_c_power": 0.788129,
+    "sweep_improved": true,
+    "migrate_passed": true
+  },
+  "drain11_keys": [
+    "ep08",
+    "ep11",
+    "ep12",
+    "ep13",
+    "ep17",
+    "ep19",
+    "ep20",
+    "ep21",
+    "ep22",
+    "ep24",
+    "ep25"
+  ],
+  "rsi_reports": {
+    "ep08": {
+      "episode": 8,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 165,
+          "tokens": 6784,
+          "seconds": 45.00693220994435,
+          "tok_s": 150.73233537346198,
+          "goodput": 3.666101906931195,
+          "ttft_ms": 3790.4313725302927,
+          "mean_ms": 3514.0615197167112,
+          "worst_tpot_ms": 94.96879801154137,
+          "preemptions": 12.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 170,
+          "tokens": 6784,
+          "seconds": 53.14511225908063,
+          "tok_s": 127.65049713185718,
+          "goodput": 3.198788990627317,
+          "ttft_ms": 4635.803176177433,
+          "mean_ms": 3699.4840964029136,
+          "worst_tpot_ms": 94.19997874647379,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 40.46233422937803,
+          "tok_s": 167.66210178439033,
+          "goodput": 4.3002956530784076,
+          "ttft_ms": 3138.4974199172575,
+          "mean_ms": 2795.3031840825665,
+          "worst_tpot_ms": 31.770296875038184,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 171,
+          "tokens": 6784,
+          "seconds": 40.82035713014193,
+          "tok_s": 166.19158863239502,
+          "goodput": 4.189086329030004,
+          "ttft_ms": 3254.9046012572944,
+          "mean_ms": 2837.8368782705898,
+          "worst_tpot_ms": 31.589019582800876,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 7,
+          "mismatch": 0,
+          "speedup": 1.1025609615921523,
+          "token_gain": 0.10256096159215233,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep09": {
+      "episode": 9,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 3
+        },
+        "cold": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 3
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 156,
+          "tokens": 6784,
+          "seconds": 50.27787769935094,
+          "tok_s": 134.93011858150842,
+          "goodput": 3.102756264551196,
+          "ttft_ms": 4488.330149964895,
+          "mean_ms": 3691.1664253427493,
+          "worst_tpot_ms": 65.19749249564484,
+          "preemptions": 0.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 161,
+          "tokens": 6784,
+          "seconds": 57.017794829560444,
+          "tok_s": 118.98039936968742,
+          "goodput": 2.82367987890915,
+          "ttft_ms": 5209.709169954294,
+          "mean_ms": 4137.366621974002,
+          "worst_tpot_ms": 123.87048001401126,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 150,
+          "tokens": 6784,
+          "seconds": 47.13623675936833,
+          "tok_s": 143.92324178598494,
+          "goodput": 3.182265074867002,
+          "ttft_ms": 4438.2835487194825,
+          "mean_ms": 3493.2894699808385,
+          "worst_tpot_ms": 55.740657495334744,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 150,
+          "tokens": 6784,
+          "seconds": 47.3174906198401,
+          "tok_s": 143.37193099490966,
+          "goodput": 3.1700751251822594,
+          "ttft_ms": 4460.733858752064,
+          "mean_ms": 3509.476104811309,
+          "worst_tpot_ms": 55.86270126514137,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.0625643296111218,
+          "token_gain": 0.0625643296111218,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep10": {
+      "episode": 10,
+      "passes": false,
+      "locked": {
+        "train": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 4
+        },
+        "cold": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 4
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 169,
+          "tokens": 6784,
+          "seconds": 43.65362061932683,
+          "tok_s": 155.4052081763983,
+          "goodput": 3.8713856400075644,
+          "ttft_ms": 3594.689616234973,
+          "mean_ms": 3372.668634723649,
+          "worst_tpot_ms": 96.02494832749169,
+          "preemptions": 9.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 52.19110419973731,
+          "tok_s": 129.98383736119814,
+          "goodput": 3.295580782153019,
+          "ttft_ms": 4488.256228709361,
+          "mean_ms": 3618.3131386952105,
+          "worst_tpot_ms": 72.44733374682255,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 41.25033554947004,
+          "tok_s": 164.45926826132586,
+          "goodput": 4.169663051436918,
+          "ttft_ms": 3309.9313862330746,
+          "mean_ms": 2894.0430806342724,
+          "worst_tpot_ms": 53.89088299125433,
+          "preemptions": 1
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 41.08398714917712,
+          "tok_s": 165.12516118182745,
+          "goodput": 4.186545949775106,
+          "ttft_ms": 3291.6879361728206,
+          "mean_ms": 2874.572805548019,
+          "worst_tpot_ms": 53.775500995106995,
+          "preemptions": 1
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.0625458639352432,
+          "token_gain": 0.0625458639352432,
+          "failed": [
+            "no_preemption"
+          ],
+          "passes": false
+        }
+      }
+    },
+    "ep11": {
+      "episode": 11,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 168,
+          "tokens": 6784,
+          "seconds": 43.47373805916868,
+          "tok_s": 156.04823286110874,
+          "goodput": 3.86440199302274,
+          "ttft_ms": 3557.9548987734597,
+          "mean_ms": 3350.9380786788147,
+          "worst_tpot_ms": 89.0429633242699,
+          "preemptions": 8.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 175,
+          "tokens": 6784,
+          "seconds": 52.140837599756196,
+          "tok_s": 130.10914884174628,
+          "goodput": 3.3562943760768866,
+          "ttft_ms": 4518.96639628103,
+          "mean_ms": 3652.671375903136,
+          "worst_tpot_ms": 89.8944214319012,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 39.81514745973982,
+          "tok_s": 170.38741365606717,
+          "goodput": 4.370196046013515,
+          "ttft_ms": 3038.1770999811124,
+          "mean_ms": 2766.546992982262,
+          "worst_tpot_ms": 32.79261711465482,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 39.75705341948196,
+          "tok_s": 170.63638817547954,
+          "goodput": 4.376581890114009,
+          "ttft_ms": 3035.318722395459,
+          "mean_ms": 2765.8856181485367,
+          "worst_tpot_ms": 32.81281730876519,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.093484911984585,
+          "token_gain": 0.09348491198458508,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep12": {
+      "episode": 12,
+      "passes": false,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 168,
+          "tokens": 6784,
+          "seconds": 43.47129794966895,
+          "tok_s": 156.05699208370802,
+          "goodput": 3.8646189077333353,
+          "ttft_ms": 3636.332541180309,
+          "mean_ms": 3392.4249546229403,
+          "worst_tpot_ms": 82.34880249074195,
+          "preemptions": 14.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 49.82198172970675,
+          "tok_s": 136.16479643070855,
+          "goodput": 3.452291418938955,
+          "ttft_ms": 4297.999824964791,
+          "mean_ms": 3532.101283816451,
+          "worst_tpot_ms": 72.87865045575678,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 166,
+          "tokens": 6784,
+          "seconds": 41.97392737970222,
+          "tok_s": 161.62414202109215,
+          "goodput": 3.954836022332149,
+          "ttft_ms": 3629.1563312115613,
+          "mean_ms": 3030.4385759919196,
+          "worst_tpot_ms": 31.233951921771784,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 164,
+          "tokens": 6784,
+          "seconds": 42.69837585976347,
+          "tok_s": 158.8819214642039,
+          "goodput": 3.840895507094552,
+          "ttft_ms": 3574.590499934857,
+          "mean_ms": 3070.98939887394,
+          "worst_tpot_ms": 32.48037708302339,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 5,
+          "mismatch": 0,
+          "speedup": 1.018101908429586,
+          "token_gain": 0.018101908429585922,
+          "failed": [
+            "goodput"
+          ],
+          "passes": false
+        }
+      }
+    },
+    "ep13": {
+      "episode": 13,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 166,
+          "tokens": 6784,
+          "seconds": 45.30304640973918,
+          "tok_s": 149.7471039506426,
+          "goodput": 3.664212744075276,
+          "ttft_ms": 3742.776927407249,
+          "mean_ms": 3503.9036841772563,
+          "worst_tpot_ms": 112.07115375145804,
+          "preemptions": 9.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 171,
+          "tokens": 6784,
+          "seconds": 52.858485709526576,
+          "tok_s": 128.34268535954925,
+          "goodput": 3.2350529475947702,
+          "ttft_ms": 4647.7017486904515,
+          "mean_ms": 3737.6477402019423,
+          "worst_tpot_ms": 92.94175499817356,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 175,
+          "tokens": 6784,
+          "seconds": 40.93387138971593,
+          "tok_s": 165.73072054221547,
+          "goodput": 4.275188103609627,
+          "ttft_ms": 3111.8575686996337,
+          "mean_ms": 2814.294154451447,
+          "worst_tpot_ms": 32.968951344418414,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 171,
+          "tokens": 6784,
+          "seconds": 41.18232409982011,
+          "tok_s": 164.7308681160526,
+          "goodput": 4.15226687026017,
+          "ttft_ms": 3137.757501215674,
+          "mean_ms": 2836.0948502450433,
+          "worst_tpot_ms": 32.91647884627589,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.1000604604036195,
+          "token_gain": 0.10006046040361949,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep14": {
+      "episode": 14,
+      "passes": false,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 159,
+          "tokens": 6784,
+          "seconds": 48.504169509746134,
+          "tok_s": 139.86426463062858,
+          "goodput": 3.2780687022803576,
+          "ttft_ms": 4274.022038691328,
+          "mean_ms": 3529.5221870359383,
+          "worst_tpot_ms": 62.41166442319249,
+          "preemptions": 0.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 164,
+          "tokens": 6784,
+          "seconds": 54.93234790978022,
+          "tok_s": 123.49736099286899,
+          "goodput": 2.985490448530441,
+          "ttft_ms": 4864.57196995616,
+          "mean_ms": 3927.199120331405,
+          "worst_tpot_ms": 98.50800999750693,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 146,
+          "tokens": 6784,
+          "seconds": 52.05820004956331,
+          "tok_s": 130.31568501294942,
+          "goodput": 2.8045533626018004,
+          "ttft_ms": 5511.80506242963,
+          "mean_ms": 3843.4799356613366,
+          "worst_tpot_ms": 27.0251232519513,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 146,
+          "tokens": 6784,
+          "seconds": 51.92233539954759,
+          "tok_s": 130.65668074820667,
+          "goodput": 2.8118920090268538,
+          "ttft_ms": 5345.9324974392075,
+          "mean_ms": 3823.9625014006306,
+          "worst_tpot_ms": 27.27031274989713,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 0,
+          "mismatch": 0,
+          "speedup": 0.9341677167735556,
+          "token_gain": -0.06583228322644441,
+          "failed": [
+            "majority",
+            "faster",
+            "goodput",
+            "latency"
+          ],
+          "passes": false
+        }
+      }
+    },
+    "ep15": {
+      "episode": 15,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8,
+          "lookahead": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8,
+          "lookahead": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 170,
+          "tokens": 6784,
+          "seconds": 43.06296035950072,
+          "tok_s": 157.53677739211182,
+          "goodput": 3.9477081598848773,
+          "ttft_ms": 3526.263857464073,
+          "mean_ms": 3320.2635245671067,
+          "worst_tpot_ms": 89.02445598505437,
+          "preemptions": 9.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 170,
+          "tokens": 6784,
+          "seconds": 51.67390329949558,
+          "tok_s": 131.2848375451874,
+          "goodput": 3.289861789900038,
+          "ttft_ms": 4409.366166248219,
+          "mean_ms": 3579.9829316256896,
+          "worst_tpot_ms": 97.96370123513043,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 173,
+          "tokens": 6784,
+          "seconds": 39.98864816967398,
+          "tok_s": 169.64814542404946,
+          "goodput": 4.326227765088525,
+          "ttft_ms": 2971.8078449368477,
+          "mean_ms": 2724.1857050315884,
+          "worst_tpot_ms": 32.40469423158524,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 173,
+          "tokens": 6784,
+          "seconds": 40.0380672600586,
+          "tok_s": 169.4387482776328,
+          "goodput": 4.320887890924303,
+          "ttft_ms": 2971.9461824570317,
+          "mean_ms": 2724.9396985153535,
+          "worst_tpot_ms": 32.357617885841485,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.0755504275417338,
+          "token_gain": 0.0755504275417338,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep16": {
+      "episode": 16,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 3
+        },
+        "cold": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 3
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 168,
+          "tokens": 6784,
+          "seconds": 43.54737280937843,
+          "tok_s": 155.7843691213213,
+          "goodput": 3.8578676315421547,
+          "ttft_ms": 3585.037302458659,
+          "mean_ms": 3368.26455121208,
+          "worst_tpot_ms": 77.42719799280167,
+          "preemptions": 11.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 169,
+          "tokens": 6784,
+          "seconds": 53.325800879625604,
+          "tok_s": 127.21796743969746,
+          "goodput": 3.169197596891048,
+          "ttft_ms": 4703.91382498201,
+          "mean_ms": 3779.316937975993,
+          "worst_tpot_ms": 83.83398142177612,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 176,
+          "tokens": 6784,
+          "seconds": 41.34113848977722,
+          "tok_s": 164.0980448972768,
+          "goodput": 4.257260598750105,
+          "ttft_ms": 3305.707382474793,
+          "mean_ms": 2925.767910989991,
+          "worst_tpot_ms": 53.414818743476644,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 176,
+          "tokens": 6784,
+          "seconds": 41.22695271950215,
+          "tok_s": 164.5525451797671,
+          "goodput": 4.2690518796637695,
+          "ttft_ms": 3312.082678748993,
+          "mean_ms": 2920.686804653747,
+          "worst_tpot_ms": 56.90726250759326,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 7,
+          "mismatch": 0,
+          "speedup": 1.0562840553766812,
+          "token_gain": 0.05628405537668124,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep17": {
+      "episode": 17,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 165,
+          "tokens": 6784,
+          "seconds": 43.88080308982171,
+          "tok_s": 154.60063449872388,
+          "goodput": 3.760186422802099,
+          "ttft_ms": 3840.538541204296,
+          "mean_ms": 3452.8995799028585,
+          "worst_tpot_ms": 89.58631299901754,
+          "preemptions": 10.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 169,
+          "tokens": 6784,
+          "seconds": 51.206778979394585,
+          "tok_s": 132.4824590652315,
+          "goodput": 3.3003442780106313,
+          "ttft_ms": 4355.122747452697,
+          "mean_ms": 3576.387596111143,
+          "worst_tpot_ms": 87.29190501617268,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 171,
+          "tokens": 6784,
+          "seconds": 40.27191649004817,
+          "tok_s": 168.45485865259067,
+          "goodput": 4.246135145871611,
+          "ttft_ms": 3096.779237501323,
+          "mean_ms": 2770.1827683735173,
+          "worst_tpot_ms": 33.21364942418698,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 171,
+          "tokens": 6784,
+          "seconds": 40.25295580923557,
+          "tok_s": 168.53420733002395,
+          "goodput": 4.2481352378293185,
+          "ttft_ms": 3093.2537787011825,
+          "mean_ms": 2770.0057981668506,
+          "worst_tpot_ms": 33.14031288475515,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 7,
+          "mismatch": 0,
+          "speedup": 1.0901262331586037,
+          "token_gain": 0.09012623315860369,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep18": {
+      "episode": 18,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8,
+          "lookahead": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8,
+          "lookahead": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 167,
+          "tokens": 6784,
+          "seconds": 43.76713313953951,
+          "tok_s": 155.00215603272608,
+          "goodput": 3.8156485933763644,
+          "ttft_ms": 3657.188933721045,
+          "mean_ms": 3391.6757244339583,
+          "worst_tpot_ms": 88.3329049916938,
+          "preemptions": 8.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 51.66940318001434,
+          "tok_s": 131.2962717290306,
+          "goodput": 3.3288559459600915,
+          "ttft_ms": 4524.863710015779,
+          "mean_ms": 3646.814419064011,
+          "worst_tpot_ms": 103.25913082730646,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 176,
+          "tokens": 6784,
+          "seconds": 39.93724907003343,
+          "tok_s": 169.86648199288007,
+          "goodput": 4.406913447928492,
+          "ttft_ms": 3138.78613995621,
+          "mean_ms": 2802.77909712767,
+          "worst_tpot_ms": 33.71327904124673,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 176,
+          "tokens": 6784,
+          "seconds": 39.94290037965402,
+          "tok_s": 169.84244848317553,
+          "goodput": 4.406289937063516,
+          "ttft_ms": 3138.039433717495,
+          "mean_ms": 2802.118031788928,
+          "worst_tpot_ms": 33.697714035112696,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.0957424904935913,
+          "token_gain": 0.09574249049359151,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep19": {
+      "episode": 19,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 170,
+          "tokens": 6784,
+          "seconds": 43.21496522962116,
+          "tok_s": 156.98265552114785,
+          "goodput": 3.933822440830651,
+          "ttft_ms": 3616.0181974701118,
+          "mean_ms": 3355.588891037216,
+          "worst_tpot_ms": 89.90357399452478,
+          "preemptions": 9.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 51.962402689503506,
+          "tok_s": 130.55593369184948,
+          "goodput": 3.3485749502331674,
+          "ttft_ms": 4494.492526282556,
+          "mean_ms": 3618.2224028665514,
+          "worst_tpot_ms": 78.04800333299984,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 175,
+          "tokens": 6784,
+          "seconds": 40.36111418926157,
+          "tok_s": 168.08257493062328,
+          "goodput": 4.335856517225689,
+          "ttft_ms": 3100.543058681069,
+          "mean_ms": 2785.849489577891,
+          "worst_tpot_ms": 32.279270190673955,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 175,
+          "tokens": 6784,
+          "seconds": 40.12468615989201,
+          "tok_s": 169.07297350480408,
+          "goodput": 4.361404829501874,
+          "ttft_ms": 3081.012273672968,
+          "mean_ms": 2774.066062667824,
+          "worst_tpot_ms": 31.78566557695516,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.077016903195573,
+          "token_gain": 0.07701690319557297,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep20": {
+      "episode": 20,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 166,
+          "tokens": 6784,
+          "seconds": 43.930994630092755,
+          "tok_s": 154.42400194037393,
+          "goodput": 3.778653349366461,
+          "ttft_ms": 3694.343137467513,
+          "mean_ms": 3447.083648801762,
+          "worst_tpot_ms": 102.96475375071168,
+          "preemptions": 9.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 173,
+          "tokens": 6784,
+          "seconds": 52.66977944015525,
+          "tok_s": 128.80251392941855,
+          "goodput": 3.2846159949571656,
+          "ttft_ms": 4592.002162506105,
+          "mean_ms": 3668.1598215055224,
+          "worst_tpot_ms": 86.30945701152086,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 173,
+          "tokens": 6784,
+          "seconds": 41.3075632895343,
+          "tok_s": 164.23142542805948,
+          "goodput": 4.188095017549276,
+          "ttft_ms": 3100.018487457419,
+          "mean_ms": 2817.2037562066107,
+          "worst_tpot_ms": 31.82609096312752,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 173,
+          "tokens": 6784,
+          "seconds": 41.31845363951288,
+          "tok_s": 164.18813877178727,
+          "goodput": 4.18699115676875,
+          "ttft_ms": 3101.2768836517353,
+          "mean_ms": 2818.8424979580836,
+          "worst_tpot_ms": 32.02080057683186,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 6,
+          "mismatch": 0,
+          "speedup": 1.063229398984126,
+          "token_gain": 0.06322939898412594,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep21": {
+      "episode": 21,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 166,
+          "tokens": 6784,
+          "seconds": 44.19656133954413,
+          "tok_s": 153.49610454716824,
+          "goodput": 3.7559483129171474,
+          "ttft_ms": 3635.682879947126,
+          "mean_ms": 3401.391130672642,
+          "worst_tpot_ms": 88.37122285539019,
+          "preemptions": 8.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 52.40199527959339,
+          "tok_s": 129.4607192684866,
+          "goodput": 3.3204842501056406,
+          "ttft_ms": 4550.820858770749,
+          "mean_ms": 3666.24189631638,
+          "worst_tpot_ms": 108.17423375556245,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 163,
+          "tokens": 6784,
+          "seconds": 42.95623328979127,
+          "tok_s": 157.92818598022293,
+          "goodput": 3.7945598930979276,
+          "ttft_ms": 3509.591736161383,
+          "mean_ms": 3034.043707730287,
+          "worst_tpot_ms": 32.19101577101705,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 165,
+          "tokens": 6784,
+          "seconds": 40.22694483958185,
+          "tok_s": 168.643182500024,
+          "goodput": 4.101728347951645,
+          "ttft_ms": 3139.956698665628,
+          "mean_ms": 2799.8581330376132,
+          "worst_tpot_ms": 32.096938847994004,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 8,
+          "mismatch": 0,
+          "speedup": 1.0986805365357084,
+          "token_gain": 0.09868053653570841,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep22": {
+      "episode": 22,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 168,
+          "tokens": 6784,
+          "seconds": 43.216050509829074,
+          "tok_s": 156.97871323195173,
+          "goodput": 3.8874445493761636,
+          "ttft_ms": 3576.2004750140477,
+          "mean_ms": 3361.8325191170925,
+          "worst_tpot_ms": 88.78502249717712,
+          "preemptions": 11.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 167,
+          "tokens": 6784,
+          "seconds": 51.38504216005094,
+          "tok_s": 132.02285557866466,
+          "goodput": 3.249973007316774,
+          "ttft_ms": 4456.310173758538,
+          "mean_ms": 3604.069394918702,
+          "worst_tpot_ms": 84.21853832745303,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 40.75481401011348,
+          "tok_s": 166.45886295338073,
+          "goodput": 4.26943427975947,
+          "ttft_ms": 3160.8383012353443,
+          "mean_ms": 2800.4312052526607,
+          "worst_tpot_ms": 32.91115096250836,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 40.899358299793676,
+          "tok_s": 165.87057308510933,
+          "goodput": 4.205444954398409,
+          "ttft_ms": 3168.7351387517992,
+          "mean_ms": 2833.35461914193,
+          "worst_tpot_ms": 31.484303270609907,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 7,
+          "mismatch": 0,
+          "speedup": 1.0566437300324854,
+          "token_gain": 0.05664373003248535,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep23": {
+      "episode": 23,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 4,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 3
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 165,
+          "tokens": 6784,
+          "seconds": 44.08985121990554,
+          "tok_s": 153.8676092637206,
+          "goodput": 3.742357831443676,
+          "ttft_ms": 3628.463470027782,
+          "mean_ms": 3416.4501867011422,
+          "worst_tpot_ms": 79.69179598148912,
+          "preemptions": 11.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 167,
+          "tokens": 6784,
+          "seconds": 52.76444823970087,
+          "tok_s": 128.57141932350584,
+          "goodput": 3.165009880162953,
+          "ttft_ms": 4660.501537524397,
+          "mean_ms": 3742.3728285994534,
+          "worst_tpot_ms": 95.41144699323922,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 175,
+          "tokens": 6784,
+          "seconds": 39.739433450158685,
+          "tok_s": 170.71204622251378,
+          "goodput": 4.403686333864964,
+          "ttft_ms": 3104.5115349115804,
+          "mean_ms": 2759.880006834215,
+          "worst_tpot_ms": 31.567551540389942,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 172,
+          "tokens": 6784,
+          "seconds": 42.335852429270744,
+          "tok_s": 160.24243308514522,
+          "goodput": 4.062750367135168,
+          "ttft_ms": 3459.947216178989,
+          "mean_ms": 2980.1141034883817,
+          "worst_tpot_ms": 46.743740710163756,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 5,
+          "mismatch": 0,
+          "speedup": 1.0414305769221288,
+          "token_gain": 0.041430576922128814,
+          "failed": [],
+          "passes": true
+        }
+      }
+    },
+    "ep24": {
+      "episode": 24,
+      "passes": false,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 168,
+          "tokens": 6784,
+          "seconds": 43.70441074972041,
+          "tok_s": 155.2246073937377,
+          "goodput": 3.8440056076279383,
+          "ttft_ms": 3700.6923550216015,
+          "mean_ms": 3444.6280245653957,
+          "worst_tpot_ms": 81.02888165740296,
+          "preemptions": 12.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 170,
+          "tokens": 6784,
+          "seconds": 52.99873352982104,
+          "tok_s": 128.0030587180506,
+          "goodput": 3.2076238181115277,
+          "ttft_ms": 4592.20443747472,
+          "mean_ms": 3760.665255621211,
+          "worst_tpot_ms": 99.84058400150388,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 173,
+          "tokens": 6784,
+          "seconds": 40.05905458959751,
+          "tok_s": 169.34997766426724,
+          "goodput": 4.318624135601154,
+          "ttft_ms": 3139.1025361663196,
+          "mean_ms": 2791.795363495165,
+          "worst_tpot_ms": 32.10032230708748,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 163,
+          "tokens": 6784,
+          "seconds": 43.290790809784085,
+          "tok_s": 156.70769401760984,
+          "goodput": 3.7652349830292455,
+          "ttft_ms": 3713.235832459759,
+          "mean_ms": 3109.326752097385,
+          "worst_tpot_ms": 31.866975388346383,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 4,
+          "mismatch": 0,
+          "speedup": 1.0095544556289981,
+          "token_gain": 0.009554455628998149,
+          "failed": [
+            "majority",
+            "goodput",
+            "latency"
+          ],
+          "passes": false
+        }
+      }
+    },
+    "ep25": {
+      "episode": 25,
+      "passes": true,
+      "locked": {
+        "train": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        },
+        "cold": {
+          "pack": 10,
+          "wait": 0,
+          "reserve": 192,
+          "rank": "fifo",
+          "seqs": 16,
+          "budget": 8192,
+          "watermark": 0.0,
+          "coalesce": true,
+          "slots": 8
+        }
+      },
+      "results": {
+        "native": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 169,
+          "tokens": 6784,
+          "seconds": 42.57145877927542,
+          "tok_s": 159.35559162239886,
+          "goodput": 3.969795840829217,
+          "ttft_ms": 3572.595139936311,
+          "mean_ms": 3322.6227925776816,
+          "worst_tpot_ms": 88.84031998847301,
+          "preemptions": 8.0
+        },
+        "frozen": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 174,
+          "tokens": 6784,
+          "seconds": 53.225536049343646,
+          "tok_s": 127.45761721799808,
+          "goodput": 3.2691075170889836,
+          "ttft_ms": 4683.201792504406,
+          "mean_ms": 3733.8512956067084,
+          "worst_tpot_ms": 73.26809500227682,
+          "preemptions": 0
+        },
+        "cold": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 170,
+          "tokens": 6784,
+          "seconds": 41.35562192974612,
+          "tok_s": 164.04057497973278,
+          "goodput": 4.110686578206748,
+          "ttft_ms": 3181.672243750654,
+          "mean_ms": 2848.242306124477,
+          "worst_tpot_ms": 33.45177865748365,
+          "preemptions": 0
+        },
+        "train": {
+          "requests": 192,
+          "correct": 192,
+          "achieved": 175,
+          "tokens": 6784,
+          "seconds": 41.112384759355336,
+          "tok_s": 165.0111040677655,
+          "goodput": 4.25662488382355,
+          "ttft_ms": 3159.690533648245,
+          "mean_ms": 2829.0303457209957,
+          "worst_tpot_ms": 33.907289997352144,
+          "preemptions": 0
+        }
+      },
+      "comparisons": {
+        "native": {
+          "wins": 5,
+          "mismatch": 0,
+          "speedup": 1.0354898901744702,
+          "token_gain": 0.03548989017447002,
+          "failed": [],
+          "passes": true
+        }
+      }
+    }
+  },
+  "bench_sweep": {
+    "model": "/workspace/runs/migrate-q4-06/model",
+    "devices": "0,1",
+    "waves": 6,
+    "warmup": 1,
+    "seed": 20261223,
+    "plans": [
+      {
+        "waves": 6,
+        "seconds": 9.40899362997152,
+        "tok_s": 81.62403230390164,
+        "goodput": 10.203004037987705,
+        "correct": 96,
+        "total": 96,
+        "ttft_ms": 1409.2747899703681,
+        "tpot_ms": 62.268788560426664,
+        "output_hash": "9043635b79986a549fcc6f178d8266c8e2d2686e29e095a6de4d4089a6b5052d",
+        "plan": "tp2",
+        "degrees": {
+          "tp": 2,
+          "dp": 1,
+          "ep": 0
+        }
+      },
+      {
+        "waves": 6,
+        "seconds": 12.674599549965933,
+        "tok_s": 60.593630352768365,
+        "goodput": 7.574203794096046,
+        "correct": 96,
+        "total": 96,
+        "ttft_ms": 1998.7026499584317,
+        "tpot_ms": 87.95280142554215,
+        "output_hash": "9043635b79986a549fcc6f178d8266c8e2d2686e29e095a6de4d4089a6b5052d",
+        "plan": "tp2-ep",
+        "degrees": {
+          "tp": 2,
+          "dp": 1,
+          "ep": 2
+        },
+        "parity": {
+          "requests": 96,
+          "exact_requests": 96,
+          "request_agreement": 1.0,
+          "token_agreement": 1.0,
+          "base_accuracy": 1.0,
+          "cand_accuracy": 1.0,
+          "delta_pp": 0.0,
+          "discordant_base_only": 0,
+          "discordant_cand_only": 0,
+          "mcnemar_p": 1.0,
+          "non_inferior": true,
+          "identical": true
+        }
+      },
+      {
+        "waves": 6,
+        "seconds": 8.07092167972587,
+        "tok_s": 95.15641837154901,
+        "goodput": 11.770650710022338,
+        "correct": 95,
+        "total": 96,
+        "ttft_ms": 1270.5733398906887,
+        "tpot_ms": 89.00486714472729,
+        "output_hash": "16329c4ff0f5290da90d8cdae6eb6042c1c1ba1b5664b0384333c9ef64678cb5",
+        "plan": "dp2-ep2",
+        "degrees": {
+          "tp": 1,
+          "dp": 2,
+          "ep": 2
+        },
+        "parity": {
+          "requests": 96,
+          "exact_requests": 95,
+          "request_agreement": 0.9895833333333334,
+          "token_agreement": 0.9895833333333334,
+          "base_accuracy": 1.0,
+          "cand_accuracy": 0.9895833333333334,
+          "delta_pp": -1.041666666666663,
+          "discordant_base_only": 1,
+          "discordant_cand_only": 0,
+          "mcnemar_p": 1.0,
+          "non_inferior": true,
+          "identical": false
+        }
+      }
+    ],
+    "failures": [],
+    "verdict": {
+      "baseline": "tp2",
+      "plans": [
+        {
+          "plan": "tp2",
+          "gain": 0.0,
+          "identical": true,
+          "parity": true,
+          "passed": false
+        },
+        {
+          "plan": "tp2-ep",
+          "gain": -0.25764963280462705,
+          "identical": true,
+          "parity": true,
+          "passed": false
+        },
+        {
+          "plan": "dp2-ep2",
+          "gain": 0.16578923738126217,
+          "identical": false,
+          "parity": true,
+          "passed": true
+        }
+      ],
+      "improved": true
+    }
+  },
+  "chunk_sweep": {
+    "model": "/workspace/runs/migrate-q4-06/model",
+    "devices": "0,1",
+    "plan": {
+      "spec": "dp2-ep2",
+      "tp": 1,
+      "dp": 2,
+      "ep": 2,
+      "devices": [
+        [
+          "0"
+        ],
+        [
+          "1"
+        ]
+      ],
+      "domains": [
+        {
+          "name": "dp",
+          "ranks": [
+            0,
+            1
+          ],
+          "size": 2,
+          "backend": "hccl"
+        },
+        {
+          "name": "ep",
+          "ranks": [
+            0,
+            1
+          ],
+          "size": 2,
+          "backend": "hccl"
+        }
+      ]
+    },
+    "waves": 6,
+    "warmup": 1,
+    "seed": 20261223,
+    "gap_ms": 100.0,
+    "results": [
+      {
+        "waves": 6,
+        "seconds": 8.014592530205846,
+        "tok_s": 95.82520846886707,
+        "goodput": 11.85337865174788,
+        "correct": 95,
+        "total": 96,
+        "ttft_ms": 1145.1471399050206,
+        "tpot_ms": 74.74742856408868,
+        "output_hash": "b87394e8f95abecb29830d4dca2623206871e9a4e92d5e7b500878ed33807f00",
+        "gaps": {
+          "pure_steps": 582,
+          "pure_median": 28.30560493748635,
+          "pure_p95": 29.37831007875502,
+          "stall_count": 90,
+          "stall_median": 223.63018000032753,
+          "stall_max": 350.90090008452535,
+          "stall_mean": 226.26279208860876,
+          "gap_total": 36634.60436905734,
+          "stall_share": 0.5558583650264427,
+          "ttft_p50": 558.8664400856942,
+          "ttft_p95": 1090.512749971822
+        },
+        "budget": 4096
+      },
+      {
+        "waves": 6,
+        "seconds": 8.959490929497406,
+        "tok_s": 85.71915592564609,
+        "goodput": 10.714894490705761,
+        "correct": 96,
+        "total": 96,
+        "ttft_ms": 1307.8914498910308,
+        "tpot_ms": 94.33012286068073,
+        "output_hash": "9043635b79986a549fcc6f178d8266c8e2d2686e29e095a6de4d4089a6b5052d",
+        "gaps": {
+          "pure_steps": 498,
+          "pure_median": 28.715085005387664,
+          "pure_p95": 29.917399864643812,
+          "stall_count": 174,
+          "stall_median": 227.8359899064526,
+          "stall_max": 264.73864004947245,
+          "stall_mean": 227.6957667802043,
+          "gap_total": 53655.69173102267,
+          "stall_share": 0.7383944208261615,
+          "ttft_p50": 698.1179099529982,
+          "ttft_p95": 1262.7254298422486
+        },
+        "budget": 2048
+      },
+      {
+        "waves": 6,
+        "seconds": 11.023356599966064,
+        "tok_s": 69.67024907843083,
+        "goodput": 8.618064664649646,
+        "correct": 95,
+        "total": 96,
+        "ttft_ms": 1747.1938100643456,
+        "tpot_ms": 151.98197857742863,
+        "output_hash": "16329c4ff0f5290da90d8cdae6eb6042c1c1ba1b5664b0384333c9ef64678cb5",
+        "gaps": {
+          "pure_steps": 428,
+          "pure_median": 28.707850025966763,
+          "pure_p95": 31.06881002895534,
+          "stall_count": 244,
+          "stall_median": 233.52311993949115,
+          "stall_max": 270.72123996913433,
+          "stall_mean": 232.9375064744782,
+          "gap_total": 69002.24378076382,
+          "stall_share": 0.8236942520355753,
+          "ttft_p50": 893.3744200039655,
+          "ttft_p95": 1529.2717800475657
+        },
+        "budget": 1024
+      },
+      {
+        "waves": 6,
+        "seconds": 14.72378600994125,
+        "tok_s": 52.16049727165686,
+        "goodput": 6.520062158957107,
+        "correct": 96,
+        "total": 96,
+        "ttft_ms": 2410.3722600266337,
+        "tpot_ms": 252.70211999304593,
+        "output_hash": "9043635b79986a549fcc6f178d8266c8e2d2686e29e095a6de4d4089a6b5052d",
+        "gaps": {
+          "pure_steps": 283,
+          "pure_median": 28.480269946157932,
+          "pure_p95": 30.566469999030232,
+          "stall_count": 389,
+          "stall_median": 224.91208999417722,
+          "stall_max": 267.2841800376773,
+          "stall_mean": 228.19373000097153,
+          "gap_total": 96689.88908128813,
+          "stall_share": 0.9180624966458524,
+          "ttft_p50": 1230.747259920463,
+          "ttft_p95": 2202.9619100503623
+        },
+        "budget": 512
+      }
+    ],
+    "failures": []
+  },
+  "migrate": {
+    "model": {
+      "source": "/workspace/models/Qwen4-35B-A3B",
+      "view": "/workspace/runs/migrate-q4-08/model",
+      "shards": 33
+    },
+    "plan": {
+      "spec": "tp2",
+      "tp": 2,
+      "dp": 1,
+      "ep": 0,
+      "devices": [
+        [
+          "0",
+          "1"
+        ]
+      ],
+      "domains": [
+        {
+          "name": "tp",
+          "ranks": [
+            0,
+            1
+          ],
+          "size": 2,
+          "backend": "hccl"
+        }
+      ]
+    },
+    "port": 18868,
+    "restricted": false,
+    "gates": {
+      "G0": {
+        "passed": true,
+        "source": "/workspace/models/Qwen4-35B-A3B",
+        "view": "/workspace/runs/migrate-q4-08/model",
+        "shards": 33
+      },
+      "G1": {
+        "passed": true,
+        "models": {
+          "object": "list",
+          "data": [
+            {
+              "id": "replay",
+              "object": "model",
+              "created": 1798022941,
+              "owned_by": "vllm",
+              "root": "/workspace/runs/migrate-q4-08/model",
+              "parent": null,
+              "max_model_len": 12288,
+              "permission": [
+                {
+                  "id": "modelperm-b1e6a6978421dac2",
+                  "object": "model_permission",
+                  "created": 1798022941,
+                  "allow_create_engine": false,
+                  "allow_sampling": true,
+                  "allow_logprobs": true,
+                  "allow_search_indices": false,
+                  "allow_view": true,
+                  "allow_fine_tuning": false,
+                  "organization": "*",
+                  "group": null,
+                  "is_blocking": false
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "G2": {
+        "passed": true,
+        "total": 256,
+        "copy_exact": 0.9947916666666666,
+        "per_kind": {
+          "digits": 0.9895833333333334,
+          "sums": 1.0,
+          "words": 1.0
+        },
+        "token_agreement": null,
+        "reference_rows": 0,
+        "checks": {
+          "copy_exact": true,
+          "token_agreement": null
+        }
+      },
+      "G3": {
+        "passed": null,
+        "reference": "unavailable"
+      },
+      "G4": {
+        "requests": 256,
+        "exact_requests": 255,
+        "request_agreement": 0.99609375,
+        "token_agreement": 0.99609375,
+        "base_accuracy": 0.99609375,
+        "cand_accuracy": 1.0,
+        "delta_pp": 0.390625,
+        "discordant_base_only": 0,
+        "discordant_cand_only": 1,
+        "mcnemar_p": 1.0,
+        "non_inferior": true,
+        "identical": false,
+        "passed": true,
+        "plan": "dp2-ep2",
+        "copy_exact": 1.0
+      }
+    },
+    "passed": true,
+    "sample_count": 256
+  }
+}
