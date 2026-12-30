@@ -33,7 +33,7 @@ class TestL2EplbAdapter(unittest.TestCase):
     @unittest.skipUnless(__import__('importlib').util.find_spec('torch'), 'torch is only available in the private NPU environment')
     def test_callback_requires_and_records_backend_confirmation(self):
         old = Placement.round_robin(1, 4, 2)
-        new = old.swap(0, 0, 1, 2)
+        new = old.swap(0, 1, 2)
         state = _FakeAscendState()
         apply = ascend_mapping_callback(state, model_config='cfg')
         result = apply(old, new)
@@ -41,7 +41,7 @@ class TestL2EplbAdapter(unittest.TestCase):
         self.assertEqual(result.mapping_version, 7)
         self.assertEqual(result.bytes_moved, 1024)
         self.assertEqual(state.calls[0][0], 'cfg')
-        self.assertEqual(state.calls[0][1], new.rows)
+        self.assertEqual(state.calls[0][1], [list(row) for row in new.rows])
 
 
 if __name__ == "__main__":
