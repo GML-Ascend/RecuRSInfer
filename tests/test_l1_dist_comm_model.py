@@ -2,6 +2,7 @@ from unittest import TestCase
 
 from recursinfer.level1.distributed.comm_model import (
     ASCEND_910C_QWEN4_CALIBRATED,
+    ASCEND_910C_QWEN4_STEADY_STATE,
     LES_ACLGRAPH_SILICON_ANCHORS,
     CommParams,
     all_reduce_ms,
@@ -132,10 +133,12 @@ class CommModelTests(TestCase):
 
     def test_les_breakable_aclgraph_regimes_and_910c_calibration(self):
         self.assertEqual(set(LES_ACLGRAPH_SILICON_ANCHORS), {"agent_2_5k", "sub_1k", "high_c48"})
-        cal = calibrate_les_aclgraph(QWEN4_35B_A3B, ASCEND_910C_A3, ASCEND_910C_QWEN4_CALIBRATED)
+        cal = calibrate_les_aclgraph(QWEN4_35B_A3B, ASCEND_910C_A3, ASCEND_910C_QWEN4_STEADY_STATE)
         self.assertTrue(cal["all_regimes_match"])
         self.assertTrue(cal["sub1k_dp2_les_beats_tp2"])
         self.assertLess(cal["speedup_mape"], 0.05)
+        self.assertLess(cal["abs_tok_s_mape"], 0.12)
+        self.assertEqual(cal["anchor_provenance"], "external_vllm_ascend_pr4_910c")
         self.assertEqual(cal["max_capture_bs"], 16)
         self.assertEqual(cal["capture_sizes"], [1, 2, 4, 8, 12, 16])
         self.assertAlmostEqual(cal["graph_memory_gb"], 0.22, places=3)

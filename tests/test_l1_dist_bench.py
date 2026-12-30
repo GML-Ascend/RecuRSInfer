@@ -143,6 +143,7 @@ class BenchSweepTests(TestCase):
             self.assertEqual([c[1] for c in calls], [18861, 18863])
             self.assertEqual([c[3] for c in calls], [1, 1])  # one shared warm-up wave per plan, not counted
             self.assertEqual(saved["warmup"], 1)
+            self.assertIn("chunk_budget", saved)
             self.assertEqual(report["verdict"]["baseline"], "tp2")
             self.assertTrue(report["verdict"]["improved"])
             self.assertEqual(saved["plans"][1]["degrees"], dict(tp=2, dp=1, ep=2))

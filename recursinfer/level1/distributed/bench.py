@@ -327,12 +327,14 @@ def sweep(out, model, devices="0,1", plans=("tp2",), port=18861, seed=20261223, 
             base_rows, cand_rows = details.get(base_spec, []), details.get(stats["plan"], [])
             if base_rows and cand_rows:
                 stats["parity"] = accuracy.paired(base_rows, cand_rows)
+    chunk_budget_env = int(os.environ.get("MAX_NUM_BATCHED_TOKENS", "4096") or 4096)
     report = dict(
         model=str(model),
         devices=devices,
         waves=waves,
         warmup=warmup,
         seed=seed,
+        chunk_budget=chunk_budget_env,
         plans=summary,
         failures=failures,
         verdict=verdict(summary) if summary else dict(baseline=None, plans=[], improved=False),
