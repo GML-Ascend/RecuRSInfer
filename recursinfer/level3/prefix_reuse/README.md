@@ -125,3 +125,13 @@ All experiments below were measured on `Qwen4-35B-A3B` (BF16, no MTP, Ascend 910
 | 9-Session Multi-Turn Agent (`216 req`, `c=32`) | **Sticky `PrefixDPIndex` (`slack=2.0`)** | **`80.86` (`+9.9%`)** | **`7,080.6 ms` (`-22.5%`)** | **`326.52 ms` (`-13.5%`)** | **`383.03 ms` (`-15.1%`)** | `[115, 101]` (`198/216` hit) |
 | 15-Tenant Big-Batch (`180 req`, `c=96 = 48/Die`) | Round-Robin | `186.09` | `19,168.6 ms` | `374.30 ms` | `409.97 ms` | `[90, 90]` |
 | 15-Tenant Big-Batch (`180 req`, `c=96 = 48/Die`) | **Sticky `PrefixDPIndex` (`slack=2.0`)** | **`206.91` (`+11.2%`)** | **`12,739.1 ms` (`-33.5%`)** | **`306.02 ms` (`-18.2%`)** | **`382.56 ms` (`-6.7%`)** | `[88, 92]` (`153/180` hit) |
+
+
+## Stage 3 Silicon Breakthrough: Single-Die `TP=1 LES` + `FULL_DECODE_ONLY` Breakable ACLGraph (2026-12-30)
+
+Verified on Ascend 910C (`Qwen4-35B-A3B` BF16, 1 Die = Phy-ID 9, `vllm-ascend#4` Tiered LES `num_device_experts=128`, `chunk_budget=8192`, `compilation_config={"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","use_breakable_cudagraph":true,"cudagraph_capture_sizes":[1,2,4,8,12,16]}`):
+
+- Key `vllm-ascend#4` constraint: ACLGraph capture requires `sparse_pipeline=False`, `lookahead=0`, and `num_tokens * top_k <= num_device_experts` (`16 * 8 = 128` for `slots=128`). Captures 6 FULL decode graphs in 64s using only `0.22 GiB` (`12.31 GiB` KV cache free on 1 Die).
+- **2.5K Multi-Turn Agent (192 req)**: `44.25 -> 92.28 tok/s` (**`2.09x`**, 2-Die eq **`184.56 tok/s`**), `191/192` correct & achieved, `72.97%` cache hit, `TPOT P50 110.4 ms`, `0` preemptions.
+- **Sub-1K Short (192 req)**: `61.56 -> 122.11 tok/s` (**`1.98x`**, 2-Die eq **`244.22 tok/s`**, surpassing `TP=2` non-LES ACLGraph `242.56 tok/s`), `191/192` correct & achieved, `TPOT P50 73.1 ms`, `0` preemptions.
+- **Big-Batch `c=48` (96 req)**: `139.05 -> 154.31 tok/s` (**`+11.0%`**, 2-Die eq **`308.62 tok/s`**), `96/96` OK.
