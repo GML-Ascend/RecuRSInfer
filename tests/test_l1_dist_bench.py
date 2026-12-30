@@ -143,6 +143,7 @@ class BenchSweepTests(TestCase):
             self.assertEqual([c[1] for c in calls], [18861, 18863])
             self.assertEqual([c[3] for c in calls], [1, 1])  # one shared warm-up wave per plan, not counted
             self.assertEqual(saved["warmup"], 1)
+            self.assertIn("chunk_budget", saved)
             self.assertEqual(report["verdict"]["baseline"], "tp2")
             self.assertTrue(report["verdict"]["improved"])
             self.assertEqual(saved["plans"][1]["degrees"], dict(tp=2, dp=1, ep=2))
@@ -168,3 +169,47 @@ class BenchSweepTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 bench.sweep(Path(tmp), "model")
+
+    def test_wave_stability_detects_variance_and_drift_slope(self):
+        stable = bench.wave_stability([wave(tok_s=100.0), wave(tok_s=100.0), wave(tok_s=100.0)])
+        self.assertEqual(stable["cv"], 0.0)
+        self.assertEqual(stable["drift_slope"], 0.0)
+        drifting = bench.wave_stability([wave(tok_s=100.0), wave(tok_s=95.0), wave(tok_s=90.0)])
+        self.assertLess(drifting["drift_slope"], 0.0)
+        self.assertGreater(drifting["cv"], 0.0)
+        self.assertAlmostEqual(drifting["drift_slope"], -5.0, places=3)
+
+    def test_calibrate_sweep_and_pareto_attached_to_report(self):
+        report = dict(
+            devices="0,1",
+            plans=[
+                dict(plan="tp2", tok_s=81.63, ttft_ms=1409.3, tpot_ms=62.3, degrees=dict(tp=2, dp=1, ep=0)),
+                dict(plan="dp2-ep2", tok_s=95.16, ttft_ms=1270.6, tpot_ms=89.0, degrees=dict(tp=1, dp=2, ep=2)),
+                dict(plan="tp2-ep", tok_s=60.60, ttft_ms=1800.0, tpot_ms=95.0, degrees=dict(tp=2, dp=1, ep=2)),
+            ],
+        )
+        cal = bench.calibrate_sweep(report)
+        self.assertEqual(cal["model"], "Qwen4-35B-A3B")
+        self.assertAlmostEqual(cal["spearman_rank"], 1.0, places=6)
+        self.assertLess(cal["mape"], 0.06)
+        self.assertEqual(len(cal["rows"]), 3)
+
+        # Markdown renders stability CV, Pareto frontier, and comm_model calibration when present.
+        full_md = bench.markdown(
+            dict(
+                model="m",
+                devices="0,1",
+                waves=4,
+                warmup=1,
+                plans=[
+                    dict(plan="tp2", tok_s=79.36, goodput=9.92, ttft_ms=1425.0, tpot_ms=52.5, correct=64, total=64, output_hash="a", stability=dict(cv=0.0191)),
+                    dict(plan="dp2-ep2", tok_s=94.58, goodput=11.64, ttft_ms=1174.1, tpot_ms=75.1, correct=64, total=64, output_hash="a", stability=dict(cv=0.0239)),
+                ],
+                verdict=dict(baseline="tp2", improved=True, plans=[]),
+                pareto=dict(frontier=["tp2", "dp2-ep2"], knee="tp2", hypervolume_2d=0.5047),
+                calibration=cal,
+            )
+        )
+        self.assertIn("波次稳定度:", full_md)
+        self.assertIn("Pareto 前沿:", full_md)
+        self.assertIn("通信代价模型校准", full_md)

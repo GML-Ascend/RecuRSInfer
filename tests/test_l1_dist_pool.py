@@ -123,6 +123,26 @@ class PoolTests(TestCase):
         self.assertAlmostEqual(br["mean"], 0.03, places=9)
         self.assertIn("逐 run 批均值 [+3.00%, +3.00%]", pool.markdown(result))
 
+    def test_locked_action_unwraps_nested_train_dict_and_extended_markdown(self):
+        rep_a = fake_report(gain=0.08, episode=8, passed=True)
+        rep_a["locked"] = dict(
+            train=dict(pack=10, wait=0, budget=8192, slots=8),
+            cold=dict(pack=10, wait=0, budget=8192, slots=8),
+        )
+        rep_b = fake_report(gain=0.06, episode=9, passed=True)
+        rep_b["locked"] = dict(
+            train=dict(pack=4, wait=0, budget=8192, slots=3),
+            cold=dict(pack=10, wait=0, budget=8192, slots=8),
+        )
+        self.assertEqual(pool.locked_action_of(rep_a)["slots"], 8)
+        filtered = pool.strict_filter(dict(a=rep_a, b=rep_b), required_action=dict(budget=8192, slots=8))
+        self.assertEqual(list(filtered.keys()), ["a"])
+        ext = pool.pool_extended(dict(a=rep_a, b=rep_b), n_bootstrap=300, seed=7)
+        md = pool.markdown(ext)
+        self.assertIn("预注册判定", md)
+        self.assertIn("Bootstrap BCa 95% CI", md)
+        self.assertIn("LOO 敏感度", md)
+
     def test_batch_run_stats_differs_from_aggregate_speedup(self):
         # aggregate speedup uses summed tokens/seconds, batch_mean weights batches equally
         batches = fake_batches(
@@ -190,3 +210,19 @@ class PoolTests(TestCase):
             saved = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(saved["run_stats"]["n"], 2)
             self.assertIn("Run 级（n=2）", out_md.read_text(encoding="utf-8"))
+
+    def test_strict_filter_and_pool_extended(self):
+        r1 = fake_report(gain=0.09, passed=True)
+        r1["locked"] = {"slots": 8, "pack": 10}
+        r2 = fake_report(gain=0.07, passed=True)
+        r2["locked"] = {"slots": 8, "pack": 10}
+        r3 = fake_report(gain=0.06, passed=True)
+        r3["locked"] = {"slots": 4, "pack": 4}
+        filtered = pool.strict_filter({"r1": r1, "r2": r2, "r3": r3}, required_action={"slots": 8})
+        self.assertEqual(set(filtered.keys()), {"r1", "r2"})
+
+        ext = pool.pool_extended(filtered, n_bootstrap=500, seed=7)
+        self.assertTrue(ext["prereg"]["rule_c"])
+        self.assertGreater(ext["bootstrap"]["prob_ge_threshold"], 0.9)
+        self.assertTrue(ext["loo"]["all_ge_threshold"])
+        self.assertEqual(ext["fragility"]["full_pass"], 2)

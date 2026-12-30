@@ -33,7 +33,14 @@ import statistics as st
 from argparse import ArgumentParser
 from pathlib import Path
 
+from .prereg import (
+    audit_invalid_trials,
+    evaluate_prereg_rules,
+    gate_fragility_profile,
+    reconcile_arms,
+)
 from .rsi_bench import gates
+from .stats import bootstrap_mean_ci, detect_series_drift, leave_one_out_means, wilcoxon_signed_rank
 
 # Two-sided 95% Student-t critical values, df = 1..30 (df > 30 -> normal 1.96
 # is too optimistic for the small n we deal with, so we clamp at df=30's 2.042).
@@ -174,6 +181,25 @@ def markdown(result):
         if br["sd"] is not None:
             out[-1] += " → 均值 %s，sd %.2f%%，t-CI %s ~ %s" % (
                 _pct(br["mean"]), 100.0 * br["sd"], _pct(br["lo"]), _pct(br["hi"]))
+    pr = result.get("prereg")
+    if isinstance(pr, dict):
+        out += [
+            "",
+            "**预注册判定**：Rule A=%s | Rule B=%s (%d/%d ≥ %d) | **Rule C=%s**"
+            % (pr["rule_a"], pr["rule_b"], pr["passed_runs"], pr["n"], pr["required_passes"], pr["rule_c"]),
+        ]
+    bt = result.get("bootstrap")
+    if isinstance(bt, dict) and bt.get("bca_lo") is not None:
+        out.append(
+            "**Bootstrap BCa 95%% CI**：%s ~ %s（P(mean ≥ floor)=%.1f%%）"
+            % (_pct(bt["bca_lo"]), _pct(bt["bca_hi"]), 100.0 * float(bt.get("prob_ge_threshold") or 0.0))
+        )
+    loo = result.get("loo")
+    if isinstance(loo, dict):
+        out.append(
+            "**LOO 敏感度**：[%s, %s]，全过门槛=%s"
+            % (_pct(loo["min_loo_mean"]), _pct(loo["max_loo_mean"]), loo["all_ge_threshold"])
+        )
     return "\n".join(out)
 
 
@@ -197,13 +223,70 @@ def load(paths):
     return reports
 
 
+def locked_action_of(report):
+    """Extract the locked train action dict from a full or trimmed rsi_bench report."""
+    for key in ("locked", "action", "locked_action"):
+        val = report.get(key)
+        if isinstance(val, dict):
+            # Full/trimmed rsi_bench reports store {"train": {...}, "cold": {...}}.
+            if isinstance(val.get("train"), dict):
+                tr = val["train"]
+                return tr["action"] if isinstance(tr.get("action"), dict) else tr
+            return val
+    train = (report.get("results") or {}).get("train") or {}
+    if isinstance(train.get("action"), dict):
+        return train["action"]
+    return {}
+
+
+def strict_filter(reports, *, required_action=None):
+    """Filter ``reports`` to runs whose locked action matches all key/value pairs in ``required_action``."""
+    if not required_action:
+        return dict(reports)
+    out = {}
+    for name, rep in reports.items():
+        act = locked_action_of(rep)
+        if all(act.get(k) == v for k, v in required_action.items()):
+            out[name] = rep
+    return out
+
+
+def pool_extended(reports, *, floor=0.05, n_bootstrap=2000, seed=20261230):
+    """Extended statistical pool combining t-CI, bootstrap BCa, LOO, Rule C, arms, and fragility."""
+    base = pool(reports)
+    rows = base["runs"]
+    gains = [r["speedup"] for r in rows]
+    names = [r["name"] for r in rows]
+    prereg = evaluate_prereg_rules(rows, floor=floor)
+    boot = bootstrap_mean_ci(gains, n_resamples=n_bootstrap, threshold=floor, seed=seed)
+    loo = leave_one_out_means(gains, labels=names, threshold=floor) if len(gains) >= 2 else None
+    wilcoxon = wilcoxon_signed_rank([g - floor for g in gains])
+    drift = detect_series_drift(gains)
+    arms = reconcile_arms(reports, floor=floor)
+    fragility = gate_fragility_profile(reports)
+    invalid = audit_invalid_trials(reports)
+    return dict(
+        base,
+        prereg=prereg,
+        bootstrap=boot,
+        loo=loo,
+        wilcoxon_vs_floor=wilcoxon,
+        drift=drift,
+        arms=arms,
+        fragility=fragility,
+        invalid_trials=invalid,
+    )
+
+
 def main(argv=None):
     ap = ArgumentParser(description="Pool repeated rsi_bench reports of one config")
     ap.add_argument("reports", nargs="+", help="report.json files of the SAME config")
+    ap.add_argument("--extended", action="store_true", help="include bootstrap, LOO, Rule C and fragility")
     ap.add_argument("--json", dest="json_out", help="also write the pooled result as JSON")
     ap.add_argument("--md", dest="md_out", help="write the markdown table to this file")
     args = ap.parse_args(argv)
-    result = pool(load(args.reports))
+    loaded = load(args.reports)
+    result = pool_extended(loaded) if args.extended else pool(loaded)
     text = markdown(result)
     print(text)
     if args.json_out:

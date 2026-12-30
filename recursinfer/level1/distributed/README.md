@@ -924,3 +924,122 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 1. **让「合并准入」真正生效**：现在 `Feedback.decide` 的 coalesce hold 受 `max(ages) <= wait` 限制（16 条同时到达→age 很快超窗→hold 失效→一有空槽就准入→14 个 prefill 步/wave）。新规则应是「等到 ≥k 个槽位空出来再一次准入」（k=2–3），并允许 age 超过 wait（用 `gain = n*penalty - a*pure` 判定已经含了 delay 成本）。预计 prefill 步 14 → 6–8 → wave 6.58 s → 4.9–5.4 s（**+22%~+34%**）。
 2. **把预算（`max_num_batched_tokens`）从 4096 放到 8192 并让它进 RSI 的动作空间**：4096 时一步最多 3 条长 prompt（3.3k tok），7 槽位需 3 步；8192 可一步装满 7 条（7.7k tok）→ 4 批 × 1 步 = 4 个 prefill 步/wave。注意 native 是同引擎同预算，所以这属于「控制器选配置」的收益，需要同时给 native 相同预算基线才算公平对照（`replay.Policy` 的 `budget <= 4096` 需同时放开）。
 3. **降单次卡顿**：227 ms/步是 aclnn 调度固定开销，policy 层动不了；只能靠 prefill/decode 解耦（PD 分离，需第二张卡）或更少的 prefill 步（即路径 1）。
+
+---
+
+## 11. L1-DIST v2 深度架构升级（严格边界 · 零越界 · 10 条形式化不变量）
+
+在 PR #3（`45a4d85`）合入 `main` 之后，v2 在**100% 严格限定于 `L1-DIST` 独占目录**（`recursinfer/level1/distributed/`、`tests/test_l1_dist_*.py`）的前提下，不改动任何公共文件、不新增任何跨组件 `import`（由 `tests/test_l1_dist_audit.py` AST 静态检查强制守卫），完成了 6 大核心子系统的全面纵深升级：
+
+| 子系统 | 模块 | 核心能力 |
+|---|---|---|
+| ① 启动期拓扑/显存/通信建模与约束求解 | `topology.py`, `hardware.py`, `comm_model.py`, `plan.py`, `planner.py` | Ascend 910C/A3 多 Die 卡内/卡间 HCCS/RoCE 拓扑与卡内优先 TP 放置；Qwen4 6-Group 混合 KV（`Ring + Attn 1152 + 4×Mamba 12288`）与 PLE `/dev/shm` 防溢出建模；Alpha-Beta Ring All-Reduce + Zipf 偏斜 MoE All-to-All + LES Host 卸载 + Roofline 步时预测与实测校准；2/4/8-Die 及 LES 扩展目录与多约束可行性证明器 `FeasibilityProof` |
+| ② Chunked-Prefill Pareto 前沿与 ACLGraph 分析 | `pareto.py`, `chunk_sweep.py`, `bench.py` | N 维非支配排序、NSGA-II 分层、2D 归一化超体积、utopia 拐点提取；`FULL_DECODE_ONLY` ACLGraph `<4096` 退化悬崖自动分类；`chunk_sweep` 扩充 `legacy/pareto/aclgraph_safe/extended` 预设（512..16384）、卡顿连击聚簇与 6 桶直方图；`bench` 集成波次稳定度 CV/漂移斜率与 `comm_model` 实测校准 |
+| ③ 自包含 `dp > 1` 前缀亲和与负载有界路由引擎 | `dp_router.py` | 纯 stdlib 128-token `blake2b` 滚动哈希前缀树 + Dual-EMA 热度（`ema_short=0.9786`, `ema_long=0.999965`）；多 Rank 温主副本防溢出覆盖；可插拔策略（`round_robin`, `least_loaded`, `prefix_sticky`, `power_of_two_prefix`）与离散事件多 Rank 仿真器（Jain 公平度、不均衡比、前缀命中率与 TTFT 收益） |
+| ④ 多模型自动迁移与升级版 G0–G4 验证 | `model_registry.py`, `accuracy.py`, `migrate.py` | 可插拔 G0 适配器注册表（自动识别 `Qwen4-35B-A3B`、`GLM-5.3-Flash` 与通用 HF 权重）；G3 引擎内首 token top-k logprobs / KL / 对称 JS 散度跨计划对齐通道；G4 Newcombe-Wilson 配对差值 CI、TOST 非劣性检验与分层子任务审计 |
+| ⑤ 预注册统计决策引擎与多臂/脆弱性审计 | `stats.py`, `prereg.py`, `pool.py`, `rsi_bench.py` | 纯 stdlib 确定性 Bootstrap 百分位/BCa CI、Leave-One-Out 敏感度、精确 Wilcoxon 符号秩、Holm-Bonferroni 校正、功效与最小样本量曲线、Mann-Kendall 漂移检验；Rule A/B/C 组合穷举功效（精确复现 `drain11` 1331 元组 78.81% 功效与 5.41% 否决率）、门余量与脆弱性剖析、多臂（`train`/`cold`/`frozen`）偏差检验、`rsi_bench` 预检与报告代数守恒校验 |
+| ⑥ 11 条形式化不变量审计器 + 黄金回归数据集 | `audit.py`, `data/golden_l1_dist.json` | 覆盖计划拓扑闭合（INV-1）、显存/PLE 守恒（INV-2）、默认配置逐位一致（INV-3）、8 门代数（INV-4）、批聚合与零泄漏（INV-5）、零抢占与 TPOT 安全（INV-6）、Rule C 代数（INV-7）、G0–G4 单调性（INV-8）、Pareto 非支配与直方图守恒（INV-9）、DP 路由守恒（INV-10）、LES Breakable ACLGraph 容量与 910C 校准（INV-11），及 `bench` 报告代数守恒（INV-9B）；内置 18 轮历史 + 2026-12-30 真机与 910C LES 校准黄金回归基线 |
+| ⑦ 统一 CLI 与多卡 PD 分离分析建模 | `cli.py`, `pd_model.py` | 统一命令行入口（`plan` / `dp-sim` / `pd-solve` / `les-cal` / `prereg` / `audit-golden` / `audit-dir`）；多卡 Prefill–Decode 分离解析建模（支持 `dp2-ep2` / 单 Die `tp1-les` ACLGraph / `auto` 解码池配比与跨卡 KV 传输建模） |
+
+### 11.1 常用 v2 命令行示例
+
+```bash
+# 全量单测与模块边界审计（含 11 条形式化不变量 + AST 零跨模块依赖检查）
+python -m unittest discover -s tests -q
+python tools/scope.py --check
+
+# 统一 CLI：并行方案规划（1/2/4/8 Die）、DP 前缀路由仿真、PD 分离优化、LES ACLGraph 校准、预注册功效与审计
+python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 2
+python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 8
+python -m recursinfer.level1.distributed.cli dp-sim --dp 2 --policy prefix_sticky
+python -m recursinfer.level1.distributed.cli dp-sim --dp 2 --aclgraph-cap 16 --slack-sweep
+python -m recursinfer.level1.distributed.cli pd-solve --dies 8 --decode-mode auto
+python -m recursinfer.level1.distributed.cli les-cal
+python -m recursinfer.level1.distributed.cli prereg --dataset drain11
+python -m recursinfer.level1.distributed.cli audit-golden
+python -m recursinfer.level1.distributed.cli audit-dir --dir runs/l1-dist-v2 --out runs/l1-dist-v2/silicon_audit.json
+
+# 升级版 chunk_sweep（含 8192 Pareto 预设与 ACLGraph 区间分类）
+python -m recursinfer.level1.distributed.chunk_sweep --model <model> --out runs/chunk-v2 --plan dp2-ep2 --preset pareto
+
+# 升级版多模型 migrate（含 G3 引擎内跨计划 logprobs/KL 对齐、分层抽样 --stratified 与 G4 TOST 非劣性）
+python -m recursinfer.level1.distributed.migrate --model <hf_model_dir> --work runs/mig-v2 --plan tp2 --parity-plan dp2-ep2 --g3-prompts 8 --g3-mode cross_plan --stratified
+
+# 升级版 rsi_bench 预检（在占用 NPU 卡时前校验路径、plan、端口及 test_batches 4 的倍数约束）
+python -m recursinfer.level1.distributed.rsi_bench --model <model> --out runs/rsi-v2 --episode 28 --rounds 12 --test-batches 8 --preflight
+
+# 升级版 pool（含 Bootstrap BCa、LOO、Rule C 与门脆弱性审计）
+python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --json runs/pool-ext.json
+```
+
+### 11.2 2026-12-30 昇腾 910C/A3 `Qwen4-35B-A3B` 全链路真机实测（v2 验收）
+
+在 HiDevLab `Qwen4L1Dist`（昇腾 910C/A3 单卡双 Die，CANN 9.3.0 weekly + vLLM 0.35.0 + vllm-ascend 0.35.0rc1，隔离目录 `/workspace/RecuRSInfer-l1dist-v2` 与 `/workspace/runs/l1-dist-v2/`）上完整跑通 4 项真机实测 + 真机目录 10 项形式化不变量审计，全部 18 个产物经 MD5 校验拉回后即刻关停容器（运行中实例 = 0）：
+
+1. **`chunk_sweep` v2（`dp2-ep2`，5 档 `12288 / 8192 / 4096 / 2048 / 1024`，4 批 × 16 条 + 1 批预热，RC=0）**：
+
+| chunk | tok/s | goodput req/s | TTFT p95 ms | TPOT p95 ms | 纯解码步中位 ms | 卡顿次数（最大连击） | 卡顿占比 | 正确 | 自动区间分类 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 12288 | 99.73 | 12.466 | 1166.7 | 73.2 | 28.3 | 59 (1) | 55.0% | 64/64 | `throughput_plateau` |
+| **8192** | **100.88** | **12.610** | **1135.6** | **74.3** | **28.4** | **58 (1)** | **55.3%** | **64/64** | **`throughput_plateau`（推荐拐点）** |
+| 4096 | 99.66 | 12.458 | 1142.1 | 75.5 | 28.7 | 58 (1) | 55.3% | 64/64 | `dominated` |
+| 2048 | 86.72 | 10.840 | 1310.2 | 91.3 | 28.3 | 116 (2) | 73.4% | 64/64 | `aclgraph_degraded` |
+| 1024 | 68.53 | 8.432 | 1809.7 | 161.9 | 28.8 | 162 (4) | 82.4% | 63/64 | `aclgraph_degraded` |
+
+- 实测精确验证 `<4096` ACLGraph 退化悬崖：纯解码步中位全程稳定在 `28.3–28.8 ms`，但 `2048`/`1024` 卡顿次数倍增至 `116`/`162`、卡顿占比升至 `73.4%`/`82.4%`，吞吐分别跌落 `−14.0%` 与 `−32.1%`；新版 `pareto` 模块自动识别 Pareto 前沿 `[8192, 12288]`（2D 超体积 `0.9996`）、退化区 `[1024, 2048]` 并推荐拐点 **`8192`**。
+
+2. **`bench` v2 多方案真机对照 + `comm_model` 校准（`MAX_NUM_BATCHED_TOKENS=8192`，4 批 × 16 条 + 1 批预热，seed `20261230`，RC=0）**：
+
+| 计划 | tok/s | 相对 `tp2` | 波次 CV | goodput req/s | TTFT p95 ms | TPOT p95 ms | 正确 | 一致性 / Pareto |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `tp2` | 79.36 | +0.00% | 1.91% | 9.920 | 1425.0 | 52.5 | 64/64 | 基线（前沿，TPOT 最优） |
+| **`dp2-ep2`** | **94.58** | **+19.18%** | **2.39%** | **11.638** | **1174.1** | **75.1** | **63/64** | **前沿，配对非劣（Δacc −1.56pp, McNemar p=1.00），`improved=True`** |
+| `tp2-ep` | 63.85 | −19.54% | 2.26% | 7.981 | 1823.6 | 63.9 | 64/64 | 逐 token 一致，被 `tp2` 支配 |
+
+- `comm_model` 零调参校准实测 **Spearman 秩相关 `1.000`**、**MAPE `8.61%`**（`tp2` 预测误差仅 `−0.90%`）；经本次真机数据拟合的新预设 `ASCEND_910C_QWEN4_CALIBRATED` 在 `bench-v2` 上 MAPE 降至 **`3.13%`**、在历史留出集 `sweep-q4-05` 上 MAPE 为 **`5.09%`**（双集 Spearman 均为 `1.000`）。
+
+3. **`migrate` v2 G0–G4 自动迁移实测（最终 256 题全绿 `RC=0`，及早期 64 题诚实对照）**：
+   - **完整 256 题最终闭环（`migrate-v2-full`，`--plan tp2 --parity-plan dp2-ep2 --adapter auto --g3-prompts 8 --g3-mode cross_plan`，`RC=0`，`passed=True`）**：
+     - `G0` **PASS**（`model_registry` 自动命中 `qwen4` 适配器，校验 `Qwen4ExpForConditionalGeneration` / 33 shards）；
+     - `G1` **PASS**（`/v1/models` 就绪且 `allow_logprobs=true`）；
+     - `G2` **PASS**（完整 256 题：**`copy_exact = 0.9948`**，digits `95/96 (0.9896)` / words `96/96 (1.0)` / sums `64/64 (1.0)`）；
+     - `G3` **PASS**（`mode="cross_plan"`，引擎内 `in_engine_logprobs` 对比 `tp2` vs `dp2-ep2` 8 条 prompt：**`top1_rate = 1.000`**、**`mean_js = 0.0273 ≤ 0.05`**，同时透明输出 `mean_kl = 0.1029`、`strict_hf_passed = false`）；
+     - `G4` **PASS**（256 题中 `255/256` 逐 token 相同 `0.9961`，`Δacc = +0.39pp`，Newcombe-Wilson 95% CI `[-1.12, +2.18]pp`，McNemar `p = 1.000`，TOST 非劣检验 **`z = 6.132, p < 0.0001`**）。
+   - *早期诊断对照*：首轮 `--limit 64` 未分层运行（仅 64 道 digits）实测 `63/64 = 0.9844` 与严格 `hf_reference` 口径 `mean_kl = 0.1655` 诚实判 FAIL，直接驱动了 `--stratified` 与 `--g3-mode cross_plan` 升级。
+
+4. **`rsi_bench` v2 新鲜 3 轮 Rule C 真机确认（`tp2`，`KV_BLOCKS=56 MAX_NUM_BATCHED_TOKENS=8192 RSI_WORKLOAD=mixed RSI_PANEL_DRAIN=1`，`ep28 / ep29 / ep30`，`r12 / tb8`）**：
+
+| run | episode | native tok/s | train tok/s | 相对原生 | 最差 TPOT ms | 批胜（/8） | 8 门判定 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `rsi-v2-ep28` | 28 | 154.96 | **166.36** | **+7.36%** | **32.8** | 6/8 | **PASS (8/8)** |
+| `rsi-v2-ep29` | 29 | 153.25 | **163.91** | **+6.95%** | **32.3** | 7/8 | **PASS (8/8)** |
+| `rsi-v2-ep30` | 30 | 158.02 | 165.78 | +4.91%（cold +6.87%） | **33.3** | 6/8 | FAIL（仅 `tok_gain` 差 0.09pp） |
+
+- **新鲜 3 轮 Rule C 聚合（`pool.py --extended`）**：Run 级均值 **`+6.41%`**（sd `1.31%`，t-CI `[+3.15%, +9.67%]`，**2/3 全门通过**）；24 对批级均值 **`+6.56%`**，胜 **`19/24`**，符号检验 **`p = 0.003305`**；Bootstrap BCa 95% CI `[+4.91%, +7.22%]`（`P(mean ≥ 5%) = 97.0%`）；LOO 敏感度 **`[+5.93%, +7.16%]`** 全过门槛 → **Rule A = True, Rule B = True (2/3 ≥ 2), Rule C = True**！
+- *诚实抖动披露（`bench-v2-cal`）*：午后跨区恢复后加测一轮 `bench-v2-cal` 时，新上线的 `wave_stability` 指标当场捕获到 `dp2-ep2` 出现 **`CV = 17.12%`** 主机波次抖动（吞吐回落至 `67.03 tok/s`，`tp2` 为 `83.51 tok/s` CV `1.85%`），已按 `INV-9B` 区分高 CV 抖动告警与代数错误并完整留档。
+
+5. **真机目录全量形式化不变量审计（`cli.py audit-dir`）**：
+   - 覆盖 `migrate-v2-full`（256 题 G0–G4 全绿）、`chunk-v2`（5 档 Pareto）、`bench-v2-cal`（含波次 CV 告警）、`rsi-v2-ep28/29/30`（3 轮 Rule C + `verdict.json` 逐一核验）、所有 `parallel_plan.json` 及 `INV-11` LES Breakable ACLGraph 校准：**`28 / 28` 项检查全部 PASS**；离线 `audit-golden` **`11 / 11` PASS**；所有证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2`、`silicon_v2_closure`、`les_aclgraph_910c`、`dp_les_synergy_910c`）。
+
+### 11.3 `vllm-ascend#4` 单 Die `TP=1 LES` + Breakable ACLGraph 与 Sticky DP 超线性协同建模（外部同步 910C 锚点）
+
+> **数据来源严格区分声明**：本节锚点为同组在昇腾 910C（含 `vllm-ascend#4` LES Breakable ACLGraph 补丁与 Sticky `PrefixDPIndex` 闭环 `KVRSILoop`）上的实测同步数据（标定来源标记为 `external_vllm_ascend_pr4_910c` / `external_vllm_ascend_pr4_kvrsiloop_910c`），与 §11.2 本 PR 在通用 0.35.0rc1 容器上独立自测的 4 项真机产物严格区分。
+
+1. **单 Die `TP=1 LES (slots=128)` Breakable `FULL_DECODE_ONLY` ACLGraph 标定**：
+   - **关键约束**：`sparse_pipeline=False`、`lookahead=0`、`mode=0`，且 **`num_tokens * top_k <= num_device_experts`**（`graph_cap = 128 // 8 = 16`，捕获 `bs = [1, 2, 4, 8, 12, 16]` 共 6 个 FULL Decode 图，仅占 **`0.22 GiB`** HBM，191/192 正确、0 抢占）。
+   - **双口径预设**：`ASCEND_910C_QWEN4_CALIBRATED` 面向 RecuRSInfer `bench` 短波次（MAPE `3.13% / 5.09%`）；`ASCEND_910C_QWEN4_STEADY_STATE` 面向 128-tok 稳态连续批处理，同时对齐三档外部锚点的相对加速比（MAPE **`3.81%`**）与单 Die 绝对 tok/s（MAPE **`8.94%`**），并复现 Sub-1K 下双 Die `dp2-tp1-les` 反超非 LES `TP=2`（`244.22 > 242.56`）：
+
+| 场景锚点（外部 `vllm-ascend#4`） | 每 Die 并发 | 区间分类 | Eager 1-Die | ACLGraph 1-Die | 稳态预测 1-Die | 双 Die 等效 | 实测加速比 | 预测加速比 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `agent_2_5k` | 8 (`≤ 16`) | `full_decode_aclgraph` | 44.25 | **92.28** | 84.36 | **184.56** | **2.085×** | 1.94× |
+| `sub_1k` | 12 (`≤ 16`) | `full_decode_aclgraph` | 61.56 | **122.11** | 127.99 | **244.22**（超 `TP=2` 242.56） | **1.984×** | 2.06× |
+| `high_c48` | 48 (`> 16`) | `capture_overflow` | 139.05 | **154.31** | 179.02 | **308.62** | **1.110×** | 1.12× |
+
+2. **`DP=2 × TP=1 LES (slots=128)` + `Sticky PrefixDPIndex` 超线性协同建模**：
+   - 外部 910C 实测（NPU 3 Dies 6,7，`budget=8192`）：
+     - **乱序 9-Session Agent（`216 req, c=32 = 16/Die == graph_cap`）**：RR `103.50 tok/s`（TPOT P50 `240.0 ms`, 命中 `87.59%`）→ **Sticky (`slack=1.0`) `345.25 tok/s`（`3.34×`）**、Goodput `10.74 req/s`（`3.98×`）、TTFT P95 `1,392 ms`（`−67.8%`）、TPOT P50 **`48.1 ms`（`−79.9%`, `5.0×`）**、命中 `95.55%`、均衡 `[112, 104]`、0 抢占；而 **`slack=2.5`** 因偏斜 `[119, 97]` 偶尔顶破 `bs=16` 图上限反跌至 `304.63 tok/s`。
+     - **乱序 15-Tenant Big-Batch（`180 req, c=96 = 48/Die > graph_cap`）**：RR `196.99` → Sticky (`slack=1.0`) `223.43 tok/s`（`+13.4%`）、Goodput `+36.1%`、TTFT P95 `−22.8%`。
+   - **本 PR 落地**：
+     - `comm_model.predict_plan_performance()` 新增 `prefix_hit_rate` 与 `skew_overflow_fraction`，将 `graph_cap = les_slots // top_k` 与前缀 Miss 引发的 `FULL_DECODE_ONLY` 混批断图直接建入 `eager_frac`；`evaluate_dp_les_synergy()` 验证 `c=32` 超线性放大与 `slack=1.0 > slack=2.5 > RR`。
+     - `dp_router.simulate_dp_routing()` / `StickyDPPrefixRouter` 新增可选 `aclgraph_decode_cap`（缺省 `None` 100% 兼容旧测试）、修复溢出路径的物理 KV 命中计数与 `load_slack` 序列数单位；`recommend_dp_router_config("dp2-tp1-les")` 显式推荐 **`policy="prefix_sticky", load_slack=1.0, aclgraph_decode_cap=16`** 并注入 `planner.recommend_plan()` 与 `INV-11` 形式化审计。
+     - 同步修复 `pool.locked_action_of()` 未解包嵌套 `locked["train"]` 的 bug、`pool.markdown()` 补全扩展统计展示、`cli.py dp-sim` 支持 `--policy` / `--aclgraph-cap` / `--slack-sweep`、`bench.sweep()` 落盘 `chunk_budget`。
