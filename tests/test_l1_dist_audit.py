@@ -36,8 +36,8 @@ class FormalInvariantAuditTests(TestCase):
             dp_shared_memory=False,
         )
         self.assertTrue(report["passed"], msg=str(report))
-        self.assertEqual(report["passed_count"], 10)
-        self.assertEqual(report["total_invariants"], 10)
+        self.assertEqual(report["passed_count"], 11)
+        self.assertEqual(report["total_invariants"], 11)
 
         # Verify exact historical golden numbers remain locked.
         exp = golden["expected"]
@@ -74,8 +74,9 @@ class FormalInvariantAuditTests(TestCase):
             dp_shared_memory=False,
         )
         self.assertTrue(report["passed"], msg=str(report))
-        self.assertEqual(report["passed_count"], 10)
+        self.assertEqual(report["passed_count"], 11)
         self.assertEqual(sv2["silicon_audit"]["passed_count"], 10)
+        self.assertTrue(audit.check_bench_report_algebra(sv2["bench_sweep"]).passed)
         self.assertEqual(sv2["chunk_sweep"]["analysis"]["recommended_budget"], 8192)
         self.assertEqual(sv2["chunk_sweep"]["analysis"]["degraded_budgets"], [1024, 2048])
         self.assertTrue(sv2["bench_sweep"]["verdict"]["improved"])
@@ -133,6 +134,19 @@ class FormalInvariantAuditTests(TestCase):
         # INV-10: dropped request violates conservation
         bad_dp = dict(dp_size=2, requests=10, rank_counts=[4, 5], total_prompt_tokens=1000, total_saved_tokens=100, jains_fairness=0.98)
         self.assertFalse(audit.check_inv10_dp_routing_conservation(bad_dp).passed)
+
+        # INV-11: LES Breakable ACLGraph invariant passes on Qwen4 910C and bench algebra catches tampered verdict.
+        inv11 = audit.check_inv11_les_aclgraph_calibration(hardware.QWEN4_35B_A3B, hardware.ASCEND_910C_A3)
+        self.assertTrue(inv11.passed)
+        self.assertEqual(inv11.detail["max_capture_bs"], 16)
+        bad_bench = dict(
+            plans=[
+                dict(plan="tp2", tok_s=80.0, ttft_ms=1400.0, tpot_ms=55.0, output_hash="a"),
+                dict(plan="dp2-ep2", tok_s=95.0, ttft_ms=1150.0, tpot_ms=70.0, output_hash="a"),
+            ],
+            verdict=dict(improved=False),
+        )
+        self.assertFalse(audit.check_bench_report_algebra(bad_bench).passed)
 
     def test_zero_forbidden_cross_component_imports_in_l1_dist(self):
         """Enforce strict module boundary: L1-DIST never imports L0/L1-KV/L2/L3 modules."""

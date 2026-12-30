@@ -19,9 +19,17 @@ class CLITests(TestCase):
 
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
-            rc2 = cli.main(["plan-solve", "--dies", "4", "--model", "GLM-5.3-Flash"])
+            rc2 = cli.main(["plan", "--dies", "8", "--model", "Qwen4-35B-A3B", "--json"])
         self.assertEqual(rc2, 0)
-        self.assertIn("GLM-5.3-Flash", buf2.getvalue())
+        data8 = json.loads(buf2.getvalue())
+        self.assertEqual(data8["feasible_count"], 6)
+        self.assertEqual(data8["recommended"], "dp8-tp1-les")
+
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc3 = cli.main(["plan-solve", "--dies", "4", "--model", "GLM-5.3-Flash"])
+        self.assertEqual(rc3, 0)
+        self.assertIn("GLM-5.3-Flash", buf3.getvalue())
 
     def test_dp_sim_subcommand(self):
         buf = io.StringIO()
@@ -41,7 +49,7 @@ class CLITests(TestCase):
             self.assertEqual(rc, 0)
             rep = json.loads(out.read_text(encoding="utf-8"))
             self.assertTrue(rep["passed"])
-            self.assertEqual(rep["passed_count"], 10)
+            self.assertEqual(rep["passed_count"], 11)
 
             # Create a mini silicon run directory and verify audit-dir discovers & audits all artifacts.
             golden = audit.load_golden_dataset()
@@ -50,6 +58,8 @@ class CLITests(TestCase):
             (run_dir / "mig" / "report.json").write_text(json.dumps(golden["migrate"]), encoding="utf-8")
             (run_dir / "chunk").mkdir(parents=True)
             (run_dir / "chunk" / "report.json").write_text(json.dumps(golden["chunk_sweep"]), encoding="utf-8")
+            (run_dir / "bench").mkdir(parents=True)
+            (run_dir / "bench" / "report.json").write_text(json.dumps(golden["silicon_v2"]["bench_sweep"]), encoding="utf-8")
             (run_dir / "ep08").mkdir(parents=True)
             (run_dir / "ep08" / "report.json").write_text(json.dumps(golden["rsi_reports"]["ep08"]), encoding="utf-8")
 
@@ -59,4 +69,30 @@ class CLITests(TestCase):
             self.assertEqual(rc2, 0)
             drep = json.loads(buf2.getvalue())
             self.assertTrue(drep["passed"])
-            self.assertGreaterEqual(drep["total_checks"], 8)
+            self.assertGreaterEqual(drep["total_checks"], 11)
+
+    def test_pd_solve_les_cal_and_prereg_subcommands(self):
+        buf_pd = io.StringIO()
+        with contextlib.redirect_stdout(buf_pd):
+            rc_pd = cli.main(["pd-solve", "--dies", "8", "--decode-mode", "auto", "--json"])
+        self.assertEqual(rc_pd, 0)
+        pd_data = json.loads(buf_pd.getvalue())
+        self.assertEqual(pd_data["total_dies"], 8)
+        self.assertEqual(sum(pd_data["optimal_split"]), 8)
+
+        buf_les = io.StringIO()
+        with contextlib.redirect_stdout(buf_les):
+            rc_les = cli.main(["les-cal", "--json"])
+        self.assertEqual(rc_les, 0)
+        les_data = json.loads(buf_les.getvalue())
+        self.assertTrue(les_data["all_regimes_match"])
+        self.assertTrue(les_data["sub1k_dp2_les_beats_tp2"])
+        self.assertLess(les_data["speedup_mape"], 0.05)
+
+        buf_pre = io.StringIO()
+        with contextlib.redirect_stdout(buf_pre):
+            rc_pre = cli.main(["prereg", "--dataset", "drain11", "--json"])
+        self.assertEqual(rc_pre, 0)
+        pre_data = json.loads(buf_pre.getvalue())
+        self.assertEqual(pre_data["n"], 11)
+        self.assertAlmostEqual(pre_data["rule_c_power"]["rule_c_rate"], 0.788129, places=5)

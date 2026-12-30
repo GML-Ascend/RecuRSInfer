@@ -1,4 +1,4 @@
-"""Formal 10-invariant auditor for L1-DIST plans, migrations, sweeps, RSI runs, and DP routing.
+"""Formal 11-invariant auditor for L1-DIST plans, migrations, sweeps, RSI runs, DP routing, and LES ACLGraph.
 
 Machine-verifiable invariants checking every L1-DIST contract offline or on fresh
 silicon artifacts without importing any external component outside ``level1/distributed``:
@@ -13,14 +13,15 @@ silicon artifacts without importing any external component outside ``level1/dist
 8. ``INV-8``: G0-G4 migration gate monotonicity & exact parity arithmetic
 9. ``INV-9``: Chunk-sweep Pareto non-dominance & gap-histogram conservation
 10. ``INV-10``: DP routing request conservation, valid rank bounds & fairness bounds
+11. ``INV-11``: Single/multi-die LES Breakable ``FULL_DECODE_ONLY`` ACLGraph bounds & 910C calibration
 """
 
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 
-from . import accuracy, pareto, plan as plan_mod, prereg, rsi_bench
-from .hardware import HardwareSpec, ModelSpec, estimate_memory_budget
+from . import accuracy, bench, comm_model, dp_router, pareto, plan as plan_mod, pool, prereg, rsi_bench
+from .hardware import ASCEND_910C_A3, QWEN4_35B_A3B, HardwareSpec, ModelSpec, estimate_memory_budget
 from .plan import ExtendedParallelPlan, ParallelPlan
 
 
@@ -300,6 +301,96 @@ def check_inv10_dp_routing_conservation(sim_result: dict) -> InvariantResult:
     )
 
 
+def check_inv11_les_aclgraph_calibration(
+    model: ModelSpec = QWEN4_35B_A3B,
+    hardware: HardwareSpec = ASCEND_910C_A3,
+    les_slots: int = 128,
+) -> InvariantResult:
+    """INV-11: LES Breakable FULL_DECODE_ONLY ACLGraph capture bounds and 910C calibration."""
+    errors = []
+    les_plan = plan_mod.make_extended_plan("dp2-tp1-les", "0,1")
+    cfg = les_plan.les_aclgraph_config(top_k=model.top_k_experts)
+    if not cfg or not cfg["enabled"] or cfg["enforce_eager"]:
+        errors.append("LES Breakable ACLGraph config disabled")
+    else:
+        if cfg["cudagraph_mode"] != "FULL_DECODE_ONLY":
+            errors.append(f"unexpected cudagraph_mode={cfg['cudagraph_mode']}")
+        if cfg["sparse_pipeline"] or cfg["lookahead"] != 0 or cfg["mode"] != 0:
+            errors.append("LES Breakable ACLGraph requires sparse_pipeline=False, lookahead=0, mode=0")
+        expected_max = les_slots // model.top_k_experts
+        if cfg["max_capture_bs"] != expected_max:
+            errors.append(f"max_capture_bs={cfg['max_capture_bs']} != {expected_max}")
+        if any(bs * model.top_k_experts > les_slots for bs in cfg["cudagraph_capture_sizes"]):
+            errors.append("capture size exceeds num_tokens*top_k <= les_slots bound")
+        if cfg["graph_memory_gb"] > 0.5:
+            errors.append(f"graph_memory_gb={cfg['graph_memory_gb']} exceeds 0.5 GiB")
+
+    cal = comm_model.calibrate_les_aclgraph(model, hardware, comm_model.ASCEND_910C_QWEN4_CALIBRATED)
+    if not cal["all_regimes_match"]:
+        errors.append("LES ACLGraph regime classification mismatch against 910C anchors")
+    if not cal["sub1k_dp2_les_beats_tp2"]:
+        errors.append("Sub-1K dp2-tp1-les ACLGraph failed to beat non-LES tp2")
+    if cal["speedup_mape"] > 0.08:
+        errors.append(f"LES ACLGraph speedup MAPE {cal['speedup_mape']} > 0.08")
+
+    # Verify both 2-die and 8-die LES plans pass HBM + multi-card host RAM conservation.
+    for dp_deg in (2, 8):
+        mem = estimate_memory_budget(
+            model, hardware, tp=1, dp=dp_deg, ep=0, les_slots=les_slots, les_aclgraph=True
+        )
+        if not mem.feasible:
+            errors.append(f"dp{dp_deg}-tp1-les infeasible: {list(mem.advisories)}")
+
+    return InvariantResult(
+        invariant_id="INV-11",
+        name="les_aclgraph_feasibility_and_calibration",
+        passed=len(errors) == 0,
+        detail=dict(
+            les_slots=les_slots,
+            max_capture_bs=cal["max_capture_bs"],
+            capture_sizes=cal["capture_sizes"],
+            graph_memory_gb=cal["graph_memory_gb"],
+            speedup_mape=cal["speedup_mape"],
+            sub1k_dp2_les_beats_tp2=cal["sub1k_dp2_les_beats_tp2"],
+            errors=errors,
+        ),
+    )
+
+
+def check_bench_report_algebra(bench_report: dict) -> InvariantResult:
+    """Verify bench.py verdict algebra, Pareto frontier non-dominance, and comm_model rank order."""
+    errors = []
+    plans = bench_report.get("plans") or []
+    if not plans:
+        errors.append("empty bench plans")
+    else:
+        re_v = bench.verdict(plans)
+        stored_v = bench_report.get("verdict")
+        if isinstance(stored_v, dict) and bool(stored_v.get("improved")) != bool(re_v["improved"]):
+            errors.append(f"stored improved={stored_v.get('improved')} != recomputed {re_v['improved']}")
+        p_info = bench_report.get("pareto")
+        if isinstance(p_info, dict) and p_info.get("frontier"):
+            by_name = {p["plan"]: p for p in plans}
+            for fn in p_info["frontier"]:
+                pt = by_name.get(fn)
+                if pt is None:
+                    errors.append(f"frontier plan {fn} missing")
+                    continue
+                for on, other in by_name.items():
+                    if on != fn and pareto.dominates(other, pt):
+                        errors.append(f"bench frontier plan {fn} dominated by {on}")
+        cal = bench_report.get("calibration")
+        if isinstance(cal, dict) and len(plans) >= 2 and cal.get("spearman_rank") is not None:
+            if float(cal["spearman_rank"]) < 0.99:
+                errors.append(f"bench calibration spearman={cal['spearman_rank']} < 0.99")
+    return InvariantResult(
+        invariant_id="INV-9B",
+        name="bench_verdict_pareto_calibration",
+        passed=len(errors) == 0,
+        detail=dict(plans=len(plans), errors=errors),
+    )
+
+
 def run_full_audit(
     *,
     plan_obj: ParallelPlan | ExtendedParallelPlan,
@@ -313,7 +404,7 @@ def run_full_audit(
     dp_shared_memory: bool = False,
     les_slots: int = 0,
 ) -> dict:
-    """Execute all 10 formal L1-DIST invariants and return a consolidated audit verdict."""
+    """Execute all 11 formal L1-DIST invariants and return a consolidated audit verdict."""
     # Check INV-4 & INV-5 across all supplied RSI reports.
     inv4_all = [check_inv4_rsi_eight_gate_algebra(rep) for rep in rsi_reports.values()]
     inv5_all = [check_inv5_batch_conservation_no_leak(rep) for rep in rsi_reports.values()]
@@ -345,6 +436,7 @@ def run_full_audit(
         check_inv8_migration_gate_monotonicity(migrate_report),
         check_inv9_pareto_aclgraph_consistency(chunk_report),
         check_inv10_dp_routing_conservation(dp_sim_result),
+        check_inv11_les_aclgraph_calibration(model, hardware),
     ]
     passed_count = sum(1 for r in results if r.passed)
     return dict(
@@ -352,6 +444,77 @@ def run_full_audit(
         passed_count=passed_count,
         total_invariants=len(results),
         invariants=[r.describe() for r in results],
+    )
+
+
+def audit_directory(root: Path) -> dict:
+    """Discover and audit all L1-DIST artifacts (plans, bench, chunk, migrate, rsi) under ``root``."""
+    root = Path(root)
+    results: list[InvariantResult] = []
+
+    # Discover actual parallel_plan.json files if present; fallback to canonical dp2-ep2.
+    plan_files = sorted(root.rglob("parallel_plan.json"))
+    if plan_files:
+        for pf in plan_files:
+            pdata = json.loads(pf.read_text(encoding="utf-8"))
+            devs = tuple(tuple(str(d) for d in g) for g in pdata["devices"])
+            p_obj = ParallelPlan(
+                spec=pdata["spec"],
+                tp=int(pdata["tp"]),
+                dp=int(pdata["dp"]),
+                ep=int(pdata["ep"]),
+                devices=devs,
+            )
+            results.append(check_inv1_plan_domain_closure(p_obj))
+            results.append(
+                check_inv2_memory_ple_conservation(
+                    QWEN4_35B_A3B, ASCEND_910C_A3, tp=p_obj.tp, dp=p_obj.dp, ep=p_obj.ep
+                )
+            )
+    else:
+        results.append(check_inv1_plan_domain_closure(plan_mod.plan("dp2-ep2", "0,1")))
+        results.append(
+            check_inv2_memory_ple_conservation(QWEN4_35B_A3B, ASCEND_910C_A3, tp=1, dp=2, ep=2)
+        )
+
+    results.append(check_inv3_default_bit_exact_parity())
+
+    rsi_reports: dict[str, dict] = {}
+    rsi_verdicts: dict[str, dict | None] = {}
+    for p in sorted(root.rglob("report.json")):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if "results" in data and isinstance(data["results"], dict) and "native" in data["results"]:
+            key = f"{p.parent.parent.name}/{p.parent.name}"
+            rsi_reports[key] = data
+            v_path = p.parent / "verdict.json"
+            rsi_verdicts[key] = json.loads(v_path.read_text(encoding="utf-8")) if v_path.is_file() else None
+        elif "gates" in data and "G0" in data["gates"]:
+            results.append(check_inv8_migration_gate_monotonicity(data))
+        elif "gap_ms" in data and "results" in data and isinstance(data["results"], list):
+            results.append(check_inv9_pareto_aclgraph_consistency(data))
+        elif "plans" in data and isinstance(data["plans"], list) and "verdict" in data:
+            results.append(check_bench_report_algebra(data))
+
+    if rsi_reports:
+        for name, rep in rsi_reports.items():
+            results.append(check_inv4_rsi_eight_gate_algebra(rep, verdict=rsi_verdicts.get(name)))
+            results.append(check_inv5_batch_conservation_no_leak(rep))
+        results.append(check_inv6_zero_preemption_tpot_safety(rsi_reports))
+        p_ext = pool.pool_extended(rsi_reports, n_bootstrap=500, seed=20261230)
+        results.append(check_inv7_rule_c_prereg_soundness(p_ext))
+
+    reqs = dp_router.generate_multi_tenant_workload(num_tenants=8, turns_per_tenant=4, seed=20261230)
+    dp_sim = dp_router.simulate_dp_routing(reqs, policy="prefix_sticky", dp_size=2)
+    results.append(check_inv10_dp_routing_conservation(dp_sim))
+    results.append(check_inv11_les_aclgraph_calibration(QWEN4_35B_A3B, ASCEND_910C_A3))
+
+    passed_count = sum(1 for r in results if r.passed)
+    return dict(
+        directory=str(root),
+        passed=passed_count == len(results),
+        passed_count=passed_count,
+        total_checks=len(results),
+        checks=[r.describe() for r in results],
     )
 
 
