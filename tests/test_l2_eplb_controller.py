@@ -54,6 +54,19 @@ class ControllerTest(unittest.TestCase):
             self.assertEqual(records[-1]["event"], "outcome")
             self.assertEqual(records[-1]["actual_net_gain_us"], 200.0)
 
+    def test_negative_history_rejects_same_layout(self):
+        config = EplbConfig(num_layers=1, num_logical_experts=4, ep_size=2, enabled=True, min_windows=1)
+        with tempfile.TemporaryDirectory() as directory:
+            controller = EplbController(config, backend=InMemoryMigrationBackend(), run_dir=directory, workload_key="same")
+            controller.record(0, 0, [10, 9, 8, 7], step=0)
+            controller.record(0, 1, [0, 0, 6, 5], step=0)
+            first = controller.decide()
+            self.assertIsNotNone(first)
+            controller.record_outcome(first, actual_before_us=1000, actual_after_us=1200, effective_steps=1, kept=False)
+            second = controller.decide()
+            self.assertIsNone(second)
+            self.assertEqual(controller.last_decision_reason, "historical_candidate_was_negative")
+
 
 if __name__ == "__main__":
     unittest.main()

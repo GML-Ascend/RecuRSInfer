@@ -32,6 +32,7 @@ from recursinfer.level2.eplb.controller import EplbController  # noqa: E402
 from recursinfer.level2.eplb.evaluator import HardwareProfile  # noqa: E402
 from recursinfer.level2.eplb.migration import CallbackMigrationBackend  # noqa: E402
 from recursinfer.level2.eplb.placement import Placement  # noqa: E402
+from recursinfer.level2.eplb.grouped import AscendGroupedSwiGLUExecutor  # noqa: E402
 
 MODEL = Path(os.environ["RSI_MODEL"])
 OUT = Path(os.environ.get("RSI_EPLB_PHASE2_OUT", str(ROOT / "runs/l2-eplb/phase2_moe_perf.json")))
@@ -68,14 +69,16 @@ def load_layer() -> tuple[torch.Tensor, torch.Tensor]:
     return gate_up, down
 
 
-def make_route(ratio: float, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+def make_route(ratio: float, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     torch.manual_seed(seed)
     hidden = torch.randn((TOKENS, HIDDEN), dtype=torch.bfloat16, device="npu")
     n0 = round(TOKENS * ratio)
     rows = []
     for token in range(TOKENS):
         rows.append(list(range(0, TOPK)) if token < n0 else list(range(128, 128 + TOPK)))
-    return hidden, torch.tensor(rows, dtype=torch.long, device="npu")
+    route = torch.tensor(rows, dtype=torch.long, device="npu")
+    route_weights = torch.full((TOKENS, TOPK), 1.0 / TOPK, dtype=torch.float32, device="npu")
+    return hidden, route, route_weights
 
 
 def owner_map(placement: Placement) -> dict[int, int]:
@@ -90,21 +93,25 @@ class DispatchPlan:
     recv_counts: list[int]
     send_tokens: list[torch.Tensor]
     send_meta: torch.Tensor
+    send_weights: torch.Tensor
     recv_groups: list[tuple[torch.Tensor, int, int]]
     combine_positions: list[torch.Tensor]
     combine_tokens: torch.Tensor
 
     @classmethod
-    def build(cls, route: torch.Tensor, placement: Placement) -> "DispatchPlan":
+    def build(cls, route: torch.Tensor, placement: Placement, route_weights: torch.Tensor | None = None) -> "DispatchPlan":
         route_cpu = route.cpu().tolist()
         owners = owner_map(placement)
         send_token_lists: list[list[int]] = [[] for _ in range(WORLD)]
         send_logical_lists: list[list[int]] = [[] for _ in range(WORLD)]
+        send_weight_lists: list[list[float]] = [[] for _ in range(WORLD)]
+        weights_cpu = route_weights.cpu().tolist() if route_weights is not None else None
         for token in range(RANK, TOKENS, WORLD):
-            for logical in route_cpu[token]:
+            for index, logical in enumerate(route_cpu[token]):
                 target = owners[int(logical)]
                 send_token_lists[target].append(token)
                 send_logical_lists[target].append(int(logical))
+                send_weight_lists[target].append(float(weights_cpu[token][index]) if weights_cpu is not None else 1.0 / TOPK)
         send_counts = [len(items) for items in send_token_lists]
         gathered: list[list[int] | None] | None = [None] * WORLD if RANK == 0 else None
         dist.gather_object(send_counts, gathered, dst=0)
@@ -121,6 +128,11 @@ class DispatchPlan:
         meta = torch.tensor(
             [[token, logical] for target in range(WORLD) for token, logical in zip(send_token_lists[target], send_logical_lists[target])],
             dtype=torch.long,
+            device="npu",
+        )
+        send_weights = torch.tensor(
+            [weight for target in range(WORLD) for weight in send_weight_lists[target]],
+            dtype=torch.float32,
             device="npu",
         )
         recv_groups: list[tuple[torch.Tensor, int, int]] = []
@@ -142,16 +154,22 @@ class DispatchPlan:
         combine_tokens = torch.tensor(
             [token for target in range(WORLD) for token in send_token_lists[target]], dtype=torch.long, device="npu"
         )
-        return cls(send_counts, recv_counts, send_tokens, meta, recv_groups, combine_positions, combine_tokens)
+        return cls(send_counts, recv_counts, send_tokens, meta, send_weights, recv_groups, combine_positions, combine_tokens)
 
 
 class RoutedExpertRunner:
-    def __init__(self, hidden: torch.Tensor, route: torch.Tensor, gate_up: torch.Tensor, down: torch.Tensor, placement: Placement):
+    def __init__(self, hidden: torch.Tensor, route: torch.Tensor, route_weights: torch.Tensor,
+                 gate_up: torch.Tensor, down: torch.Tensor, placement: Placement,
+                 backend: str = "python"):
         self.hidden, self.route, self.gate_up, self.down = hidden, route, gate_up, down
-        self.plan = DispatchPlan.build(route, placement)
+        self.route_weights = route_weights
+        self.backend = backend
+        self.plan = DispatchPlan.build(route, placement, route_weights)
         self.recv_hidden = torch.empty((sum(self.plan.recv_counts), HIDDEN), dtype=hidden.dtype, device="npu")
         self.recv_meta = torch.empty((sum(self.plan.recv_counts), 2), dtype=torch.long, device="npu")
+        self.recv_weights = torch.empty((sum(self.plan.recv_counts),), dtype=torch.float32, device="npu")
         self.recv_out = torch.empty_like(self.recv_hidden, dtype=torch.float32)
+        self.grouped = AscendGroupedSwiGLUExecutor(gate_up, down, INTER) if backend == "grouped" else None
 
     def run(self, mapping: dict[int, int]) -> tuple[torch.Tensor, dict[str, float], dict[int, int]]:
         send_hidden = torch.cat([self.hidden.index_select(0, tokens) for tokens in self.plan.send_tokens], dim=0)
@@ -159,22 +177,27 @@ class RoutedExpertRunner:
         dispatch_start.record()
         dist.all_to_all_single(self.recv_hidden, send_hidden, self.plan.recv_counts, self.plan.send_counts)
         dist.all_to_all_single(self.recv_meta, self.plan.send_meta, self.plan.recv_counts, self.plan.send_counts)
+        dist.all_to_all_single(self.recv_weights, self.plan.send_weights, self.plan.recv_counts, self.plan.send_counts)
         dispatch_end.record(); dispatch_end.synchronize()
         dispatch_ms = float(dispatch_start.elapsed_time(dispatch_end))
 
         self.recv_out.zero_()
         compute_start, compute_end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
         compute_start.record()
-        counts: dict[int, int] = {}
-        for positions, logical, _source in self.plan.recv_groups:
-            slot = mapping.get(logical)
-            if slot is None:
-                raise RuntimeError(f"rank {RANK} received logical expert {logical} without a local slot")
-            x = self.recv_hidden.index_select(0, positions)
-            up = torch.matmul(x, self.gate_up[slot].transpose(0, 1))
-            y = torch.matmul(torch.nn.functional.silu(up[:, :INTER]) * up[:, INTER:], self.down[slot].transpose(0, 1))
-            self.recv_out.index_add_(0, positions, y.float() / TOPK)
-            counts[logical] = int(positions.numel())
+        if self.grouped is not None:
+            grouped_out, counts = self.grouped.run(self.recv_hidden, self.plan.recv_groups, mapping, self.recv_weights)
+            self.recv_out.copy_(grouped_out)
+        else:
+            counts = {}
+            for positions, logical, _source in self.plan.recv_groups:
+                slot = mapping.get(logical)
+                if slot is None:
+                    raise RuntimeError(f"rank {RANK} received logical expert {logical} without a local slot")
+                x = self.recv_hidden.index_select(0, positions)
+                up = torch.matmul(x, self.gate_up[slot].transpose(0, 1))
+                y = torch.matmul(torch.nn.functional.silu(up[:, :INTER]) * up[:, INTER:], self.down[slot].transpose(0, 1))
+                weights = self.recv_weights.index_select(0, positions).reshape(-1, 1)
+                self.recv_out.index_add_(0, positions, y.float() * weights)
         compute_end.record(); compute_end.synchronize()
         compute_ms = float(compute_start.elapsed_time(compute_end))
 
@@ -252,9 +275,10 @@ def main() -> None:
     base = Placement.round_robin(1, 256, WORLD)
     all_results = []
     for index, ratio in enumerate((0.50, 0.55, 0.60, 0.70, 0.80, 0.90)):
-        hidden, route = make_route(ratio, SEED_BASE + index)
+        hidden, route, route_weights = make_route(ratio, SEED_BASE + index)
         base_map = {logical: logical - RANK * 128 for logical in range(RANK * 128, (RANK + 1) * 128)}
-        baseline_runner = lambda: RoutedExpertRunner(hidden, route, gate_up, down, base)
+        backend_name = os.environ.get("RSI_MOE_BACKEND", "python")
+        baseline_runner = lambda: RoutedExpertRunner(hidden, route, route_weights, gate_up, down, base, backend_name)
         baseline_local_metric, baseline_local_counts, baseline_output = measured_average(baseline_runner, base_map)
         baseline_metric, baseline_counts = gather_rank_stats(baseline_local_metric, baseline_local_counts)
         if RANK == 0:
@@ -286,11 +310,16 @@ def main() -> None:
                 # four-sigma measurement bound.  This prevents a small modeled
                 # gain from triggering a real weight migration on a noisy NPU.
                 prediction_margin_us=prediction_margin_us,
+                # Controller search is measured in the same process and is a
+                # real critical-path cost.  Use the last measured conservative
+                # value unless the caller supplies a calibration.
+                decision_cost_us=float(os.environ.get("RSI_EPLB_DECISION_COST_US", "500000")),
                 max_break_even_steps=64,
                 migration_bytes_per_expert=2 * 128 * 2048 * 2, enabled=True)
             table_path = os.environ.get("RSI_EPLB_LATENCY_TABLE")
             latency_table = HardwareLatencyTable.read(table_path) if table_path else None
-            controller = EplbController(config, placement=base, profile=profile, workload_key="phase2-layer",
+            controller = EplbController(config, placement=base, profile=profile,
+                                        workload_key=f"phase3-layer-{TOKENS}-{ratio:.2f}",
                                         latency_table=latency_table, run_dir=OUT.parent)
             route_cpu = route.cpu().tolist()
             source_counts = []
@@ -326,7 +355,10 @@ def main() -> None:
         holder = [latency_pair, decision_reason, decision_meta]
         dist.broadcast_object_list(holder, src=0)
         latency_pair, decision_reason, decision_meta = holder
-        offline_pair = (0, 136)
+        offline_pair_text = os.environ.get("RSI_OFFLINE_PAIR", "0,136")
+        offline_pair = tuple(int(item.strip()) for item in offline_pair_text.split(","))
+        if len(offline_pair) != 2:
+            raise ValueError("RSI_OFFLINE_PAIR must be logical_expert_a,logical_expert_b")
         strategy_pairs = [("default", None), ("phase2_latency", latency_pair), ("offline_reference", offline_pair)]
         sweep_count = int(os.environ.get("RSI_EPLB_SWEEP_COUNT", "0"))
         sweep_only_ratio = os.environ.get("RSI_EPLB_SWEEP_ONLY_RATIO")
@@ -352,7 +384,7 @@ def main() -> None:
                 migration = backend.apply(old, new)
                 migration_ms = migration.elapsed_us / 1000.0
             current_layout = new if pair is not None else base
-            runner = lambda: RoutedExpertRunner(hidden, route, gate_up, down, current_layout)
+            runner = lambda: RoutedExpertRunner(hidden, route, route_weights, gate_up, down, current_layout, backend_name)
             local_metric, local_counts, after_output = measured_average(runner, mapping)
             metric, counts = gather_rank_stats(local_metric, local_counts)
             error = (baseline_output - after_output).abs().max().to(torch.float32)
@@ -363,8 +395,11 @@ def main() -> None:
             if RANK == 0:
                 step_saving_us = (baseline_metric["complete_ms"] - metric["complete_ms"]) * 1000
                 if strategy == "phase2_latency" and controller.last_candidate is not None:
+                    feedback_candidate = controller.last_candidate
+                    if pair is None:
+                        feedback_candidate = controller.optimizer.keep_current(controller.placement, controller.last_snapshot)
                     controller.record_outcome(
-                        controller.last_candidate,
+                        feedback_candidate,
                         actual_before_us=baseline_metric["complete_ms"] * 1000,
                         actual_after_us=metric["complete_ms"] * 1000,
                         actual_migration_us=migration_ms * 1000,
@@ -389,8 +424,11 @@ def main() -> None:
         dist.barrier()
     if RANK == 0:
         OUT.parent.mkdir(parents=True, exist_ok=True)
-        OUT.write_text(json.dumps({"experiment": "phase2_real_dispatch", "tokens": TOKENS, "repeats": REPEATS,
-            "warmups": WARMUPS, "strategies": all_results}, indent=2), encoding="utf-8")
+        OUT.write_text(json.dumps({"experiment": "phase3_real_dispatch", "tokens": TOKENS, "repeats": REPEATS,
+            "warmups": WARMUPS, "seed": SEED_BASE, "backend": backend_name,
+            "decision_cost_us": config.decision_cost_us,
+            "offline_pair": list(offline_pair), "sweep_count": sweep_count,
+            "strategies": all_results}, indent=2), encoding="utf-8")
         print(json.dumps({"output": str(OUT), "records": len(all_results)}))
     dist.barrier(); dist.destroy_process_group()
 
