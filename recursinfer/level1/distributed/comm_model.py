@@ -34,6 +34,12 @@ class CommParams:
     # LES host-to-HBM effective transfer bandwidth (GB/s) and baseline miss rate at 128 slots.
     les_host_bw_gbps: float = 36.0
     les_base_miss_rate: float = 0.045
+    # vllm-ascend#4 single-die LES Breakable FULL_DECODE_ONLY ACLGraph vs eager penalties
+    # (910C silicon: 2.5K Agent 44.25->92.28 [2.09x], Sub-1K 61.56->122.11 [1.98x], c=48 139.05->154.31 [1.11x]).
+    les_eager_penalty: float = 2.28
+    les_overflow_penalty: float = 2.00
+    # Breakable ACLGraph in-graph hot-expert locality & zero-HCCL-sync decode speedup factor.
+    les_aclgraph_decode_factor: float = 0.78
     # ACLGraph FULL_DECODE_ONLY eager mixed-batch overhead multiplier when chunk < min_budget.
     aclgraph_eager_penalty: float = 0.28
     # Empirical throughput scaling constant (calibrated from Qwen4-35B-A3B silicon).
@@ -43,9 +49,52 @@ class CommParams:
         return asdict(self)
 
 
+# Real Ascend 910C silicon calibration anchors for vllm-ascend#4 single-die TP=1 LES
+# (slots=128) with FULL_DECODE_ONLY Breakable ACLGraph (sparse_pipeline=False, lookahead=0,
+# mode=0, num_tokens*top_k <= 128 => bs=[1,2,4,8,12,16], 0.22 GiB HBM, 191/192 correct, 0 preempt).
+LES_ACLGRAPH_SILICON_ANCHORS: dict[str, dict] = {
+    "agent_2_5k": dict(
+        label="2.5K Agent (in-graph bs<=16)",
+        avg_prompt_tokens=2500,
+        avg_output_tokens=128,
+        batch_seqs_per_die=8,
+        les_slots=128,
+        eager_tok_s_1die=44.25,
+        aclgraph_tok_s_1die=92.28,
+        aclgraph_tok_s_2die_eq=184.56,
+        measured_speedup=round(92.28 / 44.25, 4),
+        expected_regime="full_decode_aclgraph",
+    ),
+    "sub_1k": dict(
+        label="Sub-1K (in-graph bs<=16, beats non-LES TP=2 242.56)",
+        avg_prompt_tokens=800,
+        avg_output_tokens=128,
+        batch_seqs_per_die=12,
+        les_slots=128,
+        eager_tok_s_1die=61.56,
+        aclgraph_tok_s_1die=122.11,
+        aclgraph_tok_s_2die_eq=244.22,
+        non_les_tp2_2die_tok_s=242.56,
+        measured_speedup=round(122.11 / 61.56, 4),
+        expected_regime="full_decode_aclgraph",
+    ),
+    "high_c48": dict(
+        label="c=48 high concurrency (overflow bs=48 > slots/top_k=16)",
+        avg_prompt_tokens=800,
+        avg_output_tokens=128,
+        batch_seqs_per_die=48,
+        les_slots=128,
+        eager_tok_s_1die=139.05,
+        aclgraph_tok_s_1die=154.31,
+        aclgraph_tok_s_2die_eq=308.62,
+        measured_speedup=round(154.31 / 139.05, 4),
+        expected_regime="capture_overflow",
+    ),
+}
+
+
 # Ascend 910C/A3 + Qwen4-35B-A3B empirical preset fitted against real silicon
-# sweeps (bench-v2 @ 8192 and sweep-q4-05 @ 4096): achieves Spearman=1.000 and
-# 3.13% / 5.09% MAPE across tp2, dp2-ep2, and tp2-ep.
+# sweeps (bench-v2 @ 8192 and sweep-q4-05 @ 4096) + LES Breakable ACLGraph anchors.
 ASCEND_910C_QWEN4_CALIBRATED = CommParams(
     hccl_bw_efficiency=0.50,
     hbm_bw_efficiency=0.62,
@@ -55,6 +104,9 @@ ASCEND_910C_QWEN4_CALIBRATED = CommParams(
     tp_ep_interference=2.35,
     les_host_bw_gbps=36.0,
     les_base_miss_rate=0.045,
+    les_eager_penalty=2.28,
+    les_overflow_penalty=2.00,
+    les_aclgraph_decode_factor=0.78,
     aclgraph_eager_penalty=0.28,
     throughput_scale=0.189133,
 )
@@ -235,12 +287,19 @@ class StepCost:
     predicted_tpot_ms: float
     predicted_ttft_ms: float
     bottleneck: str  # "memory_bw" | "compute" | "communication"
+    les_aclgraph_regime: str = "not_applicable"  # "not_applicable" | "full_decode_aclgraph" | "capture_overflow" | "eager_fallback"
 
     def describe(self) -> dict:
         return asdict(self)
 
 
-def _active_params_per_rank_bytes(model: ModelSpec, tp: int, ep: int, active_tokens: float) -> float:
+def _active_params_per_rank_bytes(
+    model: ModelSpec,
+    tp: int,
+    ep: int,
+    active_tokens: float,
+    les_slots: int = 0,
+) -> float:
     """Bytes of weights streamed per forward step on one rank for ``active_tokens`` tokens."""
     # Dense weights are read every step, sharded by TP.
     dense_bytes = (model.dense_params_b * 1e9 * model.dtype_bytes) / max(1, tp)
@@ -248,6 +307,10 @@ def _active_params_per_rank_bytes(model: ModelSpec, tp: int, ep: int, active_tok
     e_total = max(1, model.num_routed_experts)
     k = min(e_total, max(1, model.top_k_experts))
     hit_frac = 1.0 - math.pow(1.0 - k / e_total, max(1.0, active_tokens))
+    # Under single-die LES, only resident cached slots stream from HBM; misses are charged via les_offload_ms.
+    if les_slots > 0 and model.supports_les:
+        resident_frac = min(1.0, les_slots / float(e_total))
+        hit_frac = min(hit_frac, resident_frac)
     expert_divisor = ep if ep > 0 else tp
     expert_bytes = (model.expert_params_b * 1e9 * model.dtype_bytes * hit_frac) / max(1, expert_divisor)
     return dense_bytes + expert_bytes
@@ -269,6 +332,10 @@ def predict_plan_performance(
     chunk_budget: int = 4096,
     les_slots: int = 0,
     aclgraph_full_decode: bool = True,
+    les_aclgraph: bool = True,
+    les_sparse_pipeline: bool = False,
+    les_lookahead: int = 0,
+    les_compile_mode: int = 0,
     params: CommParams = CommParams(),
 ) -> StepCost:
     """Predict prefill/decode step time, throughput (tok/s), TTFT, and TPOT via Roofline + HCCL."""
@@ -280,7 +347,7 @@ def predict_plan_performance(
     eff_flops_per_ms = hardware.bf16_tflops * params.compute_efficiency * 1e9  # FLOPs/ms
 
     # --- Decode step (1 token per active sequence per DP rank) ---
-    dec_weight_bytes = _active_params_per_rank_bytes(model, tp, ep, seqs_per_dp)
+    dec_weight_bytes = _active_params_per_rank_bytes(model, tp, ep, seqs_per_dp, les_slots=les_slots)
     # KV cache read per decode step across all active sequences.
     kv_per_tok_bytes = (
         2 * model.num_layers * max(1, model.num_kv_heads // min(tp, model.num_kv_heads))
@@ -310,12 +377,43 @@ def predict_plan_performance(
         eager_frac = 0.0
         eager_mult = 1.0
 
+    # vllm-ascend#4 single-die LES Breakable FULL_DECODE_ONLY ACLGraph regime model:
+    # Requires sparse_pipeline=False, lookahead=0, mode=0 and seqs_per_dp*top_k <= les_slots.
+    les_regime = "not_applicable"
+    les_decode_mult = 1.0
+    if les_slots > 0 and model.supports_les:
+        max_capture_bs = model.les_aclgraph_max_batch(les_slots)
+        les_constraints_ok = bool(
+            les_aclgraph
+            and not les_sparse_pipeline
+            and int(les_lookahead) == 0
+            and int(les_compile_mode) == 0
+            and max_capture_bs >= 1
+        )
+        if les_constraints_ok and seqs_per_dp <= max_capture_bs:
+            les_regime = "full_decode_aclgraph"
+            les_decode_mult = params.les_aclgraph_decode_factor
+        elif les_constraints_ok and seqs_per_dp > max_capture_bs:
+            les_regime = "capture_overflow"
+            # Above bs = slots/top_k, graph capture overflows to hybrid eager execution.
+            overflow_ratio = min(1.0, (seqs_per_dp - max_capture_bs) / max(1.0, 2.0 * max_capture_bs))
+            les_decode_mult = params.les_aclgraph_decode_factor * (
+                1.0 + (params.les_overflow_penalty - 1.0) * overflow_ratio
+            )
+            eager_frac = max(eager_frac, round(0.55 * overflow_ratio, 4))
+        else:
+            les_regime = "eager_fallback"
+            les_decode_mult = params.les_aclgraph_decode_factor * params.les_eager_penalty
+            eager_frac = max(eager_frac, 0.85)
+
     # Extra fixed runtime/host scheduling floor per decode step (~8 ms on vLLM-Ascend).
-    decode_step_ms = (dec_roof_ms + 0.85 * dec_comm_ms + 8.0) * eager_mult
+    decode_step_ms = (dec_roof_ms + 0.85 * dec_comm_ms + 8.0) * eager_mult * les_decode_mult
 
     # --- Prefill step (chunked at min(chunk_budget, total prompt tokens on DP rank)) ---
     prefill_toks_per_step = min(float(chunk_budget), seqs_per_dp * avg_prompt_tokens)
-    pf_weight_bytes = _active_params_per_rank_bytes(model, tp, ep, prefill_toks_per_step)
+    pf_weight_bytes = _active_params_per_rank_bytes(
+        model, tp, ep, prefill_toks_per_step, les_slots=les_slots
+    )
     pf_mem_ms = pf_weight_bytes / eff_hbm_bytes_per_ms
     pf_comp_ms = (prefill_toks_per_step * active_flops_per_tok / max(1, tp)) / eff_flops_per_ms
     pf_comm = estimate_step_comm(
@@ -334,9 +432,11 @@ def predict_plan_performance(
     raw_tok_s = (total_output_tokens / (wave_ms / 1000.0)) if wave_ms > 0 else 0.0
     predicted_tok_s = raw_tok_s * params.throughput_scale
 
-    # Approximate wave P95 TTFT (last chunk finishes prefill) and decode TPOT.
-    predicted_ttft_ms = prefill_steps * prefill_step_ms / max(1.0, params.throughput_scale)
-    predicted_tpot_ms = decode_step_ms / max(1.0, params.throughput_scale)
+    # Physically consistent latency scaling (equals 1.0 when throughput_scale == 1.0;
+    # expands smoothly by 1/sqrt(scale) under empirical silicon scale < 1.0).
+    lat_scale = (1.0 / math.sqrt(max(0.05, params.throughput_scale))) if params.throughput_scale < 1.0 else (1.0 / params.throughput_scale)
+    predicted_ttft_ms = prefill_steps * prefill_step_ms * lat_scale
+    predicted_tpot_ms = decode_step_ms * lat_scale
 
     if dec_comm_ms > dec_roof_ms:
         bottleneck = "communication"
@@ -361,6 +461,7 @@ def predict_plan_performance(
         predicted_tpot_ms=round(predicted_tpot_ms, 3),
         predicted_ttft_ms=round(predicted_ttft_ms, 3),
         bottleneck=bottleneck,
+        les_aclgraph_regime=les_regime,
     )
 
 
@@ -451,6 +552,102 @@ def calibrate_comm_params(
         mape=round(sum(abs_pct_errors) / len(abs_pct_errors), 4),
         max_abs_rel_error=round(max(abs_pct_errors), 4),
         spearman_rank=_spearman(cal_preds, measured),
+        rows=rows,
+    )
+
+
+def calibrate_les_aclgraph(
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    params: CommParams = ASCEND_910C_QWEN4_CALIBRATED,
+) -> dict:
+    """Validate single/dual-die LES Breakable FULL_DECODE_ONLY ACLGraph against 910C anchors."""
+    from .topology import ascend_a3_topology
+
+    topo1 = ascend_a3_topology(num_dies=1, devices="0")
+    topo2 = ascend_a3_topology(num_dies=2, devices="0,1")
+    rows = []
+    rel_errors = []
+    for key, anchor in LES_ACLGRAPH_SILICON_ANCHORS.items():
+        bs = anchor["batch_seqs_per_die"]
+        slots = anchor["les_slots"]
+        eager_pred = predict_plan_performance(
+            model, hardware, topo1, (("0",),),
+            plan_spec="tp1-les", tp=1, dp=1, ep=0,
+            batch_seqs=bs,
+            avg_prompt_tokens=anchor["avg_prompt_tokens"],
+            avg_output_tokens=anchor["avg_output_tokens"],
+            chunk_budget=8192,
+            les_slots=slots,
+            les_aclgraph=False,
+            params=params,
+        )
+        ag_pred = predict_plan_performance(
+            model, hardware, topo1, (("0",),),
+            plan_spec="tp1-les", tp=1, dp=1, ep=0,
+            batch_seqs=bs,
+            avg_prompt_tokens=anchor["avg_prompt_tokens"],
+            avg_output_tokens=anchor["avg_output_tokens"],
+            chunk_budget=8192,
+            les_slots=slots,
+            les_aclgraph=True,
+            params=params,
+        )
+        pred_speedup = ag_pred.predicted_tok_s / max(1e-9, eager_pred.predicted_tok_s)
+        meas_speedup = float(anchor["measured_speedup"])
+        err = (pred_speedup - meas_speedup) / meas_speedup
+        rel_errors.append(abs(err))
+        rows.append(
+            dict(
+                anchor=key,
+                label=anchor["label"],
+                batch_seqs_per_die=bs,
+                regime=ag_pred.les_aclgraph_regime,
+                expected_regime=anchor["expected_regime"],
+                regime_match=(ag_pred.les_aclgraph_regime == anchor["expected_regime"]),
+                measured_eager_1die=anchor["eager_tok_s_1die"],
+                measured_aclgraph_1die=anchor["aclgraph_tok_s_1die"],
+                measured_2die_eq=anchor["aclgraph_tok_s_2die_eq"],
+                measured_speedup=round(meas_speedup, 4),
+                predicted_speedup=round(pred_speedup, 4),
+                speedup_rel_error=round(err, 4),
+            )
+        )
+
+    # Verify Sub-1K dual-die dp2-tp1-les (ACLGraph) surpasses non-LES tp2 (matching 244.22 > 242.56).
+    sub1k = LES_ACLGRAPH_SILICON_ANCHORS["sub_1k"]
+    dp2_les_sub1k = predict_plan_performance(
+        model, hardware, topo2, (("0",), ("1",)),
+        plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+        batch_seqs=sub1k["batch_seqs_per_die"] * 2,
+        avg_prompt_tokens=sub1k["avg_prompt_tokens"],
+        avg_output_tokens=sub1k["avg_output_tokens"],
+        chunk_budget=8192,
+        les_slots=sub1k["les_slots"],
+        les_aclgraph=True,
+        params=params,
+    )
+    tp2_sub1k = predict_plan_performance(
+        model, hardware, topo2, (("0", "1"),),
+        plan_spec="tp2", tp=2, dp=1, ep=0,
+        batch_seqs=sub1k["batch_seqs_per_die"] * 2,
+        avg_prompt_tokens=sub1k["avg_prompt_tokens"],
+        avg_output_tokens=sub1k["avg_output_tokens"],
+        chunk_budget=8192,
+        les_slots=0,
+        params=params,
+    )
+    return dict(
+        model=model.name,
+        hardware=hardware.name,
+        max_capture_bs=model.les_aclgraph_max_batch(128),
+        capture_sizes=list(model.les_aclgraph_capture_sizes(128)),
+        graph_memory_gb=model.les_aclgraph_capture_gb,
+        speedup_mape=round(sum(rel_errors) / len(rel_errors), 4),
+        all_regimes_match=all(r["regime_match"] for r in rows),
+        sub1k_dp2_les_beats_tp2=(dp2_les_sub1k.predicted_tok_s > tp2_sub1k.predicted_tok_s),
+        sub1k_dp2_les_pred_tok_s=dp2_les_sub1k.predicted_tok_s,
+        sub1k_tp2_pred_tok_s=tp2_sub1k.predicted_tok_s,
         rows=rows,
     )
 

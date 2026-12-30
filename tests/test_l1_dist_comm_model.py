@@ -2,10 +2,12 @@ from unittest import TestCase
 
 from recursinfer.level1.distributed.comm_model import (
     ASCEND_910C_QWEN4_CALIBRATED,
+    LES_ACLGRAPH_SILICON_ANCHORS,
     CommParams,
     all_reduce_ms,
     all_to_all_ms,
     calibrate_comm_params,
+    calibrate_les_aclgraph,
     estimate_step_comm,
     les_offload_ms,
     predict_plan_performance,
@@ -124,3 +126,42 @@ class CommModelTests(TestCase):
             )
             rel_err = abs(pred.predicted_tok_s - obs["measured_tok_s"]) / obs["measured_tok_s"]
             self.assertLess(rel_err, 0.06, msg=f"{obs['plan']}: {pred.predicted_tok_s} vs {obs['measured_tok_s']}")
+            # Calibrated TTFT/TPOT scale consistently with throughput_scale < 1.0 (not clamped to 1.0).
+            self.assertGreater(pred.predicted_ttft_ms, 1000.0)
+            self.assertGreater(pred.predicted_tpot_ms, 45.0)
+
+    def test_les_breakable_aclgraph_regimes_and_910c_calibration(self):
+        self.assertEqual(set(LES_ACLGRAPH_SILICON_ANCHORS), {"agent_2_5k", "sub_1k", "high_c48"})
+        cal = calibrate_les_aclgraph(QWEN4_35B_A3B, ASCEND_910C_A3, ASCEND_910C_QWEN4_CALIBRATED)
+        self.assertTrue(cal["all_regimes_match"])
+        self.assertTrue(cal["sub1k_dp2_les_beats_tp2"])
+        self.assertLess(cal["speedup_mape"], 0.05)
+        self.assertEqual(cal["max_capture_bs"], 16)
+        self.assertEqual(cal["capture_sizes"], [1, 2, 4, 8, 12, 16])
+        self.assertAlmostEqual(cal["graph_memory_gb"], 0.22, places=3)
+
+        # Violating sparse_pipeline=False / lookahead=0 / mode=0 falls back to eager (~2x slower).
+        topo1 = ascend_a3_topology(num_dies=1, devices="0")
+        in_graph = predict_plan_performance(
+            QWEN4_35B_A3B, ASCEND_910C_A3, topo1, (("0",),),
+            plan_spec="tp1-les", tp=1, dp=1, ep=0, batch_seqs=12,
+            avg_prompt_tokens=800, avg_output_tokens=128, chunk_budget=8192,
+            les_slots=128, les_aclgraph=True, params=ASCEND_910C_QWEN4_CALIBRATED,
+        )
+        bad_sparse = predict_plan_performance(
+            QWEN4_35B_A3B, ASCEND_910C_A3, topo1, (("0",),),
+            plan_spec="tp1-les", tp=1, dp=1, ep=0, batch_seqs=12,
+            avg_prompt_tokens=800, avg_output_tokens=128, chunk_budget=8192,
+            les_slots=128, les_aclgraph=True, les_sparse_pipeline=True,
+            params=ASCEND_910C_QWEN4_CALIBRATED,
+        )
+        overflow = predict_plan_performance(
+            QWEN4_35B_A3B, ASCEND_910C_A3, topo1, (("0",),),
+            plan_spec="tp1-les", tp=1, dp=1, ep=0, batch_seqs=48,
+            avg_prompt_tokens=800, avg_output_tokens=128, chunk_budget=8192,
+            les_slots=128, les_aclgraph=True, params=ASCEND_910C_QWEN4_CALIBRATED,
+        )
+        self.assertEqual(in_graph.les_aclgraph_regime, "full_decode_aclgraph")
+        self.assertEqual(bad_sparse.les_aclgraph_regime, "eager_fallback")
+        self.assertEqual(overflow.les_aclgraph_regime, "capture_overflow")
+        self.assertGreater(in_graph.predicted_tok_s, bad_sparse.predicted_tok_s * 1.8)
