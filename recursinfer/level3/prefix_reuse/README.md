@@ -150,3 +150,12 @@ Live multi-round `KVExperienceBank` RBF-UCB optimization over `dp_route_slack` o
 | Shuffled 15-Tenant Big-Batch (`180 req, c=96`) | **Adopted Sticky `L2-KV` (`slack=1.0`)** | **`223.43` (`+13.4%`)** | **`5.818` (`+36.1%`)** | **`6,690.3` (`-22.8%`)** | **`265.6` (`-14.2%`)** | **`54.42%`** | **`0`** | **`1.2424`** | **Pass** |
 
 **Superlinear `KV Prefix Reuse x ACLGraph` Synergy**: Under `FULL_DECODE_ONLY` ACLGraph (`bs <= 16` capture cap on `slots=128`), Sticky `PrefixDPIndex (slack=1.0)` lifts prefix hits (`87.59% -> 95.55%`) and keeps both Dies balanced (`[112, 104]`), eliminating eager mixed-batch graph breaks and unlocking a **`3.34x` throughput / `5.0x` TPOT** jump over Round-Robin (and **`4.27x`** over Eager `DP=2 x TP=1 LES` `80.86 tok/s`).
+
+
+### 3-Layer Full-Stack E2E Validation (`PR #6 L1/L2-KV` x `PR #7 L2-SCHED` x `PR #11 L1-DIST`, 2026-12-30)
+
+Verified live on Ascend 910C (`Qwen4-35B-A3B` BF16, NPU 3 Dies 6,7, clean cold-start boots, 3-way merged repo `402/402` unit tests + `scope.py` 236 files):
+- **Layer 1 (`L1-DIST` PR #11)**: `dp2-tp1-les` startup `FeasibilityProof = True`, **`10/10` formal invariants PASS**.
+- **Layer 2 (`L2-KV` PR #6 x `L2-SCHED` PR #7)**: both `TP=1 LES (slots=128) + Breakable FULL_DECODE_ONLY ACLGraph` replicas running `ReplayScheduler` (`RSI_KV_BRIDGE=1, RSI_KV_FULL_GUARD=1, RSI_KV_AIMD=1, rank="lpm", tail_guard=256, slots=2, budget=8192`) — **`10/10` formal invariants PASS on BOTH replicas** (`rep0` 399 steps / `rep1` 462 steps, `0` preemptions, `0.0` KV leak, `2,938` prefix groups detected, `36,895` prefix blocks saved est).
+- **Cold-Start Shuffled 9-Session Agent (`216 req, c=32`)**: `native_rr` `150.13 tok/s` (`TPOT P50 154.9 ms`, `goodput 4.670`) -> **Full-Stack `170.96 tok/s` (`+13.9%`)**, **`goodput 5.244` (`+12.3%`)**, **`TPOT P50 114.3 ms` (`-26.2%`)**, `215/216` correct, `0` preemptions, **paired `S = 1.1308` (`PASS`)**.
+- **Diagnostic Note (Low-Pressure `c=48` Big-Batch, `max_util = 25.6%`)**: `190.60 -> 181.58 tok/s` (`S = 0.8502`, `0` preemptions) due to `slots=2` hold + `~3.7 ms/step` bridge trie overhead under zero KV pressure; motivates adding a low-utilization fast-path bypass (`util < 0.40`) and wiring PR #6 `LESMissReader` into PR #7 `KVBridge.read_expert_miss_rate()`.
