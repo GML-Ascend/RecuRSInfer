@@ -938,27 +938,34 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 | ③ 自包含 `dp > 1` 前缀亲和与负载有界路由引擎 | `dp_router.py` | 纯 stdlib 128-token `blake2b` 滚动哈希前缀树 + Dual-EMA 热度（`ema_short=0.9786`, `ema_long=0.999965`）；多 Rank 温主副本防溢出覆盖；可插拔策略（`round_robin`, `least_loaded`, `prefix_sticky`, `power_of_two_prefix`）与离散事件多 Rank 仿真器（Jain 公平度、不均衡比、前缀命中率与 TTFT 收益） |
 | ④ 多模型自动迁移与升级版 G0–G4 验证 | `model_registry.py`, `accuracy.py`, `migrate.py` | 可插拔 G0 适配器注册表（自动识别 `Qwen4-35B-A3B`、`GLM-5.3-Flash` 与通用 HF 权重）；G3 引擎内首 token top-k logprobs / KL / 对称 JS 散度跨计划对齐通道；G4 Newcombe-Wilson 配对差值 CI、TOST 非劣性检验与分层子任务审计 |
 | ⑤ 预注册统计决策引擎与多臂/脆弱性审计 | `stats.py`, `prereg.py`, `pool.py`, `rsi_bench.py` | 纯 stdlib 确定性 Bootstrap 百分位/BCa CI、Leave-One-Out 敏感度、精确 Wilcoxon 符号秩、Holm-Bonferroni 校正、功效与最小样本量曲线、Mann-Kendall 漂移检验；Rule A/B/C 组合穷举功效（精确复现 `drain11` 1331 元组 78.81% 功效与 5.41% 否决率）、门余量与脆弱性剖析、多臂（`train`/`cold`/`frozen`）偏差检验、`rsi_bench` 预检与报告代数守恒校验 |
-| ⑥ 10 条形式化不变量审计器 + 黄金回归数据集 | `audit.py`, `data/golden_l1_dist.json` | 覆盖计划拓扑闭合（INV-1）、显存/PLE 守恒（INV-2）、默认配置逐位一致（INV-3）、8 门代数（INV-4）、批聚合与零泄漏（INV-5）、零抢占与 TPOT 安全（INV-6）、Rule C 代数（INV-7）、G0–G4 单调性（INV-8）、Pareto 非支配与直方图守恒（INV-9）、DP 路由守恒（INV-10）；内置基于 18 轮历史 + 2026-12-30 新鲜真机报告蒸馏的黄金回归基线 |
-| ⑦ 统一 CLI 与多卡 PD 分离分析建模 | `cli.py`, `pd_model.py` | 统一命令行入口（`plan` / `dp-sim` / `audit-golden` / `audit-dir` / `prereg`）；多卡 Prefill–Decode 分离解析建模（KV 跨卡传输成本、阶段最优配比搜索与共置对照） |
+| ⑥ 11 条形式化不变量审计器 + 黄金回归数据集 | `audit.py`, `data/golden_l1_dist.json` | 覆盖计划拓扑闭合（INV-1）、显存/PLE 守恒（INV-2）、默认配置逐位一致（INV-3）、8 门代数（INV-4）、批聚合与零泄漏（INV-5）、零抢占与 TPOT 安全（INV-6）、Rule C 代数（INV-7）、G0–G4 单调性（INV-8）、Pareto 非支配与直方图守恒（INV-9）、DP 路由守恒（INV-10）、LES Breakable ACLGraph 容量与 910C 校准（INV-11），及 `bench` 报告代数守恒（INV-9B）；内置 18 轮历史 + 2026-12-30 真机与 910C LES 校准黄金回归基线 |
+| ⑦ 统一 CLI 与多卡 PD 分离分析建模 | `cli.py`, `pd_model.py` | 统一命令行入口（`plan` / `dp-sim` / `pd-solve` / `les-cal` / `prereg` / `audit-golden` / `audit-dir`）；多卡 Prefill–Decode 分离解析建模（支持 `dp2-ep2` / 单 Die `tp1-les` ACLGraph / `auto` 解码池配比与跨卡 KV 传输建模） |
 
 ### 11.1 常用 v2 命令行示例
 
 ```bash
-# 全量单测与模块边界审计（含 10 条形式化不变量 + AST 零跨模块依赖检查）
+# 全量单测与模块边界审计（含 11 条形式化不变量 + AST 零跨模块依赖检查）
 python -m unittest discover -s tests -q
 python tools/scope.py --check
 
-# 统一 CLI：并行方案规划、DP 前缀路由仿真、黄金回归审计与真机目录审计
+# 统一 CLI：并行方案规划（1/2/4/8 Die）、DP 前缀路由仿真、PD 分离优化、LES ACLGraph 校准、预注册功效与审计
 python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 2
+python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 8
 python -m recursinfer.level1.distributed.cli dp-sim --dp 2 --policy prefix_sticky
+python -m recursinfer.level1.distributed.cli pd-solve --dies 8 --decode-mode auto
+python -m recursinfer.level1.distributed.cli les-cal
+python -m recursinfer.level1.distributed.cli prereg --dataset drain11
 python -m recursinfer.level1.distributed.cli audit-golden
 python -m recursinfer.level1.distributed.cli audit-dir --dir runs/l1-dist-v2 --out runs/l1-dist-v2/silicon_audit.json
 
 # 升级版 chunk_sweep（含 8192 Pareto 预设与 ACLGraph 区间分类）
 python -m recursinfer.level1.distributed.chunk_sweep --model <model> --out runs/chunk-v2 --plan dp2-ep2 --preset pareto
 
-# 升级版多模型 migrate（含 G3 引擎内跨计划 logprobs/KL 对齐 + G4 TOST 非劣性）
-python -m recursinfer.level1.distributed.migrate --model <hf_model_dir> --work runs/mig-v2 --plan tp2 --parity-plan dp2-ep2 --g3-prompts 8
+# 升级版多模型 migrate（含 G3 引擎内跨计划 logprobs/KL 对齐、分层抽样 --stratified 与 G4 TOST 非劣性）
+python -m recursinfer.level1.distributed.migrate --model <hf_model_dir> --work runs/mig-v2 --plan tp2 --parity-plan dp2-ep2 --g3-prompts 8 --g3-mode cross_plan --stratified
+
+# 升级版 rsi_bench 预检（在占用 NPU 卡时前校验路径、plan、端口及 test_batches 4 的倍数约束）
+python -m recursinfer.level1.distributed.rsi_bench --model <model> --out runs/rsi-v2 --episode 28 --rounds 12 --test-batches 8 --preflight
 
 # 升级版 pool（含 Bootstrap BCa、LOO、Rule C 与门脆弱性审计）
 python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --json runs/pool-ext.json
@@ -1009,4 +1016,19 @@ python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --
 - **8/8 项 KPI 闸门全过**（`tok_gain`, `goodput`, `mean_ms`, `ttft_ms`, `worst_tpot_ms`, `correct`, `no_preemption`, `adoption`），最差 TPOT 下降 `−61.5%`，RSI 自动锁定 `Policy(seqs=16, budget=8192)` 与 `chunk_sweep` v2 拐点结论完全吻合。
 
 5. **真机目录形式化不变量审计（`cli.py audit-dir --dir /workspace/runs/l1-dist-v2`，RC=0）**：
-   - **`10 / 10` 项形式化不变量（`INV-1`–`INV-10`）在新鲜真机产物上全部 PASS**，相关证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2` 节点）并纳入 `tests/test_l1_dist_audit.py` 离线回归。
+   - 远端真机目录 `10 / 10` PASS，升级后本地实测产物目录全量审计（含 `INV-9B` `bench` 报告代数守恒与 `INV-11` LES Breakable ACLGraph 校准）**12 / 12 PASS**；相关证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2` 与 `les_aclgraph_910c` 节点）并纳入 `tests/test_l1_dist_audit.py` 离线回归。
+
+### 11.3 `vllm-ascend#4` 单 Die `TP=1 LES` + `FULL_DECODE_ONLY` Breakable ACLGraph 校准与多卡建模
+
+同步吸纳 910C 上 `vllm-ascend#4` 单 Die `TP=1 LES (slots=128)` 解除 `--enforce-eager` 的真机突破，将 `tp1-les` 与 `dp2/4/8-tp1-les` 的 **Breakable `FULL_DECODE_ONLY` ACLGraph** 正式纳入 `hardware.py`、`plan.py`、`comm_model.py`、`planner.py`、`pd_model.py` 与 `INV-11` 形式化审计：
+
+- **关键约束建模**：`sparse_pipeline=False`、`lookahead=0`、`mode=0`，且满足 **`num_tokens * top_k <= num_device_experts`**（128 槽位 / top-8 → 最大捕获并发 `bs = 16`，捕获 `bs = [1, 2, 4, 8, 12, 16]` 共 6 个 FULL Decode 图，仅占 **`0.22 GiB`** HBM，191/192 正确、0 抢占）。
+- **三档 910C 实测锚点与成本模型校准**（`cli.py les-cal`，加速比 MAPE **`3.96%`**，区间分类 `3/3` 精确命中）：
+
+| 场景锚点 | 每 Die 并发 | 区间分类 | Eager 1-Die tok/s | ACLGraph 1-Die tok/s | 双 Die 等效 tok/s | 实测加速比 | 模型预测加速比 |
+|---|---:|---|---:|---:|---:|---:|---:|
+| `2.5K Agent` | 8 (`≤ 16`) | `full_decode_aclgraph` | 44.25 | **92.28** | **184.56** | **2.09×** | 1.93× |
+| `Sub-1K` | 12 (`≤ 16`) | `full_decode_aclgraph` | 61.56 | **122.11** | **244.22**（超非 LES `TP=2` 的 242.56） | **1.98×** | 2.04× |
+| `c=48` 高并发 | 48 (`> 16`) | `capture_overflow` | 139.05 | **154.31** | **308.62** | **1.11×** | 1.12× |
+
+- **多卡集群规划与延迟一致性修复**：同步修正 `hardware.py` 多卡主机内存按卡线性扩展（8-Die / 4 卡 `Qwen4-35B-A3B` 从 `0/6` 修复为 **`6/6` 全部可行**）、`comm_model.py` 校准态 TTFT/TPOT 与吞吐量纲一致性、`migrate.py` 通用适配器 `RSI_QWEN4` 环境隔离与分层抽样、`rsi_bench.py` `--preflight` 预检及 `cli.py` 全命令闭环。

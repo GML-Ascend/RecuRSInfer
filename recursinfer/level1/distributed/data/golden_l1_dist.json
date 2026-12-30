@@ -3052,5 +3052,130 @@
         }
       ]
     }
+  },
+  "les_aclgraph_910c": {
+    "source": "vllm-ascend#4 Ascend 910C TP=1 LES (slots=128) Breakable FULL_DECODE_ONLY ACLGraph",
+    "constraints": {
+      "sparse_pipeline": false,
+      "lookahead": 0,
+      "mode": 0,
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "les_slots": 128,
+      "top_k": 8,
+      "max_capture_bs": 16,
+      "capture_sizes": [
+        1,
+        2,
+        4,
+        8,
+        12,
+        16
+      ],
+      "graph_memory_gb": 0.22,
+      "correct": "191/192",
+      "preemptions": 0
+    },
+    "anchors": {
+      "agent_2_5k": {
+        "label": "2.5K Agent (in-graph bs<=16)",
+        "avg_prompt_tokens": 2500,
+        "avg_output_tokens": 128,
+        "batch_seqs_per_die": 8,
+        "les_slots": 128,
+        "eager_tok_s_1die": 44.25,
+        "aclgraph_tok_s_1die": 92.28,
+        "aclgraph_tok_s_2die_eq": 184.56,
+        "measured_speedup": 2.0854,
+        "expected_regime": "full_decode_aclgraph"
+      },
+      "sub_1k": {
+        "label": "Sub-1K (in-graph bs<=16, beats non-LES TP=2 242.56)",
+        "avg_prompt_tokens": 800,
+        "avg_output_tokens": 128,
+        "batch_seqs_per_die": 12,
+        "les_slots": 128,
+        "eager_tok_s_1die": 61.56,
+        "aclgraph_tok_s_1die": 122.11,
+        "aclgraph_tok_s_2die_eq": 244.22,
+        "non_les_tp2_2die_tok_s": 242.56,
+        "measured_speedup": 1.9836,
+        "expected_regime": "full_decode_aclgraph"
+      },
+      "high_c48": {
+        "label": "c=48 high concurrency (overflow bs=48 > slots/top_k=16)",
+        "avg_prompt_tokens": 800,
+        "avg_output_tokens": 128,
+        "batch_seqs_per_die": 48,
+        "les_slots": 128,
+        "eager_tok_s_1die": 139.05,
+        "aclgraph_tok_s_1die": 154.31,
+        "aclgraph_tok_s_2die_eq": 308.62,
+        "measured_speedup": 1.1097,
+        "expected_regime": "capture_overflow"
+      }
+    },
+    "calibration": {
+      "model": "Qwen4-35B-A3B",
+      "hardware": "ascend-910c-a3",
+      "max_capture_bs": 16,
+      "capture_sizes": [
+        1,
+        2,
+        4,
+        8,
+        12,
+        16
+      ],
+      "graph_memory_gb": 0.22,
+      "speedup_mape": 0.0396,
+      "all_regimes_match": true,
+      "sub1k_dp2_les_beats_tp2": true,
+      "sub1k_dp2_les_pred_tok_s": 123.011,
+      "sub1k_tp2_pred_tok_s": 117.062,
+      "rows": [
+        {
+          "anchor": "agent_2_5k",
+          "label": "2.5K Agent (in-graph bs<=16)",
+          "batch_seqs_per_die": 8,
+          "regime": "full_decode_aclgraph",
+          "expected_regime": "full_decode_aclgraph",
+          "regime_match": true,
+          "measured_eager_1die": 44.25,
+          "measured_aclgraph_1die": 92.28,
+          "measured_2die_eq": 184.56,
+          "measured_speedup": 2.0854,
+          "predicted_speedup": 1.9264,
+          "speedup_rel_error": -0.0762
+        },
+        {
+          "anchor": "sub_1k",
+          "label": "Sub-1K (in-graph bs<=16, beats non-LES TP=2 242.56)",
+          "batch_seqs_per_die": 12,
+          "regime": "full_decode_aclgraph",
+          "expected_regime": "full_decode_aclgraph",
+          "regime_match": true,
+          "measured_eager_1die": 61.56,
+          "measured_aclgraph_1die": 122.11,
+          "measured_2die_eq": 244.22,
+          "measured_speedup": 1.9836,
+          "predicted_speedup": 2.0437,
+          "speedup_rel_error": 0.0303
+        },
+        {
+          "anchor": "high_c48",
+          "label": "c=48 high concurrency (overflow bs=48 > slots/top_k=16)",
+          "batch_seqs_per_die": 48,
+          "regime": "capture_overflow",
+          "expected_regime": "capture_overflow",
+          "regime_match": true,
+          "measured_eager_1die": 139.05,
+          "measured_aclgraph_1die": 154.31,
+          "measured_2die_eq": 308.62,
+          "measured_speedup": 1.1097,
+          "predicted_speedup": 1.1233,
+          "speedup_rel_error": 0.0123
+        }
+      ]
+    }
   }
 }
