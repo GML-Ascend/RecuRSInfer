@@ -150,6 +150,18 @@ class KVBridge:
         self.last_hint: dict | None = None
         self._last_predicted_peak: int | None = None
 
+    @classmethod
+    def from_env(cls, scheduler=None) -> "KVBridge | None":
+        block_size = int(getattr(scheduler, "block_size", 1152) or 1152)
+        cache_cfg = getattr(getattr(scheduler, "vllm_config", None), "cache_config", None)
+        apc = getattr(cache_cfg, "enable_prefix_caching", True)
+        if apc is None:
+            apc = True
+        cfg = KVBridgeConfig.from_env(block_size=block_size, prefix_caching_enabled=bool(apc))
+        if not cfg.enabled and cfg.aclgraph_budget_floor is None and not cfg.full_guard:
+            return None
+        return cls(cfg)
+
     def _guard_for_sizes(self, sizes):
         if self._explicit_guard is not None:
             return self._explicit_guard
@@ -229,6 +241,14 @@ class KVBridge:
             }
 
         pressure = hint.get("pressure", "normal")
+        # When L2-SCHED's peak-block planner is already active, cap the controller's
+        # dynamic watermark to a lightweight burst cushion so we do not double-count
+        # KV safety margins on tight hybrid-KV pools (e.g. Qwen4 56-block pool).
+        if policy.get("planner") and self.config.planner_watermark_cap_ratio > 0:
+            base_wm = int(total * float(policy.get("reserve", 0.0)))
+            wm_cap = max(base_wm, int(round(total * self.config.planner_watermark_cap_ratio)))
+            if int(hint.get("watermark", 0)) > wm_cap:
+                hint["watermark"] = wm_cap
         if self.aimd is not None and self.aimd.headroom > 0:
             hint["watermark"] = min(total, int(hint.get("watermark", 0)) + self.aimd.headroom)
             hint["aimd_headroom"] = self.aimd.headroom
@@ -429,3 +449,24 @@ class KVBridge:
                 "deferred": self.full_guard.deferred,
             }
         return out
+
+    def snapshot_state(self) -> dict:
+        """Persist closed-loop AIMD and LES state across replay waves."""
+        return {
+            "aimd": self.aimd.snapshot() if self.aimd is not None else None,
+            "les_tier": self.les_limiter.tier,
+            "telemetry": self.telemetry.to_dict(),
+        }
+
+    def restore_state(self, state: dict) -> None:
+        """Restore persisted AIMD and LES state."""
+        if self.aimd is not None and isinstance(state.get("aimd"), dict):
+            self.aimd.restore(state["aimd"])
+            self.telemetry.aimd_current_headroom = self.aimd.headroom
+        if isinstance(state.get("les_tier"), str):
+            self.les_limiter.tier = state["les_tier"]
+
+
+def kv_bridge_from_env(scheduler=None) -> KVBridge | None:
+    """Factory returning a ``KVBridge`` when enabled by env, else ``None``."""
+    return KVBridge.from_env(scheduler=scheduler)
