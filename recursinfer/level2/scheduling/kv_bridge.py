@@ -383,8 +383,10 @@ class KVBridge:
         pending_list = list(pending_reqs)
         bsize = max(1, self.config.block_size)
         cached_tokens: list[int] = []
+        explicit_cached: list[int] = []
         prefix_heats: list[float] = []
         any_cached = False
+        any_explicit_cached = False
 
         if self.config.prefix_caching_enabled:
             pending_hashes = [self._hashes_for(r) for r in pending_list]
@@ -404,10 +406,14 @@ class KVBridge:
                 prompt_len = int(getattr(req, "num_prompt_tokens", getattr(req, "num_tokens", 0)) or 0)
                 if prompt_len > 0:
                     best = min(best, max(0, prompt_len - 1))
+                    explicit_i = min(explicit_i, max(0, prompt_len - 1))
                 cached_tokens.append(best)
+                explicit_cached.append(explicit_i)
                 prefix_heats.append(heat)
                 if best > 0:
                     any_cached = True
+                if explicit_i > 0:
+                    any_explicit_cached = True
 
             if any_cached:
                 enriched["cached_tokens"] = cached_tokens
@@ -427,8 +433,17 @@ class KVBridge:
                     )
                     self.telemetry.prefix_blocks_saved_est += saved_est
 
+        # On tight KV pools (cap <= 128), do not charge dynamic sub-block CoW guard
+        # from unverified PrefixTreeIndex inferences when the engine reports no explicit
+        # APC hits; prevents phantom +4 block deductions on small hybrid pools.
+        cap_blocks = int(snapshot.get("cap", 0) or 0)
+        if 0 < cap_blocks <= 128:
+            cow_inputs = explicit_cached if any_explicit_cached else ()
+        else:
+            cow_inputs = cached_tokens if any_cached else ()
+
         dyn_cow, sub_hits = compute_cow_guard(
-            cached_tokens if any_cached else (),
+            cow_inputs,
             block_size=bsize,
             subblock_min=self.config.subblock_min,
             base_cow_guard=self.config.cow_guard,
@@ -440,13 +455,16 @@ class KVBridge:
 
         guard = self._guard_for_sizes(snapshot.get("sizes", (bsize,)))
         if guard is not None and free_blocks is not None:
-            if hasattr(guard, "sizes"):
+            # Pass the live guard instance so optimize() updates guard.admitted/deferred
+            # directly (scheduler.py strips non-JSON "full_guard" before emitting engine.jsonl),
+            # while keeping JSON-serializable "full_guard_cfg" for deterministic offline replay.
+            enriched["full_guard"] = guard
+            guard_sizes = getattr(guard, "sizes", None)
+            if guard_sizes is not None:
                 enriched["full_guard_cfg"] = {
-                    "sizes": list(guard.sizes),
+                    "sizes": list(guard_sizes),
                     "min_free_reserve": int(getattr(guard, "min_free_reserve", 2)),
                 }
-            else:
-                enriched["full_guard"] = guard
             enriched["free_blocks"] = int(free_blocks)
             self.telemetry.full_guard_checks += 1
         return enriched
@@ -464,6 +482,8 @@ class KVBridge:
 
     def audit_snapshot(self) -> dict:
         """Structured, JSON-serializable telemetry for engine.jsonl & audit reports."""
+        if self.full_guard is not None:
+            self.telemetry.full_guard_defers = int(getattr(self.full_guard, "deferred", 0))
         out = {
             "telemetry": self.telemetry.to_dict(),
             "prefix_index": self.prefix_index.stats(),
@@ -487,6 +507,8 @@ class KVBridge:
 
     def snapshot_state(self) -> dict:
         """Persist closed-loop AIMD and LES state across replay waves."""
+        if self.full_guard is not None:
+            self.telemetry.full_guard_defers = int(getattr(self.full_guard, "deferred", 0))
         return {
             "aimd": self.aimd.snapshot() if self.aimd is not None else None,
             "les_tier": self.les_limiter.tier,
