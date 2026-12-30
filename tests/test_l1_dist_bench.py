@@ -168,3 +168,26 @@ class BenchSweepTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
                 bench.sweep(Path(tmp), "model")
+
+    def test_wave_stability_detects_variance_and_drift_slope(self):
+        stable = bench.wave_stability([wave(tok_s=100.0), wave(tok_s=100.0), wave(tok_s=100.0)])
+        self.assertEqual(stable["cv"], 0.0)
+        self.assertEqual(stable["drift_slope"], 0.0)
+        drifting = bench.wave_stability([wave(tok_s=100.0), wave(tok_s=95.0), wave(tok_s=90.0)])
+        self.assertLess(drifting["drift_slope"], 0.0)
+        self.assertGreater(drifting["cv"], 0.0)
+        self.assertAlmostEqual(drifting["drift_slope"], -5.0, places=3)
+
+    def test_calibrate_sweep_and_pareto_attached_to_report(self):
+        report = dict(
+            devices="0,1",
+            plans=[
+                dict(plan="tp2", tok_s=81.63, ttft_ms=1409.3, tpot_ms=62.3, degrees=dict(tp=2, dp=1, ep=0)),
+                dict(plan="dp2-ep2", tok_s=95.16, ttft_ms=1270.6, tpot_ms=89.0, degrees=dict(tp=1, dp=2, ep=2)),
+                dict(plan="tp2-ep", tok_s=60.60, ttft_ms=1800.0, tpot_ms=95.0, degrees=dict(tp=2, dp=1, ep=2)),
+            ],
+        )
+        cal = bench.calibrate_sweep(report)
+        self.assertEqual(cal["model"], "Qwen4-35B-A3B")
+        self.assertAlmostEqual(cal["spearman_rank"], 1.0, places=6)
+        self.assertEqual(len(cal["rows"]), 3)
