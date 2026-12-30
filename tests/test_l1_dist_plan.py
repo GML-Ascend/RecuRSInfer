@@ -4,13 +4,17 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from recursinfer.level1.distributed.plan import (
+    ExtendedParallelPlan,
     ParallelPlan,
     candidates,
     choose,
+    extended_candidates,
     from_argv,
     from_env,
+    make_extended_plan,
     plan,
     validate,
+    validate_extended,
     write,
 )
 
@@ -92,3 +96,27 @@ class PlanTests(TestCase):
             self.assertEqual(data["spec"], "tp2")
             self.assertEqual(data["devices"], [["0", "1"]])
             self.assertEqual(data["domains"][0]["name"], "tp")
+
+    def test_extended_multi_die_and_les_catalog(self):
+        self.assertEqual(extended_candidates(2), ["tp2", "tp2-ep", "dp2-ep2", "dp2-tp1-les"])
+        self.assertEqual(extended_candidates(2, include_les=False), ["tp2", "tp2-ep", "dp2-ep2"])
+        self.assertIn("tp2-dp2-ep4", extended_candidates(4))
+        self.assertIn("tp2-dp4-ep8", extended_candidates(8))
+
+        les = make_extended_plan("dp2-tp1-les", "0,1")
+        self.assertEqual((les.tp, les.dp, les.ep, les.les_slots), (1, 2, 0, 128))
+        self.assertEqual(les.env()["RSI_LES_SLOTS"], "128")
+        self.assertIn("--expert-cache-slots", les.args())
+        self.assertEqual([d["name"] for d in les.domains()], ["dp"])
+
+        hybrid = make_extended_plan("tp2-dp2-ep4", "0,1,2,3")
+        self.assertEqual(hybrid.devices, (("0", "1"), ("2", "3")))
+        domain_names = [d["name"] for d in hybrid.domains()]
+        self.assertEqual(domain_names, ["tp-0", "tp-1", "dp", "ep"])
+        self.assertEqual(hybrid.domains()[0]["ranks"], [0, 1])
+        self.assertEqual(hybrid.domains()[1]["ranks"], [2, 3])
+
+        auto4 = make_extended_plan("auto", "0,1,2,3")
+        self.assertEqual(auto4.spec, "dp4-ep4")
+        with self.assertRaises(ValueError):
+            validate_extended(ExtendedParallelPlan("dp2-tp1-les", 1, 2, 2, 128, (("0",), ("1",))))

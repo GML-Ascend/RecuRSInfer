@@ -23,6 +23,32 @@ CANDIDATES = {
 # only exchange MoE expert output through one all-to-all per MoE layer.
 RECOMMENDED = {2: "dp2-ep2"}
 
+# Extended multi-die & LES startup plan catalog: spec -> (tp, dp, ep, les_slots).
+# Kept separate from CANDIDATES so legacy 2-die CLI/env validation remains bit-exact.
+EXTENDED_CANDIDATES = {
+    "tp2": (2, 1, 0, 0),
+    "tp2-ep": (2, 1, 2, 0),
+    "dp2-ep2": (1, 2, 2, 0),
+    "dp2-tp1-les": (1, 2, 0, 128),
+    "tp4": (4, 1, 0, 0),
+    "tp4-ep4": (4, 1, 4, 0),
+    "dp4-ep4": (1, 4, 4, 0),
+    "tp2-dp2-ep4": (2, 2, 4, 0),
+    "dp4-tp1-les": (1, 4, 0, 128),
+    "tp8": (8, 1, 0, 0),
+    "tp8-ep8": (8, 1, 8, 0),
+    "dp8-ep8": (1, 8, 8, 0),
+    "tp2-dp4-ep8": (2, 4, 8, 0),
+    "tp4-dp2-ep8": (4, 2, 8, 0),
+    "dp8-tp1-les": (1, 8, 0, 128),
+}
+
+EXTENDED_RECOMMENDED = {
+    2: "dp2-ep2",
+    4: "dp4-ep4",
+    8: "tp2-dp4-ep8",
+}
+
 
 @dataclass(frozen=True)
 class ParallelPlan:
@@ -52,9 +78,20 @@ class ParallelPlan:
         rank = {d: i for i, d in enumerate(flat)}
         result = []
         if self.tp > 1:
-            result.append(
-                dict(name="tp", ranks=sorted(rank[d] for d in flat), size=self.tp, backend="hccl")
-            )
+            if len(self.devices) == 1:
+                result.append(
+                    dict(name="tp", ranks=sorted(rank[d] for d in flat), size=self.tp, backend="hccl")
+                )
+            else:
+                for idx, group in enumerate(self.devices):
+                    result.append(
+                        dict(
+                            name=f"tp-{idx}",
+                            ranks=sorted(rank[d] for d in group),
+                            size=self.tp,
+                            backend="hccl",
+                        )
+                    )
         if self.dp > 1:
             result.append(dict(name="dp", ranks=list(range(len(flat))), size=self.dp, backend="hccl"))
         if self.ep:
@@ -152,3 +189,86 @@ def write(path, plan_obj):
     validate(plan_obj)
     path.write_text(json.dumps(plan_obj.describe(), indent=2) + "\n")
     return path
+
+
+@dataclass(frozen=True)
+class ExtendedParallelPlan:
+    """Multi-die / LES-capable startup parallel plan (superset of ParallelPlan)."""
+
+    spec: str
+    tp: int
+    dp: int
+    ep: int
+    les_slots: int
+    devices: tuple
+
+    def to_parallel_plan(self) -> ParallelPlan:
+        return ParallelPlan(
+            spec=self.spec, tp=self.tp, dp=self.dp, ep=self.ep, devices=self.devices
+        )
+
+    def env(self) -> dict[str, str]:
+        out = {"TP": str(self.tp), "DP": str(self.dp), "EP": str(self.ep)}
+        if self.les_slots > 0:
+            out["RSI_LES_SLOTS"] = str(self.les_slots)
+        return out
+
+    def args(self) -> list[str]:
+        base = self.to_parallel_plan().args()
+        if self.les_slots > 0:
+            base += ["--expert-cache-slots", str(self.les_slots)]
+        return base
+
+    def domains(self) -> list[dict]:
+        return self.to_parallel_plan().domains()
+
+    def describe(self) -> dict:
+        return asdict(self) | dict(domains=self.domains())
+
+
+def extended_candidates(device_count: int = 2, include_les: bool = True) -> list[str]:
+    """List extended multi-die plan specs matching ``device_count``."""
+    out = []
+    for name, (tp, dp, _, les) in EXTENDED_CANDIDATES.items():
+        if tp * dp != device_count:
+            continue
+        if not include_les and les > 0:
+            continue
+        out.append(name)
+    return out
+
+
+def make_extended_plan(spec: str, devices="0,1") -> ExtendedParallelPlan:
+    """Construct and validate a multi-die or LES startup parallel plan."""
+    ids = _ids(devices)
+    if spec == "auto":
+        check(len(ids) in EXTENDED_RECOMMENDED, f"No extended recommendation for {len(ids)} devices")
+        spec = EXTENDED_RECOMMENDED[len(ids)]
+    check(
+        spec in EXTENDED_CANDIDATES,
+        f"Unknown extended plan {spec}; choose from {', '.join(EXTENDED_CANDIDATES)} or auto",
+    )
+    tp, dp, ep, les_slots = EXTENDED_CANDIDATES[spec]
+    check(len(ids) == tp * dp, f"Extended plan {spec} needs {tp * dp} devices")
+    groups = tuple(tuple(ids[i : i + tp]) for i in range(0, len(ids), tp))
+    obj = ExtendedParallelPlan(
+        spec=spec, tp=tp, dp=dp, ep=ep, les_slots=les_slots, devices=groups
+    )
+    return validate_extended(obj)
+
+
+def validate_extended(plan_obj: ExtendedParallelPlan) -> ExtendedParallelPlan:
+    """Verify degree bijection, device distinctness, and EP/LES mutual constraints."""
+    check(isinstance(plan_obj, ExtendedParallelPlan), "Expected an ExtendedParallelPlan")
+    check(
+        EXTENDED_CANDIDATES.get(plan_obj.spec)
+        == (plan_obj.tp, plan_obj.dp, plan_obj.ep, plan_obj.les_slots),
+        f"Unknown extended plan {plan_obj.spec}",
+    )
+    flat = [d for group in plan_obj.devices for d in group]
+    check(len(flat) == plan_obj.tp * plan_obj.dp, "Device count does not match degrees")
+    check(all(len(group) == plan_obj.tp for group in plan_obj.devices), "Device group sizes")
+    check(len(set(flat)) == len(flat) and all(d.isdecimal() for d in flat), "Supply distinct devices")
+    check(plan_obj.ep in (0, plan_obj.tp * plan_obj.dp), "Expert parallel degree")
+    check(not (plan_obj.les_slots > 0 and plan_obj.ep > 0), "LES single-die offload is mutually exclusive with EP")
+    return plan_obj
