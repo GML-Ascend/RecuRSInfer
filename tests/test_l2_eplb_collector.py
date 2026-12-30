@@ -22,6 +22,13 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(collector.snapshot("prefill").logical_by_layer[0], [1, 0])
         self.assertEqual(collector.snapshot("decode").logical_by_layer[0], [0, 2])
 
+    def test_source_rank_is_separate_from_physical_rank(self):
+        collector = ExpertLoadCollector(1, 4, 8)
+        collector.record(0, 1, {2: 3}, {2: 3}, source_rank=0, step=0)
+        snapshot = collector.snapshot()
+        self.assertEqual(snapshot.source_by_layer_rank_logical[0][0][2], 3)
+        self.assertEqual(snapshot.rank_loads(0), [3])
+
 
 if __name__ == "__main__":
     unittest.main()

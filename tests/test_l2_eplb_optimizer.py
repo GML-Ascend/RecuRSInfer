@@ -1,12 +1,23 @@
 import unittest
+import tempfile
 
 from recursinfer.level2.eplb.collector import ExpertLoadCollector
 from recursinfer.level2.eplb.evaluator import HardwareProfile, LatencyEvaluator
 from recursinfer.level2.eplb.optimizer import SwapOptimizer
 from recursinfer.level2.eplb.placement import Placement
+from recursinfer.level2.eplb.calibration import HardwareLatencyTable, LatencySample
 
 
 class OptimizerTest(unittest.TestCase):
+    def test_latency_table_round_trip_and_interpolation(self):
+        table = HardwareLatencyTable([LatencySample(64, 8, 8, 32, 100, 10, 11, 110)])
+        prediction = table.predict(64, 8, 8, 32)
+        self.assertEqual(prediction["critical_path_us"], 110)
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/latency.json"
+            table.write(path)
+            self.assertEqual(HardwareLatencyTable.read(path).to_dict(), table.to_dict())
+
     def test_search_is_bounded_and_deterministic(self):
         placement = Placement.round_robin(1, 8, 2)
         collector = ExpertLoadCollector(1, 8, 4)
@@ -27,7 +38,9 @@ class OptimizerTest(unittest.TestCase):
         collector.record(0, 1, [0, 0, 0, 0, 6, 5, 4, 3], step=0)
         profile = HardwareProfile(migration_byte_us=1.0, mapping_update_us=1000)
         optimizer = SwapOptimizer(LatencyEvaluator(profile, bytes_per_expert=100), target_layers=1, budget=1)
-        self.assertLess(optimizer.best(placement, collector.snapshot()).evaluation.net_gain_us, 0)
+        candidate = optimizer.best(placement, collector.snapshot())
+        self.assertTrue(candidate.is_keep_current)
+        self.assertEqual(candidate.evaluation.net_gain_us, 0)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,10 @@ vLLM-Ascend 的调用链在当前参考源码中是 `AscendEPLBController`、`As
 
 **技术方案**　[基于实测时延与迁移成本的 MoE 专家动态负载均衡优化](PLAN.md)
 
+**第二阶段任务书**　[硬件时延与净收益优化任务书](PLAN_PHASE2.md)
+
+**第二阶段报告**　[硬件时延与净收益优化报告](REPORT_PHASE2.md)
+
 `update_mapping` 单独修改字典或 JSON 不被视为在线迁移成功。当前 vLLM-Ascend 版本若没有项目补丁提供的 `apply_expert_placement` hook，`ascend_mapping_callback` 会明确报错。此时只能使用静态 placement snapshot 重启验证，不能把静态重载标记为在线交换。
 
 ## 文件
@@ -28,10 +32,13 @@ vLLM-Ascend 的调用链在当前参考源码中是 `AscendEPLBController`、`As
 Qwen4-35B-A3B 本地配置实际读取到 40 个 MoE 层、256 个路由专家、Top-K 8、hidden size 2048、MoE intermediate size 512。典型初始化如下：
 
 ```python
+import json
+import os
+from pathlib import Path
 from recursinfer.level2.eplb import EplbConfig, EplbController
 
 config = EplbConfig.from_model_config(
-    json.load(open("/workspace/models/Qwen4-35B-A3B/config.json")),
+    json.load(open(Path(os.environ["QWEN4_MODEL"]) / "config.json")),
     ep_size=2, dp_size=2, tp_size=1, enabled=True,
 )
 controller = EplbController(config, run_dir="runs/l2-eplb")

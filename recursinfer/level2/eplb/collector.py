@@ -17,6 +17,7 @@ from typing import Iterable, Mapping
 class LoadSample:
     layer: int
     rank: int
+    source_rank: int
     logical: tuple[int, ...]
     physical: tuple[int, ...]
     phase: str
@@ -76,6 +77,7 @@ class ExpertLoadCollector:
         compute_us: float | None = None,
         dispatch_us: float | None = None,
         combine_us: float | None = None,
+        source_rank: int | None = None,
     ) -> None:
         if not 0 <= layer < self.num_layers or rank < 0:
             raise ValueError("invalid layer or rank")
@@ -85,7 +87,8 @@ class ExpertLoadCollector:
         logical_counts = self._normalize(logical)
         physical_counts = self._normalize(physical if physical is not None else logical, physical=True)
         self._samples.append(LoadSample(
-            layer, rank, tuple(logical_counts), tuple(physical_counts), phase,
+            layer, rank, rank if source_rank is None else source_rank,
+            tuple(logical_counts), tuple(physical_counts), phase,
             self._step, time.time_ns() if timestamp_ns is None else timestamp_ns,
             compute_us, dispatch_us, combine_us,
         ))
@@ -125,7 +128,7 @@ class ExpertLoadCollector:
             phases[sample.phase] += 1
             for expert, count in enumerate(sample.logical):
                 logical[sample.layer][expert] += count
-                source[sample.layer][sample.rank][expert] += count
+                source[sample.layer][sample.source_rank][expert] += count
             for expert, count in enumerate(sample.physical):
                 physical[sample.layer][sample.rank][expert] += count
             for name, value in (("compute_us", sample.compute_us), ("dispatch_us", sample.dispatch_us), ("combine_us", sample.combine_us)):
