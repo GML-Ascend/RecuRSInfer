@@ -184,3 +184,136 @@ def gate_fragility_profile(reports: dict[str, dict]) -> dict:
         binding_gate=binding_gate,
         per_run=per_run,
     )
+
+
+def _t_ci(values: list[float]) -> dict:
+    """Mean, sd, and 95% Student-t CI using conservative df-clamped critical values."""
+    vals = [float(v) for v in values]
+    n = len(vals)
+    if n == 0:
+        return dict(n=0, mean=None, sd=None, lo=None, hi=None)
+    mean = st.mean(vals)
+    if n == 1:
+        return dict(n=1, mean=round(mean, 6), sd=None, lo=None, hi=None)
+    # Minimal Student-t table aligned with pool._T975.
+    t_table = {
+        1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+        8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145,
+        15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
+    }
+    sd = st.stdev(vals)
+    half = t_table.get(n - 1, 2.042) * sd / math.sqrt(n)
+    return dict(
+        n=n,
+        mean=round(mean, 6),
+        sd=round(sd, 6),
+        lo=round(mean - half, 6),
+        hi=round(mean + half, 6),
+    )
+
+
+def reconcile_arms(reports: dict[str, dict], floor: float = TOK_GAIN_FLOOR - 1.0) -> dict:
+    """Compare ``train`` vs ``cold`` vs ``frozen`` arms across runs to detect feedback-state bias."""
+    train_gains: list[float] = []
+    cold_gains: list[float] = []
+    two_arm_means: list[float] = []
+    diffs: list[float] = []
+    frozen_gains: list[float] = []
+    rows = []
+
+    for name, rep in reports.items():
+        res = rep.get("results") or {}
+        nat = res.get("native")
+        trn = res.get("train")
+        if not nat or not trn or not nat.get("tok_s"):
+            continue
+        nat_tok = float(nat["tok_s"])
+        tg = float(trn["tok_s"]) / nat_tok - 1.0
+        train_gains.append(tg)
+
+        cg = None
+        if res.get("cold") and res["cold"].get("tok_s") is not None:
+            cg = float(res["cold"]["tok_s"]) / nat_tok - 1.0
+            cold_gains.append(cg)
+            two_arm_means.append(0.5 * (tg + cg))
+            diffs.append(tg - cg)
+
+        fg = None
+        if res.get("frozen") and res["frozen"].get("tok_s") is not None:
+            fg = float(res["frozen"]["tok_s"]) / nat_tok - 1.0
+            frozen_gains.append(fg)
+
+        rows.append(
+            dict(
+                run=name,
+                train_gain=round(tg, 6),
+                cold_gain=round(cg, 6) if cg is not None else None,
+                two_arm_mean=round(0.5 * (tg + cg), 6) if cg is not None else None,
+                train_minus_cold=round(tg - cg, 6) if cg is not None else None,
+                frozen_gain=round(fg, 6) if fg is not None else None,
+            )
+        )
+
+    diff_stats = _t_ci(diffs)
+    ci_contains_zero = (
+        bool(diff_stats["lo"] <= 0.0 <= diff_stats["hi"])
+        if diff_stats["lo"] is not None
+        else None
+    )
+    return dict(
+        runs=len(rows),
+        train=_t_ci(train_gains),
+        cold=_t_ci(cold_gains),
+        two_arm_mean=_t_ci(two_arm_means),
+        train_minus_cold=diff_stats,
+        state_bias_ci_contains_zero=ci_contains_zero,
+        frozen=_t_ci(frozen_gains),
+        train_ge_floor=sum(1 for g in train_gains if g >= floor),
+        cold_ge_floor=sum(1 for g in cold_gains if g >= floor),
+        two_arm_ge_floor=sum(1 for g in two_arm_means if g >= floor),
+        rows=rows,
+    )
+
+
+def audit_invalid_trials(reports: dict[str, dict]) -> dict:
+    """Audit training trials across reports for hard-invalid (score == 0 or preempted) observations."""
+    total_trials = 0
+    invalid_trials = 0
+    runs_with_invalid = 0
+    by_action: dict[str, dict[str, int]] = {}
+
+    for name, rep in reports.items():
+        trials = rep.get("trials") or rep.get("records") or []
+        if not isinstance(trials, list):
+            continue
+        run_inv = 0
+        for t in trials:
+            if not isinstance(t, dict):
+                continue
+            total_trials += 1
+            score = t.get("score")
+            preempt = t.get("preemptions", 0)
+            is_invalid = (score is not None and float(score) <= 0.0) or (preempt is not None and int(preempt) > 0)
+            act = t.get("action")
+            act_key = (
+                str(act.get("name")) if isinstance(act, dict) and "name" in act
+                else (str(sorted(act.items())) if isinstance(act, dict) else str(act))
+            )
+            bucket = by_action.setdefault(act_key, {"total": 0, "invalid": 0})
+            bucket["total"] += 1
+            if is_invalid:
+                invalid_trials += 1
+                run_inv += 1
+                bucket["invalid"] += 1
+        if run_inv > 0:
+            runs_with_invalid += 1
+
+    return dict(
+        total_runs=len(reports),
+        runs_with_invalid=runs_with_invalid,
+        total_trials=total_trials,
+        invalid_trials=invalid_trials,
+        invalid_rate=round(invalid_trials / total_trials, 6) if total_trials else 0.0,
+        distinct_actions_with_invalid=sum(1 for b in by_action.values() if b["invalid"] > 0),
+        by_action=by_action,
+    )
