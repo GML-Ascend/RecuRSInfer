@@ -51,32 +51,56 @@ def cmd_dp_sim(args) -> int:
         arrival_rate_rps=args.rps,
         seed=args.seed,
     )
+    if args.slack_sweep:
+        sw = dp_router.sweep_sticky_slack(
+            reqs,
+            dp_size=args.dp,
+            aclgraph_decode_cap=args.aclgraph_cap,
+        )
+        if args.json:
+            print(json.dumps(sw, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"# DP={args.dp} Sticky Slack Sweep (aclgraph_cap={args.aclgraph_cap}, "
+                f"recommended_slack={sw['recommended_slack']})"
+            )
+            print("| slack | token_hit | ttft_p95 | tpot_p50 | tok/s | overflows | breaks | ranks |")
+            print("|---:|---:|---:|---:|---:|---:|---:|---|")
+            for r in sw["rows"]:
+                print(
+                    f"| {r['load_slack']:.1f} | {r['token_hit_rate']*100:.1f}% | {r['ttft_p95_ms']:.1f} | "
+                    f"{r['tpot_p50_ms']:.1f} | {r['estimated_tok_s']:.1f} | {r['graph_overflow_events']} | "
+                    f"{r['mixed_batch_graph_breaks']} | {r['rank_counts']} |"
+                )
+        return 0
     if args.policy != "all":
-        res = dp_router.simulate_dp_routing(reqs, policy=args.policy, dp_size=args.dp)
+        res = dp_router.simulate_dp_routing(
+            reqs, policy=args.policy, dp_size=args.dp, aclgraph_decode_cap=args.aclgraph_cap
+        )
         if args.json:
             compact = {k: v for k, v in res.items() if k != "decisions"}
             print(json.dumps(compact, indent=2, ensure_ascii=False))
         else:
             print(
-                f"# DP={args.dp} Policy `{args.policy}` ({len(reqs)} requests): "
-                f"token_hit={res['token_hit_rate']*100:.1f}% | req_hit={res['request_hit_rate']*100:.1f}% | "
-                f"ttft_p95={res['ttft_p95_ms']:.1f} ms | jains={res['jains_fairness']:.4f} | "
-                f"imbalance={res['imbalance_ratio']:.3f}"
+                f"# DP={args.dp} Policy `{args.policy}` (cap={args.aclgraph_cap}, {len(reqs)} requests): "
+                f"token_hit={res['token_hit_rate']*100:.1f}% | ttft_p95={res['ttft_p95_ms']:.1f} ms | "
+                f"tpot_p50={res['tpot_p50_ms']:.1f} ms | overflows={res['graph_overflow_events']} | "
+                f"breaks={res['mixed_batch_graph_breaks']} | jains={res['jains_fairness']:.4f}"
             )
         return 0
-    comp = dp_router.compare_dp_policies(reqs, dp_size=args.dp)
+    comp = dp_router.compare_dp_policies(reqs, dp_size=args.dp, aclgraph_decode_cap=args.aclgraph_cap)
     if args.json:
         compact = {k: v for k, v in comp.items() if k != "runs"}
         print(json.dumps(compact, indent=2, ensure_ascii=False))
     else:
-        print(f"# DP={args.dp} Prefix-Affinity Routing Comparison ({len(reqs)} requests)")
-        print("| policy | token_hit | req_hit | ttft_p95_ms | delta_vs_rr | jains | imbalance |")
-        print("|---|---:|---:|---:|---:|---:|---:|")
+        print(f"# DP={args.dp} Prefix-Affinity Routing Comparison (cap={args.aclgraph_cap}, {len(reqs)} requests)")
+        print("| policy | token_hit | req_hit | ttft_p95_ms | delta_vs_rr | tpot_p50 | overflows | jains |")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|")
         for r in comp["summary"]:
             print(
                 f"| {r['policy']} | {r['token_hit_rate']*100:.1f}% | {r['request_hit_rate']*100:.1f}% | "
                 f"{r['ttft_p95_ms']:.1f} | {r['ttft_p95_delta_pct']:+.2f}% | "
-                f"{r['jains_fairness']:.4f} | {r['imbalance_ratio']:.3f} |"
+                f"{r['tpot_p50_ms']:.1f} | {r['graph_overflow_events']} | {r['jains_fairness']:.4f} |"
             )
     return 0
 
@@ -240,6 +264,8 @@ def build_parser() -> ArgumentParser:
     p_dp.add_argument("--prefix-tokens", type=int, default=1024)
     p_dp.add_argument("--tail-tokens", type=int, default=256)
     p_dp.add_argument("--rps", type=float, default=8.0)
+    p_dp.add_argument("--aclgraph-cap", type=int, default=None)
+    p_dp.add_argument("--slack-sweep", action="store_true")
     p_dp.add_argument("--seed", type=int, default=20261230)
     p_dp.add_argument("--json", action="store_true")
     p_dp.set_defaults(func=cmd_dp_sim)

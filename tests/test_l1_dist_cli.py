@@ -49,6 +49,14 @@ class CLITests(TestCase):
         self.assertEqual(one["policy"], "prefix_sticky")
         self.assertEqual(one["dp_size"], 2)
 
+        buf_sw = io.StringIO()
+        with contextlib.redirect_stdout(buf_sw):
+            rc_sw = cli.main(["dp-sim", "--dp", "2", "--aclgraph-cap", "16", "--slack-sweep", "--json"])
+        self.assertEqual(rc_sw, 0)
+        sw = json.loads(buf_sw.getvalue())
+        self.assertEqual(sw["aclgraph_decode_cap"], 16)
+        self.assertGreaterEqual(len(sw["rows"]), 4)
+
     def test_audit_golden_and_audit_dir(self):
         with TemporaryDirectory() as tmp:
             out = Path(tmp) / "audit.json"

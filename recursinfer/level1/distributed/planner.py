@@ -14,6 +14,7 @@ from .comm_model import (
     StepCost,
     predict_plan_performance,
 )
+from .dp_router import recommend_dp_router_config
 from .hardware import (
     ASCEND_910C_A3,
     QWEN4_35B_A3B,
@@ -291,6 +292,13 @@ def recommend_plan(
                 weight_gb=p.memory.weight_gb,
                 bottleneck=p.cost.bottleneck,
                 les_aclgraph_regime=p.cost.les_aclgraph_regime,
+                les_graph_cap=p.cost.les_graph_cap,
+                dp_routing=recommend_dp_router_config(
+                    p.plan.spec,
+                    les_slots=p.plan.les_slots,
+                    top_k_experts=model.top_k_experts,
+                    dp_size=p.plan.dp,
+                ),
                 intra_card_ratio=p.placement["intra_card_ratio"],
                 proof=p.describe(),
             )

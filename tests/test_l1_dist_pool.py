@@ -123,6 +123,26 @@ class PoolTests(TestCase):
         self.assertAlmostEqual(br["mean"], 0.03, places=9)
         self.assertIn("逐 run 批均值 [+3.00%, +3.00%]", pool.markdown(result))
 
+    def test_locked_action_unwraps_nested_train_dict_and_extended_markdown(self):
+        rep_a = fake_report(gain=0.08, episode=8, passed=True)
+        rep_a["locked"] = dict(
+            train=dict(pack=10, wait=0, budget=8192, slots=8),
+            cold=dict(pack=10, wait=0, budget=8192, slots=8),
+        )
+        rep_b = fake_report(gain=0.06, episode=9, passed=True)
+        rep_b["locked"] = dict(
+            train=dict(pack=4, wait=0, budget=8192, slots=3),
+            cold=dict(pack=10, wait=0, budget=8192, slots=8),
+        )
+        self.assertEqual(pool.locked_action_of(rep_a)["slots"], 8)
+        filtered = pool.strict_filter(dict(a=rep_a, b=rep_b), required_action=dict(budget=8192, slots=8))
+        self.assertEqual(list(filtered.keys()), ["a"])
+        ext = pool.pool_extended(dict(a=rep_a, b=rep_b), n_bootstrap=300, seed=7)
+        md = pool.markdown(ext)
+        self.assertIn("预注册判定", md)
+        self.assertIn("Bootstrap BCa 95% CI", md)
+        self.assertIn("LOO 敏感度", md)
+
     def test_batch_run_stats_differs_from_aggregate_speedup(self):
         # aggregate speedup uses summed tokens/seconds, batch_mean weights batches equally
         batches = fake_batches(

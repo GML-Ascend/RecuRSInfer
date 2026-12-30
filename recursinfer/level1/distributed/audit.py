@@ -335,6 +335,16 @@ def check_inv11_les_aclgraph_calibration(
     if cal["abs_tok_s_mape"] > 0.15:
         errors.append(f"LES ACLGraph absolute 1-die tok/s MAPE {cal['abs_tok_s_mape']} > 0.15")
 
+    # Verify coupled DP x LES superlinear synergy (Sticky slack=1.0 > slack=2.5 > RR at c=32, cap=16).
+    syn = comm_model.evaluate_dp_les_synergy(model, hardware, comm_model.ASCEND_910C_QWEN4_STEADY_STATE)
+    if not (syn["c32"]["slack1_beats_rr"] and syn["c32"]["slack1_beats_slack25"]):
+        errors.append("DPxLES superlinear synergy violated at c=32 (expected slack=1.0 > slack=2.5 > RR)")
+    dp_cfg = dp_router.recommend_dp_router_config(
+        "dp2-tp1-les", les_slots=les_slots, top_k_experts=model.top_k_experts, dp_size=2
+    )
+    if dp_cfg["load_slack"] != 1.0 or dp_cfg["aclgraph_decode_cap"] != (les_slots // model.top_k_experts):
+        errors.append(f"dp2-tp1-les router config mismatch: {dp_cfg}")
+
     # Verify both 2-die and 8-die LES plans pass HBM + multi-card host RAM conservation.
     for dp_deg in (2, 8):
         mem = estimate_memory_budget(
@@ -356,6 +366,8 @@ def check_inv11_les_aclgraph_calibration(
             speedup_mape=cal["speedup_mape"],
             abs_tok_s_mape=cal["abs_tok_s_mape"],
             sub1k_dp2_les_beats_tp2=cal["sub1k_dp2_les_beats_tp2"],
+            dp_les_synergy_c32_speedup=syn["c32"]["speedup_slack1_vs_rr"],
+            dp2_les_recommended_slack=dp_cfg["load_slack"],
             errors=errors,
         ),
     )

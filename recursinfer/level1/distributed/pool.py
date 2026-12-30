@@ -181,6 +181,25 @@ def markdown(result):
         if br["sd"] is not None:
             out[-1] += " → 均值 %s，sd %.2f%%，t-CI %s ~ %s" % (
                 _pct(br["mean"]), 100.0 * br["sd"], _pct(br["lo"]), _pct(br["hi"]))
+    pr = result.get("prereg")
+    if isinstance(pr, dict):
+        out += [
+            "",
+            "**预注册判定**：Rule A=%s | Rule B=%s (%d/%d ≥ %d) | **Rule C=%s**"
+            % (pr["rule_a"], pr["rule_b"], pr["passed_runs"], pr["n"], pr["required_passes"], pr["rule_c"]),
+        ]
+    bt = result.get("bootstrap")
+    if isinstance(bt, dict) and bt.get("bca_lo") is not None:
+        out.append(
+            "**Bootstrap BCa 95%% CI**：%s ~ %s（P(mean ≥ floor)=%.1f%%）"
+            % (_pct(bt["bca_lo"]), _pct(bt["bca_hi"]), 100.0 * float(bt.get("prob_ge_threshold") or 0.0))
+        )
+    loo = result.get("loo")
+    if isinstance(loo, dict):
+        out.append(
+            "**LOO 敏感度**：[%s, %s]，全过门槛=%s"
+            % (_pct(loo["min_loo_mean"]), _pct(loo["max_loo_mean"]), loo["all_ge_threshold"])
+        )
     return "\n".join(out)
 
 
@@ -205,10 +224,14 @@ def load(paths):
 
 
 def locked_action_of(report):
-    """Extract the locked action dict from a full or trimmed rsi_bench report."""
+    """Extract the locked train action dict from a full or trimmed rsi_bench report."""
     for key in ("locked", "action", "locked_action"):
         val = report.get(key)
         if isinstance(val, dict):
+            # Full/trimmed rsi_bench reports store {"train": {...}, "cold": {...}}.
+            if isinstance(val.get("train"), dict):
+                tr = val["train"]
+                return tr["action"] if isinstance(tr.get("action"), dict) else tr
             return val
     train = (report.get("results") or {}).get("train") or {}
     if isinstance(train.get("action"), dict):
