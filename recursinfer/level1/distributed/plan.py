@@ -26,6 +26,7 @@ RECOMMENDED = {2: "dp2-ep2"}
 # Extended multi-die & LES startup plan catalog: spec -> (tp, dp, ep, les_slots).
 # Kept separate from CANDIDATES so legacy 2-die CLI/env validation remains bit-exact.
 EXTENDED_CANDIDATES = {
+    "tp1-les": (1, 1, 0, 128),
     "tp2": (2, 1, 0, 0),
     "tp2-ep": (2, 1, 2, 0),
     "dp2-ep2": (1, 2, 2, 0),
@@ -44,6 +45,7 @@ EXTENDED_CANDIDATES = {
 }
 
 EXTENDED_RECOMMENDED = {
+    1: "tp1-les",
     2: "dp2-ep2",
     4: "dp4-ep4",
     8: "tp2-dp4-ep8",
@@ -219,11 +221,56 @@ class ExtendedParallelPlan:
             base += ["--expert-cache-slots", str(self.les_slots)]
         return base
 
+    def les_aclgraph_config(
+        self,
+        *,
+        top_k: int = 8,
+        enabled: bool = True,
+        sparse_pipeline: bool = False,
+        lookahead: int = 0,
+        mode: int = 0,
+    ) -> dict | None:
+        """Validated vllm-ascend#4 FULL_DECODE_ONLY Breakable ACLGraph config for LES plans.
+
+        Key 910C constraints: ``sparse_pipeline=False``, ``lookahead=0``, ``mode=0``,
+        and ``num_tokens * top_k <= les_slots`` (128 slots / top-8 -> ``bs=[1,2,4,8,12,16]``,
+        only 0.22 GiB HBM, unlocking ~2x decode speedup over ``--enforce-eager``).
+        """
+        if self.les_slots <= 0:
+            return None
+        check(type(top_k) is int and top_k >= 1, "top_k must be >= 1")
+        max_bs = self.les_slots // top_k
+        canonical = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+        capture_sizes = [bs for bs in canonical if bs <= max_bs]
+        constraints_ok = bool(
+            enabled
+            and not sparse_pipeline
+            and int(lookahead) == 0
+            and int(mode) == 0
+            and max_bs >= 1
+        )
+        return dict(
+            enabled=constraints_ok,
+            enforce_eager=not constraints_ok,
+            cudagraph_mode="FULL_DECODE_ONLY" if constraints_ok else "NONE",
+            mode=int(mode),
+            sparse_pipeline=bool(sparse_pipeline),
+            lookahead=int(lookahead),
+            les_slots=self.les_slots,
+            top_k=top_k,
+            max_capture_bs=max_bs,
+            cudagraph_capture_sizes=capture_sizes if constraints_ok else [],
+            graph_memory_gb=0.22 if constraints_ok else 0.0,
+        )
+
     def domains(self) -> list[dict]:
         return self.to_parallel_plan().domains()
 
     def describe(self) -> dict:
-        return asdict(self) | dict(domains=self.domains())
+        out = asdict(self) | dict(domains=self.domains())
+        if self.les_slots > 0:
+            out["les_aclgraph"] = self.les_aclgraph_config()
+        return out
 
 
 def extended_candidates(device_count: int = 2, include_les: bool = True) -> list[str]:

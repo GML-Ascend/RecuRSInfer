@@ -118,5 +118,19 @@ class PlanTests(TestCase):
 
         auto4 = make_extended_plan("auto", "0,1,2,3")
         self.assertEqual(auto4.spec, "dp4-ep4")
+        self.assertEqual(extended_candidates(1), ["tp1-les"])
+        self.assertEqual(extended_candidates(1, include_les=False), [])
+        tp1_les = make_extended_plan("tp1-les", "0")
+        cfg = tp1_les.les_aclgraph_config(top_k=8)
+        self.assertTrue(cfg["enabled"])
+        self.assertFalse(cfg["enforce_eager"])
+        self.assertEqual(cfg["cudagraph_mode"], "FULL_DECODE_ONLY")
+        self.assertEqual(cfg["cudagraph_capture_sizes"], [1, 2, 4, 8, 12, 16])
+        self.assertEqual(cfg["max_capture_bs"], 16)
+        self.assertAlmostEqual(cfg["graph_memory_gb"], 0.22, places=3)
+        # Violating sparse_pipeline=False / lookahead=0 / mode=0 disables Breakable ACLGraph.
+        bad_cfg = tp1_les.les_aclgraph_config(top_k=8, sparse_pipeline=True)
+        self.assertFalse(bad_cfg["enabled"])
+        self.assertTrue(bad_cfg["enforce_eager"])
         with self.assertRaises(ValueError):
             validate_extended(ExtendedParallelPlan("dp2-tp1-les", 1, 2, 2, 128, (("0",), ("1",))))
