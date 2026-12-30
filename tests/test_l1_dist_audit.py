@@ -52,6 +52,49 @@ class FormalInvariantAuditTests(TestCase):
         cal = bench.calibrate_sweep(golden["bench_sweep"])
         self.assertAlmostEqual(cal["spearman_rank"], 1.0, places=6)
 
+    def test_all_ten_invariants_pass_on_fresh_silicon_v2_snapshot(self):
+        golden = audit.load_golden_dataset()
+        sv2 = golden["silicon_v2"]
+        rsi_reports = {"ep28": sv2["rsi_ep28"]}
+        p_ext = pool.pool_extended(rsi_reports, n_bootstrap=500, seed=20261230)
+        reqs = dp_router.generate_multi_tenant_workload(
+            num_tenants=8, turns_per_tenant=4, shared_prefix_tokens=1024, seed=20261230
+        )
+        dp_sim = dp_router.simulate_dp_routing(reqs, policy="prefix_sticky", dp_size=2)
+
+        report = audit.run_full_audit(
+            plan_obj=plan.plan("dp2-ep2", "0,1"),
+            model=hardware.QWEN4_35B_A3B,
+            hardware=hardware.ASCEND_910C_A3,
+            rsi_reports=rsi_reports,
+            pool_result=p_ext,
+            migrate_report=sv2["migrate"],
+            chunk_report=sv2["chunk_sweep"],
+            dp_sim_result=dp_sim,
+            dp_shared_memory=False,
+        )
+        self.assertTrue(report["passed"], msg=str(report))
+        self.assertEqual(report["passed_count"], 10)
+        self.assertEqual(sv2["silicon_audit"]["passed_count"], 10)
+        self.assertEqual(sv2["chunk_sweep"]["analysis"]["recommended_budget"], 8192)
+        self.assertEqual(sv2["chunk_sweep"]["analysis"]["degraded_budgets"], [1024, 2048])
+        self.assertTrue(sv2["bench_sweep"]["verdict"]["improved"])
+        self.assertAlmostEqual(sv2["bench_sweep"]["calibration"]["spearman_rank"], 1.0, places=6)
+        self.assertLess(sv2["bench_sweep"]["calibration"]["mape"], 0.10)
+        # Honest G2/G3 disclosure + live G3 in-engine logprobs + G4 TOST non-inferiority.
+        gates = sv2["migrate"]["gates"]
+        self.assertTrue(gates["G0"]["passed"])
+        self.assertTrue(gates["G1"]["passed"])
+        self.assertFalse(gates["G2"]["passed"])
+        self.assertEqual(gates["G3"]["reference"], "in_engine_logprobs")
+        self.assertAlmostEqual(gates["G3"]["top1_rate"], 1.0, places=6)
+        self.assertTrue(gates["G4"]["passed"])
+        self.assertTrue(gates["G4"]["tost"]["passed"])
+        self.assertFalse(sv2["migrate"]["passed"])
+        # RSI ep28 passes all 8 KPI gates.
+        self.assertTrue(sv2["rsi_ep28"]["verdict"]["passed"])
+        self.assertGreater(sv2["rsi_ep28"]["comparisons"]["native"]["speedup"], 1.07)
+
     def test_invariants_catch_adversarial_violations(self):
         # INV-1: bad EP degree
         bad_plan = plan.ParallelPlan("tp2", 2, 1, 99, (("0", "1"),))
