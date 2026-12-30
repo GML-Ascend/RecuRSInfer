@@ -191,7 +191,13 @@ class KVPrefixController:
         """
         check(type(capacity) is int and capacity > 0, "capacity")
         base_wm = int(capacity * float(policy.get("reserve", 0.0)))
-        dyn_wm = self.watermark_blocks(capacity, running_reqs=running)
+        # When an L2-SCHED peak-block planner is already active, do not stack the 5% normal-tier
+        # static cushion on top of the planner's P90 headroom; engage dynamic watermarks only
+        # under elevated/critical pressure.
+        if policy.get("planner") and self.pressure == "normal":
+            dyn_wm = 0
+        else:
+            dyn_wm = self.watermark_blocks(capacity, running_reqs=running)
         budget = int(policy.get("budget", 4096))
         seqs = max(int(running), int(policy.get("seqs", 16)))
         triggered = self.pressure != "normal"

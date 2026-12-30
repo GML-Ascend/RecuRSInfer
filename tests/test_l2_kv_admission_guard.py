@@ -29,3 +29,17 @@ class FullPromptAdmissionGuardTests(TestCase):
         # forecast needs 0 + 13 + 4 = 17 <= 20 (admitted safely!).
         self.assertEqual(static_g.select_admissions(20, running, waiting), ([], [0]))
         self.assertEqual(forecast_g.select_admissions(20, running, waiting), ([0], []))
+
+    def test_hybrid_qwen4_sizes_accounts_for_ring_and_mamba(self):
+        qwen4_sizes = (None, 1152, 12288, 12288, 12288, 12288)
+        hybrid = FullPromptAdmissionGuard(sizes=qwen4_sizes, min_free_reserve=4, p90_decode_tokens=64)
+        single = FullPromptAdmissionGuard(block_size=1152, min_free_reserve=4, p90_decode_tokens=64)
+        # Fresh 2400-token prompt needs 1 Ring + 3 Attn + 4 Mamba = 8 blocks vs 3 single-group blocks
+        self.assertEqual(hybrid.forecast_extra_blocks(2400, 0), 8)
+        self.assertEqual(single.forecast_extra_blocks(2400, 0), 3)
+        # With 11 free blocks and 1 active request (0 extra), single admits but hybrid defers (8+4 > 11)
+        admit_s, _ = single.select_admissions(11, running=[(1000, 1000)], waiting=[(2400, 0)])
+        admit_h, defer_h = hybrid.select_admissions(11, running=[(1000, 1000)], waiting=[(2400, 0)])
+        self.assertEqual(admit_s, [0])
+        self.assertEqual(admit_h, [])
+        self.assertEqual(defer_h, [0])
