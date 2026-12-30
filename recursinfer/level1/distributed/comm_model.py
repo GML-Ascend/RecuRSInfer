@@ -92,6 +92,49 @@ LES_ACLGRAPH_SILICON_ANCHORS: dict[str, dict] = {
     ),
 }
 
+# Externally synced 910C silicon anchors (vllm-ascend#4 + Sticky PrefixDPIndex KVRSILoop,
+# Qwen4-35B-A3B, NPU 3 Dies 6,7, DP=2 x TP=1 LES slots=128, budget=8192) capturing the
+# superlinear synergy between Sticky prefix affinity and FULL_DECODE_ONLY Breakable ACLGraph.
+DP_LES_SYNERGY_SILICON_ANCHORS: dict[str, dict] = {
+    "agent_9session_c32": dict(
+        label="Shuffled 9-Session Agent (216 req, c=32 = 16/Die == graph_cap)",
+        provenance="external_vllm_ascend_pr4_kvrsiloop_910c",
+        dp_size=2,
+        les_slots=128,
+        graph_cap=16,
+        batch_seqs=32,
+        avg_prompt_tokens=2048,
+        avg_output_tokens=128,
+        round_robin=dict(
+            tok_s=103.50, ttft_p95_ms=4317.0, tpot_p50_ms=240.0, hit_rate=0.8759,
+        ),
+        sticky_slack_1_0=dict(
+            tok_s=345.25, speedup_vs_rr=3.34, goodput_rps=10.74, goodput_gain=3.98,
+            ttft_p95_ms=1392.0, tpot_p50_ms=48.1, hit_rate=0.9555,
+            rank_counts=[112, 104], preemptions=0, score_s=3.6459,
+        ),
+        sticky_slack_2_5=dict(
+            tok_s=304.63, rank_counts=[119, 97],
+            note="skew occasionally exceeds bs=16 graph_cap, triggering eager overflow",
+        ),
+    ),
+    "big_batch_15tenant_c96": dict(
+        label="Shuffled 15-Tenant Big-Batch (180 req, c=96 = 48/Die > graph_cap)",
+        provenance="external_vllm_ascend_pr4_kvrsiloop_910c",
+        dp_size=2,
+        les_slots=128,
+        graph_cap=16,
+        batch_seqs=96,
+        avg_prompt_tokens=1536,
+        avg_output_tokens=128,
+        round_robin=dict(tok_s=196.99),
+        sticky_slack_1_0=dict(
+            tok_s=223.43, speedup_vs_rr=1.134, goodput_gain_pct=36.1,
+            ttft_p95_delta_pct=-22.8, score_s=1.2424,
+        ),
+    ),
+}
+
 
 # Ascend 910C/A3 + Qwen4-35B-A3B empirical preset fitted against RecuRSInfer
 # wave-barrier bench sweeps (bench-v2 @ 8192 and sweep-q4-05 @ 4096):
@@ -309,6 +352,7 @@ class StepCost:
     predicted_ttft_ms: float
     bottleneck: str  # "memory_bw" | "compute" | "communication"
     les_aclgraph_regime: str = "not_applicable"  # "not_applicable" | "full_decode_aclgraph" | "capture_overflow" | "eager_fallback"
+    les_graph_cap: int = 0
 
     def describe(self) -> dict:
         return asdict(self)
@@ -357,11 +401,23 @@ def predict_plan_performance(
     les_sparse_pipeline: bool = False,
     les_lookahead: int = 0,
     les_compile_mode: int = 0,
+    prefix_hit_rate: float | None = None,
+    skew_overflow_fraction: float = 0.0,
     params: CommParams = CommParams(),
 ) -> StepCost:
-    """Predict prefill/decode step time, throughput (tok/s), TTFT, and TPOT via Roofline + HCCL."""
+    """Predict prefill/decode step time, throughput (tok/s), TTFT, and TPOT via Roofline + HCCL.
+
+    When ``prefix_hit_rate`` is supplied (in ``[0, 1]``), models both effective prefill token
+    reduction and mixed-batch ``FULL_DECODE_ONLY`` ACLGraph breaking caused by uncached prefix
+    misses colliding with in-flight decode steps.  ``skew_overflow_fraction`` (in ``[0, 1]``)
+    models the fraction of decode steps where loose DP load slack pushes a die above
+    ``graph_cap = les_slots // top_k`` (e.g. ``slack=2.5`` overflowing ``bs=16`` on 910C LES).
+    """
     check(batch_seqs >= 1 and avg_prompt_tokens >= 1 and avg_output_tokens >= 1, "Invalid workload")
     check(chunk_budget >= 128, "chunk_budget must be >= 128")
+    if prefix_hit_rate is not None:
+        check(0.0 <= float(prefix_hit_rate) <= 1.0, "prefix_hit_rate must be in [0, 1]")
+    check(0.0 <= float(skew_overflow_fraction) <= 1.0, "skew_overflow_fraction must be in [0, 1]")
 
     seqs_per_dp = max(1.0, batch_seqs / max(1, dp))
     eff_hbm_bytes_per_ms = hardware.hbm_bw_gbps * params.hbm_bw_efficiency * 1e6
@@ -402,22 +458,30 @@ def predict_plan_performance(
     # Requires sparse_pipeline=False, lookahead=0, mode=0 and seqs_per_dp*top_k <= les_slots.
     les_regime = "not_applicable"
     les_decode_mult = 1.0
+    graph_cap = 0
     if les_slots > 0 and model.supports_les:
-        max_capture_bs = model.les_aclgraph_max_batch(les_slots)
+        graph_cap = model.les_aclgraph_max_batch(les_slots)
         les_constraints_ok = bool(
             les_aclgraph
             and not les_sparse_pipeline
             and int(les_lookahead) == 0
             and int(les_compile_mode) == 0
-            and max_capture_bs >= 1
+            and graph_cap >= 1
         )
-        if les_constraints_ok and seqs_per_dp <= max_capture_bs:
+        if les_constraints_ok and seqs_per_dp <= graph_cap:
             les_regime = "full_decode_aclgraph"
-            les_decode_mult = params.les_aclgraph_decode_factor
-        elif les_constraints_ok and seqs_per_dp > max_capture_bs:
+            # Even when nominal seqs_per_dp <= graph_cap, loose DP slack (e.g. slack=2.5)
+            # can skew a die past bs=graph_cap on a fraction of steps, incurring overflow cost.
+            skew_ov = float(skew_overflow_fraction)
+            les_decode_mult = params.les_aclgraph_decode_factor * (
+                1.0 + (params.les_overflow_penalty - 1.0) * skew_ov
+            )
+            if skew_ov > 0.0:
+                eager_frac = max(eager_frac, round(0.55 * skew_ov, 4))
+        elif les_constraints_ok and seqs_per_dp > graph_cap:
             les_regime = "capture_overflow"
             # Above bs = slots/top_k, graph capture overflows to hybrid eager execution.
-            overflow_ratio = min(1.0, (seqs_per_dp - max_capture_bs) / max(1.0, 2.0 * max_capture_bs))
+            overflow_ratio = min(1.0, (seqs_per_dp - graph_cap) / max(1.0, 2.0 * graph_cap))
             les_decode_mult = params.les_aclgraph_decode_factor * (
                 1.0 + (params.les_overflow_penalty - 1.0) * overflow_ratio
             )
@@ -427,11 +491,33 @@ def predict_plan_performance(
             les_decode_mult = params.les_aclgraph_decode_factor * params.les_eager_penalty
             eager_frac = max(eager_frac, 0.85)
 
+    # Prefix-miss mixed-batch graph-breaking model (when prefix_hit_rate is provided):
+    # Uncached prefix misses inject chunked-prefill steps that mix with in-flight decode
+    # batches and break FULL_DECODE_ONLY ACLGraph into eager execution.
+    eff_prompt_tokens = float(avg_prompt_tokens)
+    miss_graph_mult = 1.0
+    if prefix_hit_rate is not None:
+        miss_rate = max(0.0, min(1.0, 1.0 - float(prefix_hit_rate)))
+        # Keep minimum 16 tokens for the non-cached user suffix / turn tail.
+        eff_prompt_tokens = max(16.0, float(avg_prompt_tokens) * miss_rate)
+        if aclgraph_full_decode and les_regime == "full_decode_aclgraph":
+            # Expected miss arrivals per active decode batch on this die.
+            miss_pressure = miss_rate * min(seqs_per_dp, float(graph_cap or seqs_per_dp))
+            miss_break_frac = min(0.85, 1.0 - math.exp(-0.95 * miss_pressure))
+            eager_frac = max(eager_frac, round(miss_break_frac, 4))
+            # Mixed-batch graph breaks amplify decode step latency up to ~3.5x on 910C LES.
+            miss_graph_mult = 1.0 + 2.6 * miss_break_frac
+        elif aclgraph_full_decode and les_regime == "capture_overflow":
+            # Already above graph_cap: prefix misses still add modest mixed-batch stall (~0.25x).
+            miss_break_frac = min(0.85, 0.45 + 0.40 * miss_rate)
+            eager_frac = max(eager_frac, round(miss_break_frac, 4))
+            miss_graph_mult = 1.0 + 0.25 * miss_rate
+
     # Extra fixed runtime/host scheduling floor per decode step (~8 ms on vLLM-Ascend).
-    decode_step_ms = (dec_roof_ms + 0.85 * dec_comm_ms + 8.0) * eager_mult * les_decode_mult
+    decode_step_ms = (dec_roof_ms + 0.85 * dec_comm_ms + 8.0) * eager_mult * les_decode_mult * miss_graph_mult
 
     # --- Prefill step (chunked at min(chunk_budget, total prompt tokens on DP rank)) ---
-    prefill_toks_per_step = min(float(chunk_budget), seqs_per_dp * avg_prompt_tokens)
+    prefill_toks_per_step = min(float(chunk_budget), seqs_per_dp * eff_prompt_tokens)
     pf_weight_bytes = _active_params_per_rank_bytes(
         model, tp, ep, prefill_toks_per_step, les_slots=les_slots
     )
@@ -446,7 +532,7 @@ def predict_plan_performance(
     prefill_step_ms = (max(pf_mem_ms, pf_comp_ms) + 0.85 * pf_comm_ms + 12.0) * (1.0 + 0.25 * eager_frac)
 
     # Wave-level total time for `batch_seqs` requests (prefill chunks + output decode steps).
-    total_prefill_tokens_rank = seqs_per_dp * avg_prompt_tokens
+    total_prefill_tokens_rank = seqs_per_dp * eff_prompt_tokens
     prefill_steps = max(1.0, math.ceil(total_prefill_tokens_rank / max(1.0, prefill_toks_per_step)))
     wave_ms = prefill_steps * prefill_step_ms + avg_output_tokens * decode_step_ms
     total_output_tokens = batch_seqs * avg_output_tokens
@@ -483,6 +569,7 @@ def predict_plan_performance(
         predicted_ttft_ms=round(predicted_ttft_ms, 3),
         bottleneck=bottleneck,
         les_aclgraph_regime=les_regime,
+        les_graph_cap=graph_cap,
     )
 
 
@@ -682,5 +769,101 @@ def calibrate_les_aclgraph(
         sub1k_dp2_les_pred_tok_s=dp2_les_sub1k.predicted_tok_s,
         sub1k_tp2_pred_tok_s=tp2_sub1k.predicted_tok_s,
         rows=rows,
+    )
+
+
+def evaluate_dp_les_synergy(
+    model: ModelSpec,
+    hardware: HardwareSpec,
+    params: CommParams = ASCEND_910C_QWEN4_STEADY_STATE,
+) -> dict:
+    """Evaluate coupled Sticky prefix affinity + LES Breakable ACLGraph superlinear synergy.
+
+    Reproduces the two key phenomena from external 910C ``vllm-ascend#4`` + Sticky
+    ``PrefixDPIndex`` runs:
+    1. At ``c=32 = 16/Die == graph_cap``, reducing prefix miss rate (87.59% -> 95.55%)
+       while keeping ``slack=1.0`` avoids ``FULL_DECODE_ONLY`` mixed-batch graph breaks
+       and graph-cap overflow, yielding strong superlinear throughput/TPOT gain over RR
+       and outperforming loose ``slack=2.5`` (which occasionally overflows ``bs=16``).
+    2. At ``c=96 = 48/Die > graph_cap``, both dies already operate in ``capture_overflow``,
+       so Sticky(``slack=1.0``) still beats RR linearly (~10-20%) via prefix prefill savings.
+    """
+    from .topology import ascend_a3_topology
+
+    topo2 = ascend_a3_topology(num_dies=2, devices="0,1")
+    a32 = DP_LES_SYNERGY_SILICON_ANCHORS["agent_9session_c32"]
+    rr32 = predict_plan_performance(
+        model, hardware, topo2, (("0",), ("1",)),
+        plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+        batch_seqs=32, avg_prompt_tokens=a32["avg_prompt_tokens"],
+        avg_output_tokens=a32["avg_output_tokens"], chunk_budget=8192,
+        les_slots=128, les_aclgraph=True,
+        prefix_hit_rate=a32["round_robin"]["hit_rate"],
+        skew_overflow_fraction=0.0,
+        params=params,
+    )
+    st10 = predict_plan_performance(
+        model, hardware, topo2, (("0",), ("1",)),
+        plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+        batch_seqs=32, avg_prompt_tokens=a32["avg_prompt_tokens"],
+        avg_output_tokens=a32["avg_output_tokens"], chunk_budget=8192,
+        les_slots=128, les_aclgraph=True,
+        prefix_hit_rate=a32["sticky_slack_1_0"]["hit_rate"],
+        skew_overflow_fraction=0.0,
+        params=params,
+    )
+    # Loose slack=2.5 ([119, 97] skew) pushes hotter die past bs=16 graph_cap ~22% of steps.
+    st25 = predict_plan_performance(
+        model, hardware, topo2, (("0",), ("1",)),
+        plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+        batch_seqs=32, avg_prompt_tokens=a32["avg_prompt_tokens"],
+        avg_output_tokens=a32["avg_output_tokens"], chunk_budget=8192,
+        les_slots=128, les_aclgraph=True,
+        prefix_hit_rate=a32["sticky_slack_1_0"]["hit_rate"],
+        skew_overflow_fraction=0.22,
+        params=params,
+    )
+
+    a96 = DP_LES_SYNERGY_SILICON_ANCHORS["big_batch_15tenant_c96"]
+    rr96 = predict_plan_performance(
+        model, hardware, topo2, (("0",), ("1",)),
+        plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+        batch_seqs=96, avg_prompt_tokens=a96["avg_prompt_tokens"],
+        avg_output_tokens=a96["avg_output_tokens"], chunk_budget=8192,
+        les_slots=128, les_aclgraph=True,
+        prefix_hit_rate=0.60,
+        params=params,
+    )
+    st96 = predict_plan_performance(
+        model, hardware, topo2, (("0",), ("1",)),
+        plan_spec="dp2-tp1-les", tp=1, dp=2, ep=0,
+        batch_seqs=96, avg_prompt_tokens=a96["avg_prompt_tokens"],
+        avg_output_tokens=a96["avg_output_tokens"], chunk_budget=8192,
+        les_slots=128, les_aclgraph=True,
+        prefix_hit_rate=0.88,
+        params=params,
+    )
+    return dict(
+        provenance="external_vllm_ascend_pr4_kvrsiloop_910c",
+        graph_cap=st10.les_graph_cap,
+        c32=dict(
+            rr_tok_s=rr32.predicted_tok_s,
+            rr_eager_frac=rr32.aclgraph_eager_fraction,
+            sticky_slack_1_0_tok_s=st10.predicted_tok_s,
+            sticky_slack_1_0_eager_frac=st10.aclgraph_eager_fraction,
+            sticky_slack_2_5_tok_s=st25.predicted_tok_s,
+            sticky_slack_2_5_eager_frac=st25.aclgraph_eager_fraction,
+            speedup_slack1_vs_rr=round(st10.predicted_tok_s / max(1e-9, rr32.predicted_tok_s), 3),
+            tpot_ratio_rr_vs_slack1=round(rr32.predicted_tpot_ms / max(1e-9, st10.predicted_tpot_ms), 3),
+            slack1_beats_slack25=(st10.predicted_tok_s > st25.predicted_tok_s),
+            slack1_beats_rr=(st10.predicted_tok_s > rr32.predicted_tok_s),
+        ),
+        c96=dict(
+            regime=st96.les_aclgraph_regime,
+            rr_tok_s=rr96.predicted_tok_s,
+            sticky_slack_1_0_tok_s=st96.predicted_tok_s,
+            speedup_slack1_vs_rr=round(st96.predicted_tok_s / max(1e-9, rr96.predicted_tok_s), 3),
+            sticky_beats_rr=(st96.predicted_tok_s > rr96.predicted_tok_s),
+        ),
     )
 

@@ -3,6 +3,7 @@ from unittest import TestCase
 from recursinfer.level1.distributed.comm_model import (
     ASCEND_910C_QWEN4_CALIBRATED,
     ASCEND_910C_QWEN4_STEADY_STATE,
+    DP_LES_SYNERGY_SILICON_ANCHORS,
     LES_ACLGRAPH_SILICON_ANCHORS,
     CommParams,
     all_reduce_ms,
@@ -10,6 +11,7 @@ from recursinfer.level1.distributed.comm_model import (
     calibrate_comm_params,
     calibrate_les_aclgraph,
     estimate_step_comm,
+    evaluate_dp_les_synergy,
     les_offload_ms,
     predict_plan_performance,
     zipf_skew_factor,
@@ -165,6 +167,19 @@ class CommModelTests(TestCase):
             les_slots=128, les_aclgraph=True, params=ASCEND_910C_QWEN4_CALIBRATED,
         )
         self.assertEqual(in_graph.les_aclgraph_regime, "full_decode_aclgraph")
+        self.assertEqual(in_graph.les_graph_cap, 16)
         self.assertEqual(bad_sparse.les_aclgraph_regime, "eager_fallback")
         self.assertEqual(overflow.les_aclgraph_regime, "capture_overflow")
         self.assertGreater(in_graph.predicted_tok_s, bad_sparse.predicted_tok_s * 1.8)
+
+    def test_dp_les_superlinear_synergy_prefix_miss_and_graph_cap(self):
+        self.assertIn("agent_9session_c32", DP_LES_SYNERGY_SILICON_ANCHORS)
+        syn = evaluate_dp_les_synergy(QWEN4_35B_A3B, ASCEND_910C_A3, ASCEND_910C_QWEN4_STEADY_STATE)
+        self.assertEqual(syn["graph_cap"], 16)
+        self.assertTrue(syn["c32"]["slack1_beats_rr"])
+        self.assertTrue(syn["c32"]["slack1_beats_slack25"])
+        # Superlinear synergy at c=32 == 16/Die beats linear gain at c=96 == 48/Die.
+        self.assertGreater(syn["c32"]["speedup_slack1_vs_rr"], syn["c96"]["speedup_slack1_vs_rr"])
+        self.assertGreater(syn["c32"]["rr_eager_frac"], syn["c32"]["sticky_slack_1_0_eager_frac"])
+        self.assertEqual(syn["c96"]["regime"], "capture_overflow")
+        self.assertTrue(syn["c96"]["sticky_beats_rr"])
