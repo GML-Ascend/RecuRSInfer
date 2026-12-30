@@ -168,7 +168,7 @@ Building on the initial 3-layer full-stack E2E run above, we implemented and ver
    - **Fast-Path A (`slots_full`)**: When `len(live) >= slot_cap` and `cow_guard == 0`, bypasses all trie/guard work in `<5 µs`.
    - **Fast-Path B (`low_pressure`, `cap > 128`, `free >= 50%`, `util < 40%`)**: Always skips heavy sub-block CoW & `full_guard` (cannot trigger at `<40%` util), and adaptively gates `prefix_groups` on deep cold-burst queues (`len(pending) > 6 and pending_hit_ratio < 0.55`) so sibling-prefix packing stays active for multi-turn Agent while preventing cold-anchor fragmentation on Big-Batch bursts.
 2. **Live `LESMissReader` Socket Bridge + Upstream `instance_id` Drift Fix**:
-   - Wired PR #6 `LESMissReader` (` vllm-tiered-{instance_id}`) into PR #7 `KVBridge.read_expert_miss_rate()`.
+   - Wired PR #6 `LESMissReader` (`\0vllm-tiered-{instance_id}`) into PR #7 `KVBridge.read_expert_miss_rate()`.
    - Diagnosed an upstream `vllm` / `vllm-ascend#4` silent mismatch: `VllmConfig.__post_init__` generates `instance_id = f"{time.time_ns()}"`, causing `NPUModelRunner` (`MissReporter`) and `ReplayScheduler` (`LESMissReader` / `Admission`) created ~127s apart to bind different socket names. Adding deterministic `RSI_LES_INSTANCE_ID` aligned both endpoints immediately.
 
 | Variant (2-Die `dp2-tp1-les` + ACLGraph) | Agent `c=32` (`tok/s` / `TPOT P50` / `Correct`) | Big-Batch `c=48` (`tok/s` / `TPOT P50` / `TTFT P95`) | `select_mean_us` (`rep0/rep1`) | Live `LES` Telemetry (`samples` / `med` / `max` miss) | Formal Invariants |
