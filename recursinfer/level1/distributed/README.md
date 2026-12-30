@@ -952,6 +952,7 @@ python tools/scope.py --check
 python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 2
 python -m recursinfer.level1.distributed.cli plan --model Qwen4-35B-A3B --dies 8
 python -m recursinfer.level1.distributed.cli dp-sim --dp 2 --policy prefix_sticky
+python -m recursinfer.level1.distributed.cli dp-sim --dp 2 --aclgraph-cap 16 --slack-sweep
 python -m recursinfer.level1.distributed.cli pd-solve --dies 8 --decode-mode auto
 python -m recursinfer.level1.distributed.cli les-cal
 python -m recursinfer.level1.distributed.cli prereg --dataset drain11
@@ -1018,17 +1019,25 @@ python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --
 5. **真机目录形式化不变量审计（`cli.py audit-dir --dir /workspace/runs/l1-dist-v2`，RC=0）**：
    - 远端真机目录 `10 / 10` PASS，升级后本地实测产物目录全量审计（含 `INV-9B` `bench` 报告代数守恒与 `INV-11` LES Breakable ACLGraph 校准）**12 / 12 PASS**；相关证据快照与 SHA-256 溯源已固化至 `data/golden_l1_dist.json`（`silicon_v2` 与 `les_aclgraph_910c` 节点）并纳入 `tests/test_l1_dist_audit.py` 离线回归。
 
-### 11.3 `vllm-ascend#4` 单 Die `TP=1 LES` + `FULL_DECODE_ONLY` Breakable ACLGraph 校准与多卡建模
+### 11.3 `vllm-ascend#4` 单 Die `TP=1 LES` + Breakable ACLGraph 与 Sticky DP 超线性协同建模（外部同步 910C 锚点）
 
-同步吸纳 910C 上 `vllm-ascend#4` 单 Die `TP=1 LES (slots=128)` 解除 `--enforce-eager` 的真机突破，将 `tp1-les` 与 `dp2/4/8-tp1-les` 的 **Breakable `FULL_DECODE_ONLY` ACLGraph** 正式纳入 `hardware.py`、`plan.py`、`comm_model.py`、`planner.py`、`pd_model.py` 与 `INV-11` 形式化审计：
+> **数据来源严格区分声明**：本节锚点为同组在昇腾 910C（含 `vllm-ascend#4` LES Breakable ACLGraph 补丁与 Sticky `PrefixDPIndex` 闭环 `KVRSILoop`）上的实测同步数据（标定来源标记为 `external_vllm_ascend_pr4_910c` / `external_vllm_ascend_pr4_kvrsiloop_910c`），与 §11.2 本 PR 在通用 0.35.0rc1 容器上独立自测的 4 项真机产物严格区分。
 
-- **关键约束建模**：`sparse_pipeline=False`、`lookahead=0`、`mode=0`，且满足 **`num_tokens * top_k <= num_device_experts`**（128 槽位 / top-8 → 最大捕获并发 `bs = 16`，捕获 `bs = [1, 2, 4, 8, 12, 16]` 共 6 个 FULL Decode 图，仅占 **`0.22 GiB`** HBM，191/192 正确、0 抢占）。
-- **三档 910C 实测锚点与成本模型校准**（`cli.py les-cal`，加速比 MAPE **`3.96%`**，区间分类 `3/3` 精确命中）：
+1. **单 Die `TP=1 LES (slots=128)` Breakable `FULL_DECODE_ONLY` ACLGraph 标定**：
+   - **关键约束**：`sparse_pipeline=False`、`lookahead=0`、`mode=0`，且 **`num_tokens * top_k <= num_device_experts`**（`graph_cap = 128 // 8 = 16`，捕获 `bs = [1, 2, 4, 8, 12, 16]` 共 6 个 FULL Decode 图，仅占 **`0.22 GiB`** HBM，191/192 正确、0 抢占）。
+   - **双口径预设**：`ASCEND_910C_QWEN4_CALIBRATED` 面向 RecuRSInfer `bench` 短波次（MAPE `3.13% / 5.09%`）；`ASCEND_910C_QWEN4_STEADY_STATE` 面向 128-tok 稳态连续批处理，同时对齐三档外部锚点的相对加速比（MAPE **`3.81%`**）与单 Die 绝对 tok/s（MAPE **`8.94%`**），并复现 Sub-1K 下双 Die `dp2-tp1-les` 反超非 LES `TP=2`（`244.22 > 242.56`）：
 
-| 场景锚点 | 每 Die 并发 | 区间分类 | Eager 1-Die tok/s | ACLGraph 1-Die tok/s | 双 Die 等效 tok/s | 实测加速比 | 模型预测加速比 |
-|---|---:|---|---:|---:|---:|---:|---:|
-| `2.5K Agent` | 8 (`≤ 16`) | `full_decode_aclgraph` | 44.25 | **92.28** | **184.56** | **2.09×** | 1.93× |
-| `Sub-1K` | 12 (`≤ 16`) | `full_decode_aclgraph` | 61.56 | **122.11** | **244.22**（超非 LES `TP=2` 的 242.56） | **1.98×** | 2.04× |
-| `c=48` 高并发 | 48 (`> 16`) | `capture_overflow` | 139.05 | **154.31** | **308.62** | **1.11×** | 1.12× |
+| 场景锚点（外部 `vllm-ascend#4`） | 每 Die 并发 | 区间分类 | Eager 1-Die | ACLGraph 1-Die | 稳态预测 1-Die | 双 Die 等效 | 实测加速比 | 预测加速比 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `agent_2_5k` | 8 (`≤ 16`) | `full_decode_aclgraph` | 44.25 | **92.28** | 84.36 | **184.56** | **2.085×** | 1.94× |
+| `sub_1k` | 12 (`≤ 16`) | `full_decode_aclgraph` | 61.56 | **122.11** | 127.99 | **244.22**（超 `TP=2` 242.56） | **1.984×** | 2.06× |
+| `high_c48` | 48 (`> 16`) | `capture_overflow` | 139.05 | **154.31** | 179.02 | **308.62** | **1.110×** | 1.12× |
 
-- **多卡集群规划与延迟一致性修复**：同步修正 `hardware.py` 多卡主机内存按卡线性扩展（8-Die / 4 卡 `Qwen4-35B-A3B` 从 `0/6` 修复为 **`6/6` 全部可行**）、`comm_model.py` 校准态 TTFT/TPOT 与吞吐量纲一致性、`migrate.py` 通用适配器 `RSI_QWEN4` 环境隔离与分层抽样、`rsi_bench.py` `--preflight` 预检及 `cli.py` 全命令闭环。
+2. **`DP=2 × TP=1 LES (slots=128)` + `Sticky PrefixDPIndex` 超线性协同建模**：
+   - 外部 910C 实测（NPU 3 Dies 6,7，`budget=8192`）：
+     - **乱序 9-Session Agent（`216 req, c=32 = 16/Die == graph_cap`）**：RR `103.50 tok/s`（TPOT P50 `240.0 ms`, 命中 `87.59%`）→ **Sticky (`slack=1.0`) `345.25 tok/s`（`3.34×`）**、Goodput `10.74 req/s`（`3.98×`）、TTFT P95 `1,392 ms`（`−67.8%`）、TPOT P50 **`48.1 ms`（`−79.9%`, `5.0×`）**、命中 `95.55%`、均衡 `[112, 104]`、0 抢占；而 **`slack=2.5`** 因偏斜 `[119, 97]` 偶尔顶破 `bs=16` 图上限反跌至 `304.63 tok/s`。
+     - **乱序 15-Tenant Big-Batch（`180 req, c=96 = 48/Die > graph_cap`）**：RR `196.99` → Sticky (`slack=1.0`) `223.43 tok/s`（`+13.4%`）、Goodput `+36.1%`、TTFT P95 `−22.8%`。
+   - **本 PR 落地**：
+     - `comm_model.predict_plan_performance()` 新增 `prefix_hit_rate` 与 `skew_overflow_fraction`，将 `graph_cap = les_slots // top_k` 与前缀 Miss 引发的 `FULL_DECODE_ONLY` 混批断图直接建入 `eager_frac`；`evaluate_dp_les_synergy()` 验证 `c=32` 超线性放大与 `slack=1.0 > slack=2.5 > RR`。
+     - `dp_router.simulate_dp_routing()` / `StickyDPPrefixRouter` 新增可选 `aclgraph_decode_cap`（缺省 `None` 100% 兼容旧测试）、修复溢出路径的物理 KV 命中计数与 `load_slack` 序列数单位；`recommend_dp_router_config("dp2-tp1-les")` 显式推荐 **`policy="prefix_sticky", load_slack=1.0, aclgraph_decode_cap=16`** 并注入 `planner.recommend_plan()` 与 `INV-11` 形式化审计。
+     - 同步修复 `pool.locked_action_of()` 未解包嵌套 `locked["train"]` 的 bug、`pool.markdown()` 补全扩展统计展示、`cli.py dp-sim` 支持 `--policy` / `--aclgraph-cap` / `--slack-sweep`、`bench.sweep()` 落盘 `chunk_budget`。

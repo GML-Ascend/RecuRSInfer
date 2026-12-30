@@ -3117,6 +3117,7 @@
     "calibration": {
       "model": "Qwen4-35B-A3B",
       "hardware": "ascend-910c-a3",
+      "anchor_provenance": "external_vllm_ascend_pr4_910c",
       "max_capture_bs": 16,
       "capture_sizes": [
         1,
@@ -3127,11 +3128,12 @@
         16
       ],
       "graph_memory_gb": 0.22,
-      "speedup_mape": 0.0396,
+      "speedup_mape": 0.0381,
+      "abs_tok_s_mape": 0.1012,
       "all_regimes_match": true,
       "sub1k_dp2_les_beats_tp2": true,
-      "sub1k_dp2_les_pred_tok_s": 123.011,
-      "sub1k_tp2_pred_tok_s": 117.062,
+      "sub1k_dp2_les_pred_tok_s": 255.979,
+      "sub1k_tp2_pred_tok_s": 229.009,
       "rows": [
         {
           "anchor": "agent_2_5k",
@@ -3142,10 +3144,12 @@
           "regime_match": true,
           "measured_eager_1die": 44.25,
           "measured_aclgraph_1die": 92.28,
+          "predicted_aclgraph_1die": 84.361,
+          "abs_tok_s_rel_error": -0.0858,
           "measured_2die_eq": 184.56,
           "measured_speedup": 2.0854,
-          "predicted_speedup": 1.9264,
-          "speedup_rel_error": -0.0762
+          "predicted_speedup": 1.9203,
+          "speedup_rel_error": -0.0792
         },
         {
           "anchor": "sub_1k",
@@ -3156,10 +3160,12 @@
           "regime_match": true,
           "measured_eager_1die": 61.56,
           "measured_aclgraph_1die": 122.11,
+          "predicted_aclgraph_1die": 127.989,
+          "abs_tok_s_rel_error": 0.0481,
           "measured_2die_eq": 244.22,
           "measured_speedup": 1.9836,
-          "predicted_speedup": 2.0437,
-          "speedup_rel_error": 0.0303
+          "predicted_speedup": 2.0439,
+          "speedup_rel_error": 0.0304
         },
         {
           "anchor": "high_c48",
@@ -3170,12 +3176,110 @@
           "regime_match": true,
           "measured_eager_1die": 139.05,
           "measured_aclgraph_1die": 154.31,
+          "predicted_aclgraph_1die": 180.507,
+          "abs_tok_s_rel_error": 0.1698,
           "measured_2die_eq": 308.62,
           "measured_speedup": 1.1097,
-          "predicted_speedup": 1.1233,
-          "speedup_rel_error": 0.0123
+          "predicted_speedup": 1.115,
+          "speedup_rel_error": 0.0048
         }
       ]
+    }
+  },
+  "dp_les_synergy_910c": {
+    "provenance": "external_vllm_ascend_pr4_kvrsiloop_910c",
+    "anchors": {
+      "agent_9session_c32": {
+        "label": "Shuffled 9-Session Agent (216 req, c=32 = 16/Die == graph_cap)",
+        "provenance": "external_vllm_ascend_pr4_kvrsiloop_910c",
+        "dp_size": 2,
+        "les_slots": 128,
+        "graph_cap": 16,
+        "batch_seqs": 32,
+        "avg_prompt_tokens": 2048,
+        "avg_output_tokens": 128,
+        "round_robin": {
+          "tok_s": 103.5,
+          "ttft_p95_ms": 4317.0,
+          "tpot_p50_ms": 240.0,
+          "hit_rate": 0.8759
+        },
+        "sticky_slack_1_0": {
+          "tok_s": 345.25,
+          "speedup_vs_rr": 3.34,
+          "goodput_rps": 10.74,
+          "goodput_gain": 3.98,
+          "ttft_p95_ms": 1392.0,
+          "tpot_p50_ms": 48.1,
+          "hit_rate": 0.9555,
+          "rank_counts": [
+            112,
+            104
+          ],
+          "preemptions": 0,
+          "score_s": 3.6459
+        },
+        "sticky_slack_2_5": {
+          "tok_s": 304.63,
+          "rank_counts": [
+            119,
+            97
+          ],
+          "note": "skew occasionally exceeds bs=16 graph_cap, triggering eager overflow"
+        }
+      },
+      "big_batch_15tenant_c96": {
+        "label": "Shuffled 15-Tenant Big-Batch (180 req, c=96 = 48/Die > graph_cap)",
+        "provenance": "external_vllm_ascend_pr4_kvrsiloop_910c",
+        "dp_size": 2,
+        "les_slots": 128,
+        "graph_cap": 16,
+        "batch_seqs": 96,
+        "avg_prompt_tokens": 1536,
+        "avg_output_tokens": 128,
+        "round_robin": {
+          "tok_s": 196.99
+        },
+        "sticky_slack_1_0": {
+          "tok_s": 223.43,
+          "speedup_vs_rr": 1.134,
+          "goodput_gain_pct": 36.1,
+          "ttft_p95_delta_pct": -22.8,
+          "score_s": 1.2424
+        }
+      }
+    },
+    "model_eval": {
+      "provenance": "external_vllm_ascend_pr4_kvrsiloop_910c",
+      "graph_cap": 16,
+      "c32": {
+        "rr_tok_s": 113.705,
+        "rr_eager_frac": 0.8484,
+        "sticky_slack_1_0_tok_s": 161.927,
+        "sticky_slack_1_0_eager_frac": 0.4916,
+        "sticky_slack_2_5_tok_s": 132.204,
+        "sticky_slack_2_5_eager_frac": 0.4916,
+        "speedup_slack1_vs_rr": 1.424,
+        "tpot_ratio_rr_vs_slack1": 1.407,
+        "slack1_beats_slack25": true,
+        "slack1_beats_rr": true
+      },
+      "c96": {
+        "regime": "capture_overflow",
+        "rr_tok_s": 334.44,
+        "sticky_slack_1_0_tok_s": 389.855,
+        "speedup_slack1_vs_rr": 1.166,
+        "sticky_beats_rr": true
+      }
+    },
+    "recommended_router": {
+      "plan": "dp2-tp1-les",
+      "dp_size": 2,
+      "policy": "prefix_sticky",
+      "load_slack": 1.0,
+      "aclgraph_decode_cap": 16,
+      "kv_spillover_ceiling": 0.88,
+      "rationale": "LES Breakable FULL_DECODE_ONLY ACLGraph (cap=16 seqs/die): tight load_slack=1.0 preserves ~95.5% prefix hit while keeping every die inside bs<=16 graph sweet spot (prevents slack=2.5 skew overflow)."
     }
   }
 }
