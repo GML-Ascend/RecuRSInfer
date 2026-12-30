@@ -38,3 +38,8 @@
 - **联合 `L2-KV × L2-SCHED`（`ep102`，合并 PR #6）**：
   - 未校准 Run 1（水位均 15.4 / 峰 33 块，与 `optimize()` 双重扣减）：`128.88 tok/s`，抢占 `0 / 0`；
   - **校准后 Run 2**（planner 水位上限 `0.08` + `HybridKVAdmissionGuard` + `AIMD` + APC 自动探测 + `ACLGraph >= 4096`）：**`163.84 tok/s`**（`cold 163.77`，+27.1% vs Run 1，+4.02% vs native，+20.83% vs frozen），最差 TPOT **`47.9 ms`**（vs native `86.2 ms`，−44.4%），**抢占清零（`0 / 0`）**，`192/192` 全正确，KPI 门 **7/8**（`no_preemption=True`、`adoption=True`），76 波 / 10,448 真机步 **形式化不变量全通过**。
+- **联合 `L2-KV × L2-SCHED` APC=ON 专项验证（`TP=2 FULL_DECODE_ONLY ACLGraph + APC ON`，`KV_BLOCKS=84`，`budget=8192`，192-req Multi-Turn Agent，合并 PR #6 `49e8ac3`）**：
+  - `native`：`62.80 tok/s`，58 次抢占，TPOT P50 `110.8 ms`，前缀命中 `0.00%`；
+  - `sched_only (BRIDGE=0)`：`72.84 tok/s`，0 抢占，SLO `145/192`，`_select` 总耗时 `0.40 s`；
+  - `joint_fast_fifo`（按请求记忆化 chunk 哈希 + 紧池防幽灵 `cow_guard` + 实测 `full_guard_defers` + 混合 KV `free_slots()` 修复）：**`72.08 tok/s`**（较修前 `59.31` 反弹 `+21.5%` / `+14.8%` vs native），**0 抢占**，SLO `145/192`，TPOT P50 **`48.4 ms`**（全场最优），TTFT P50 `5,259 ms`，`_select` 总耗时降至 `1.10 s`（**17.3× 加速**），7/7 不变量全过；
+  - `joint_fast_lpm`（`rank="lpm"` + `tail_guard=256`）：**`70.78 tok/s`**，**0 抢占**，Mean E2E **`6,563 ms`**（全场最优），真实前缀命中率从 `1.42%` 跃升 **8.2×** 至 **`11.61%`**（sub1k 热命中 `11.41%`），7/7 不变量全过。
