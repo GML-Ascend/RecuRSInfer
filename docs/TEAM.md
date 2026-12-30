@@ -36,7 +36,7 @@
 |---|---|---|---|---|
 | L2-KV | [在线 KV 管理](../recursinfer/level2/kv/) | 卢恩同 | `recursinfer/level2/kv/` `tests/test_l2_kv_*.py` | 已有剩余长度、释放时机和峰值估算。负责容量建议与保留策略，不改物理页格式。 |
 | L2-SCHED | [请求处理与调度](../recursinfer/level2/scheduling/) |  | `recursinfer/level2/scheduling/` `recursinfer/feedback.py` `tests/test_feedback.py` `tests/test_l2_sched_*.py` | 已有排序、准入、合批和等待决策。向引擎适配层返回动作，不直接分配 KV 块。 |
-| L2-STREAM | [多流重叠](../recursinfer/level2/streams/) |  | `recursinfer/level2/streams/` `tests/test_l2_stream_*.py` | 预留。安排已有流之间的依赖、同步和重叠时机。 |
+| L2-STREAM | [多流重叠](../recursinfer/level2/streams/) |  | `recursinfer/level2/streams/` `tests/test_l2_stream_*.py` `tools/graph_memory_report.py` `docs/L2_STREAM_BASELINE_2026-12-28.md` `docs/L2_STREAM_DEV_2026-12-29.md` `docs/L2_STREAM_EXP_2026-12-30.md` | 预留。安排已有流之间的依赖、同步和重叠时机。 |
 | L2-COMM | [FlashComm](../recursinfer/level2/flashcomm/) |  | `recursinfer/level2/flashcomm/` `tests/test_l2_comm_*.py` | 预留。在已准备好的通信路径之间选择，保证各参与进程采用一致动作。 |
 | L2-SPEC | [投机解码](../recursinfer/level2/speculative/) |  | `recursinfer/level2/speculative/` `tests/test_l2_spec_*.py` | 预留。在已有验证路径支持的范围内调整草稿长度或停用投机。 |
 | L2-EPLB | [专家负载均衡](../recursinfer/level2/eplb/) |  | `recursinfer/level2/eplb/` `tests/test_l2_eplb_*.py` | 预留。采集专家负载，提出重映射方案，核算迁移开销。 |
@@ -58,7 +58,7 @@
 | CORE-ENGINE | 引擎接入 |  | `serve.sh` `recursinfer/stage_qwen4.py` `recursinfer/scheduler.py` `recursinfer/utility.py` `tests/test_scheduler.py` `tests/test_utility.py` | 组装启动参数，读取引擎状态，把策略动作写回 vLLM，维护兼容入口。 |
 | CORE-LEARN | [经验学习](EXPERIENCE.md) |  | `recursinfer/experience.py` `recursinfer/experience_*.py` `recursinfer/optimize.py` `recursinfer/decode.py` `tests/test_experience.py` `docs/EXPERIENCE.md` `examples/experience.json` `examples/locked.json` `examples/decode.json` | 管理候选空间、实验编排、历史经验、策略冻结和独立验收。 |
 | CORE-REPLAY | [回放与度量](RUNNING.md) |  | `recursinfer/replay.py` `recursinfer/probe.py` `recursinfer/records.py` `recursinfer/observations.py` `recursinfer/warmup.py` `tests/test_warmup.py` `docs/RUNNING.md` `examples/benchmark.json` | 统一请求、时间戳、指标和回执格式，维护原生对照。 |
-| CORE-REPO | 仓库与报告 |  | `README.md` `LICENSE` `.gitignore` `.gitattributes` `requirements.txt` `docs/TEAM.md` `docs/figures/` `recursinfer/__*.py` `recursinfer/level*/__init__.py` `recursinfer/level3/README.md` `recursinfer/render.py` `recursinfer/templates/` `tests/test_repository.py` `tests/test_scope.py` `tools/scope.py` | 维护目录分工、测试入口、依赖和报告。 |
+| CORE-REPO | 仓库与报告 |  | `README.md` `LICENSE` `.gitignore` `.gitattributes` `requirements.txt` `docs/TEAM.md` `docs/figures/` `docs/RSI_QWEN4_*.md` `recursinfer/__*.py` `recursinfer/level*/__init__.py` `recursinfer/level3/README.md` `recursinfer/render.py` `recursinfer/templates/` `tests/test_repository.py` `tests/test_scope.py` `tests/test_qwen4_lightning_patch.py` `tools/__init__.py` `tools/scope.py` `tools/patch_qwen4_lightning_metadata.py` | 维护目录分工、测试入口、依赖和报告。 |
 
 ## 跨组协作
 
