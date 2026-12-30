@@ -192,3 +192,62 @@ class Qwen4PromptTests(TestCase):
             self.assertEqual(accuracy._shell("hi"), QWEN4_SYSTEM + raw)
         with mock.patch.dict(os.environ, {"RSI_QWEN4": "0"}):
             self.assertEqual(format_prompt(raw), raw)
+
+
+class UpgradedG3G4Tests(TestCase):
+    def test_js_divergence_and_logit_parity_gate(self):
+        p = {"a": -0.05, "b": -3.1, "c": -4.5}
+        q_close = {"a": -0.07, "b": -3.0, "c": -4.4}
+        q_bad = {"a": -1.2, "b": -0.4, "c": -4.0}
+        self.assertAlmostEqual(accuracy.js_divergence(p, p), 0.0, places=9)
+        self.assertAlmostEqual(accuracy.js_divergence(p, q_close), accuracy.js_divergence(q_close, p), places=9)
+
+        ok = accuracy.logit_parity_gate(
+            [dict(id="p0", top_logprobs=p), dict(id="p1", top_logprobs=p)],
+            [dict(id="p0", top_logprobs=q_close), dict(id="p1", top_logprobs=q_close)],
+        )
+        self.assertTrue(ok["passed"])
+        self.assertEqual(ok["top1_rate"], 1.0)
+        self.assertEqual(ok["reference"], "in_engine_logprobs")
+
+        fail = accuracy.logit_parity_gate(
+            [dict(id="p0", top_logprobs=p)],
+            [dict(id="p0", top_logprobs=q_bad)],
+        )
+        self.assertFalse(fail["passed"])
+        self.assertEqual(fail["top1_rate"], 0.0)
+
+    def test_newcombe_wilson_tost_and_stratified_paired(self):
+        # 256 tasks: base 255/256, cand 256/256 (exact migrate-q4-08 real silicon result!)
+        rows = [dict(r, text=r["answer"], ids=[1, 2]) for r in accuracy.tasks()]
+        base_rows = list(rows)
+        base_rows[0] = dict(base_rows[0], text="wrong", ids=[9, 9])
+        sp = accuracy.stratified_paired(base_rows, rows)
+        self.assertTrue(sp["non_inferior"])
+        self.assertTrue(sp["tost"]["passed"])
+        self.assertLess(sp["tost"]["p_value"], accuracy.ALPHA)
+        self.assertEqual(set(sp["per_kind"].keys()), {"digits", "words", "sums"})
+        lo, hi = sp["delta_ci_pp"]
+        self.assertLessEqual(lo, sp["delta_pp"])
+        self.assertGreaterEqual(hi, sp["delta_pp"])
+
+    def test_migrate_run_populates_g3_in_engine_and_g4_stratified(self):
+        tasks = accuracy.tasks()[:8]
+        eval_rows = [dict(t, text=t["answer"], ids=[1, 2]) for t in tasks]
+        logits = [dict(id=t["id"], top_logprobs={"x": -0.1, "y": -2.5}) for t in tasks[:2]]
+
+        def fake_serve(work, view, devices, spec, port, ts, workers, extra_env=None, g3_prompts=0):
+            return dict(models={"data": [{"id": "replay"}]}, rows=eval_rows, metrics=accuracy.score(eval_rows), logits=logits)
+
+        with TemporaryDirectory() as tmp:
+            src = fake_checkpoint(Path(tmp) / "src")
+            out = Path(tmp) / "work"
+            with mock.patch.object(migrate, "stage", fake_stage), mock.patch.object(
+                migrate, "serve_and_score", fake_serve
+            ), mock.patch("builtins.print"):
+                report = migrate.run(out, src, limit=8, parity_plan="dp2-ep2", g3_prompts=2)
+            self.assertTrue(report["passed"])
+            self.assertTrue(report["gates"]["G3"]["passed"])
+            self.assertEqual(report["gates"]["G3"]["prompts"], 2)
+            self.assertTrue(report["gates"]["G4"]["passed"])
+            self.assertIn("tost", report["gates"]["G4"])
