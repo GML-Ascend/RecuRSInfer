@@ -35,6 +35,10 @@ class EplbConfig:
     horizon_steps: int = 64
     imbalance_threshold: float = 0.10
     min_net_gain_us: float = 0.0
+    collection_cost_us: float = 0.0
+    decision_cost_us: float = 0.0
+    prediction_margin_us: float = 0.0
+    max_break_even_steps: int = 0
     migration_bytes_per_expert: int = 0
     decision_timeout_ms: float = 20.0
     phase: str = "all"
@@ -52,7 +56,14 @@ class EplbConfig:
             raise ValueError("phase must be all, prefill, decode or mixed")
         if not 0 <= self.imbalance_threshold:
             raise ValueError("imbalance_threshold must be non-negative")
-        if self.min_net_gain_us < 0 or self.decision_timeout_ms <= 0:
+        if (
+            self.min_net_gain_us < 0
+            or self.collection_cost_us < 0
+            or self.decision_cost_us < 0
+            or self.prediction_margin_us < 0
+            or self.max_break_even_steps < 0
+            or self.decision_timeout_ms <= 0
+        ):
             raise ValueError("gain and timeout values must be non-negative")
         if self.num_logical_experts % self.ep_size:
             raise ValueError("num_logical_experts must be divisible by ep_size")
@@ -85,7 +96,10 @@ class EplbConfig:
                 continue
             if field.type is bool or name in {"enabled", "allow_online_migration"}:
                 values[name] = raw.lower() in {"1", "true", "yes", "on"}
-            elif name in {"imbalance_threshold", "min_net_gain_us", "decision_timeout_ms"}:
+            elif name in {
+                "imbalance_threshold", "min_net_gain_us", "collection_cost_us",
+                "decision_cost_us", "prediction_margin_us", "decision_timeout_ms",
+            }:
                 values[name] = float(raw)
             elif name == "phase":
                 values[name] = raw
