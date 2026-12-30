@@ -83,7 +83,20 @@ EplbController -> SwapOptimizer -> LatencyEvaluator
 
 真实独立层实验通过双 Rank HCCL 交换 `gate_up_proj` 和 `down_proj` 权重，更新逻辑专家到物理槽位的映射，执行相同路由输入，再通过同一回调恢复原映射。交换前后输出最大绝对误差在现有实验中不超过 `1.19e-7`。
 
-## 4. 工程文件
+## 4. 技术参考与实现来源
+
+| 项目 | 参考机制 | 本项目采用方式 | 链接 |
+|---|---|---|---|
+| MoEving | 硬件时延感知布局评估、`peek_swap`/`apply_swap` 思路、有限预算搜索 | 采用增量候选评价和收益筛选，Ascend 参数使用本机实测数据 | [论文](https://arxiv.org/abs/2612.37069) · [源码](https://github.com/myonie-git/moeving) |
+| MoETuner | 专家计算和通信代价联合优化 | 将通信和计算关键路径纳入候选评分 | [论文](https://arxiv.org/abs/2502.06643) |
+| FreeBalance | 迁移数量约束和迁移成本过滤 | 参考限制交换数量和回本周期 | [论文](https://arxiv.org/abs/2608.14205) |
+| vLLM | FusedMoE 和专家并行运行时 | 作为上游模型执行框架 | [源码](https://github.com/vllm-project/vllm) |
+| vLLM-Ascend | Ascend EPLB、Grouped MatMul、HCCL Dispatch/Combine | 复用算子和权重布局约定，独立层路径已调用真实 Ascend 算子 | [源码](https://github.com/vllm-project/vllm-ascend) |
+| RecuRSInfer | RSI 调度、经验和性能回放接口 | 接入 L2-EPLB 控制器和 JSONL 实测反馈 | [源码](https://github.com/GML-Ascend/RecuRSInfer) |
+
+MoEving、MoETuner 和 FreeBalance 用于算法工程参考。昇腾侧只使用 Ascend 910C 实测计时，不使用 NVIDIA 标定数据。
+
+## 5. 工程文件
 
 | 文件 | 功能 |
 |---|---|
@@ -101,7 +114,7 @@ EplbController -> SwapOptimizer -> LatencyEvaluator
 | `phase3_summary.py` | 原始 JSON 到 CSV 的可复现汇总 |
 | `tests/test_l2_eplb_*.py` | L2-EPLB 专项单元测试 |
 
-## 5. 真机实验环境
+## 6. 真机实验环境
 
 | 配置项 | 实际配置 |
 |---|---|
@@ -118,7 +131,7 @@ EplbController -> SwapOptimizer -> LatencyEvaluator
 
 实验环境副本和模型权重位于工程目录之外的私有位置，提交中只保留环境变量和命令行参数形式的复现说明。
 
-## 6. 实验结果
+## 7. 实验结果
 
 ### 6.1 Grouped MatMul 与 Python 参考路径
 
@@ -162,7 +175,7 @@ EplbController -> SwapOptimizer -> LatencyEvaluator
 
 当前搜索决策仍在控制路径内，约 450–460 ms 的决策时间会使短执行窗口无法获得正净收益。控制器已经保留当前布局并拒绝历史负收益候选，避免把离线单层加速直接误判为在线收益。
 
-## 7. 测试与验收
+## 8. 测试与验收
 
 | 检查项 | 结果 |
 |---|---|
@@ -182,7 +195,7 @@ EplbController -> SwapOptimizer -> LatencyEvaluator
 | 最慢 Rank 平均耗时 | 降低 5% 以上 | 80:20 约降低 0.84%，其他负载回退 | 未达标 |
 | 完整模型输出吞吐 | 提升 3% 以上 | 完整请求尚未通过 | 未验证 |
 
-## 8. 已知边界和复现方式
+## 9. 已知边界和复现方式
 
 本交付没有把 standalone Grouped/HCCL 实验描述为完整 vLLM-Ascend engine 集成。完整 engine 仍需要在匹配的 vLLM-Ascend 版本中接收真实路由状态，在请求排空安全点调用迁移 callback，并由所有 EP Rank 同步刷新专家映射。Qwen4 端到端结果未填入吞吐、TTFT、TPOT 或正确率表格。阶段实验显示，后续应优先异步化候选搜索、复用已验证布局、提高时延模型对通信重叠和 Grouped MatMul 形状的解释能力。
 
