@@ -20,6 +20,7 @@ from statistics import median
 
 from ...replay import SLO, percentile
 from . import bench
+from .pareto import classify_chunk_regimes
 from .plan import plan as make_plan
 
 GAP_MS = 100.0  # inter-token gaps at or above this are prefill-induced stalls
@@ -134,38 +135,49 @@ def summarise(rows, pooled):
     return stats
 
 
-def sweep(out, model, devices="0,1", spec="dp2-ep2", budgets=(4096, 2048, 1024, 512),
-          port=18861, seed=20261223, waves=6, warmup=1, timeout=3600):
+def sweep(out, model, devices="0,1", spec="dp2-ep2", budgets=(8192, 4096, 2048, 1024),
+          port=18861, seed=20261223, waves=6, warmup=1, timeout=3600, preset=None):
     out = Path(out)
     if out.exists():
         raise ValueError(f"Choose a fresh output directory: {out}")
     out.mkdir(parents=True)
+    budgets = resolve_budgets(budgets, preset=preset)
     plan_obj = make_plan(spec, devices)
     wave_traces = bench.traces(seed, waves)
     warm_traces = bench.traces(seed + 900, warmup) if warmup else []
     results, failures = [], []
-    for index, budget in enumerate(budgets):
-        sub = out / ("chunk-" + str(budget))
-        sub.mkdir(parents=True, exist_ok=True)
-        os.environ["MAX_NUM_BATCHED_TOKENS"] = str(budget)
-        try:
-            _, rows = bench.run_plan(
-                sub, model, devices, spec, port + 2 * index, wave_traces, timeout, warm_traces
+    prev_budget_env = os.environ.get("MAX_NUM_BATCHED_TOKENS")
+    try:
+        for index, budget in enumerate(budgets):
+            sub = out / ("chunk-" + str(budget))
+            sub.mkdir(parents=True, exist_ok=True)
+            os.environ["MAX_NUM_BATCHED_TOKENS"] = str(budget)
+            try:
+                _, rows = bench.run_plan(
+                    sub, model, devices, spec, port + 2 * index, wave_traces, timeout, warm_traces
+                )
+            except Exception as error:  # noqa: BLE001 - one bad budget must not hide the others
+                failure = dict(budget=budget, error=str(error)[:500])
+                (sub / "error.json").write_text(json.dumps(failure, indent=2, ensure_ascii=False) + "\n")
+                failures.append(failure)
+                continue
+            stats = summarise(rows, wave_rows(sub))
+            stats["budget"] = budget
+            (sub / "waves.json").write_text(
+                json.dumps(dict(plan=plan_obj.describe(), budget=budget, aggregate=stats, waves=rows), indent=2) + "\n"
             )
-        except Exception as error:  # noqa: BLE001 - one bad budget must not hide the others
-            failure = dict(budget=budget, error=str(error)[:500])
-            (sub / "error.json").write_text(json.dumps(failure, indent=2, ensure_ascii=False) + "\n")
-            failures.append(failure)
-            continue
-        stats = summarise(rows, wave_rows(sub))
-        stats["budget"] = budget
-        (sub / "waves.json").write_text(
-            json.dumps(dict(plan=plan_obj.describe(), budget=budget, aggregate=stats, waves=rows), indent=2) + "\n"
-        )
-        results.append(stats)
+            results.append(stats)
+    finally:
+        if prev_budget_env is None:
+            os.environ.pop("MAX_NUM_BATCHED_TOKENS", None)
+        else:
+            os.environ["MAX_NUM_BATCHED_TOKENS"] = prev_budget_env
+
+    analysis = classify_chunk_regimes(results)
     report = dict(
         model=str(model), devices=devices, plan=plan_obj.describe(), waves=waves, warmup=warmup,
-        seed=seed, gap_ms=GAP_MS, results=results, failures=failures,
+        seed=seed, gap_ms=GAP_MS, budgets=list(budgets), results=results, failures=failures,
+        analysis=analysis,
     )
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     (out / "report.md").write_text(markdown(report))
@@ -173,25 +185,44 @@ def sweep(out, model, devices="0,1", spec="dp2-ep2", budgets=(4096, 2048, 1024, 
 
 
 def markdown(report):
+    analysis = report.get("analysis") or (
+        classify_chunk_regimes(report["results"]) if report.get("results") else None
+    )
+    regimes = (analysis or {}).get("regimes", {})
     lines = [
         "# L1-DIST 分块预算（max_num_batched_tokens）扫描",
         "",
         "计划: `%s`  设备: `%s`  工作负载: %d 批 × 16 条请求（与 bench.sweep 同种子），SLO TTFT %d ms / TPOT %d ms"
         % (report["plan"], report["devices"], report["waves"], SLO[0], SLO[1]),
         "",
-        "| chunk | tok/s | goodput req/s | TTFT p95 ms | TPOT p95 ms | 纯解码步中位 ms | 卡顿次数 | 卡顿均值 ms | 卡顿占比 | 正确 |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| chunk | tok/s | goodput req/s | TTFT p95 ms | TPOT p95 ms | 纯解码步中位 ms | 卡顿次数 | 卡顿均值 ms | 卡顿占比 | 正确 | 区间分类 |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for item in report["results"]:
         g = item["gaps"]
+        regime = regimes.get(int(item["budget"]), regimes.get(str(item["budget"]), "-"))
         lines.append(
-            "| %d | %.2f | %.3f | %.1f | %.1f | %.1f | %d | %.1f | %.1f%% | %d/%d |"
+            "| %d | %.2f | %.3f | %.1f | %.1f | %.1f | %d | %.1f | %.1f%% | %d/%d | %s |"
             % (
                 item["budget"], item["tok_s"], item["goodput"], item["ttft_ms"], item["tpot_ms"],
                 g["pure_median"] or 0.0, g["stall_count"], g["stall_mean"],
-                100.0 * (g["stall_share"] or 0.0), item["correct"], item["total"],
+                100.0 * (g["stall_share"] or 0.0), item["correct"], item["total"], regime,
             )
         )
+    if analysis and analysis.get("recommended_budget") is not None:
+        pareto_front = analysis["pareto"]["frontier"]
+        degraded = analysis["degraded_budgets"]
+        lines += [
+            "",
+            "Pareto 前沿: `%s` | 推荐拐点: **`%d`** | 吞吐最优: `%s` | TTFT 最优: `%s` | ACLGraph 退化区(<4096): `%s`"
+            % (
+                pareto_front,
+                analysis["recommended_budget"],
+                analysis["throughput_optimal"],
+                analysis["ttft_optimal"],
+                degraded,
+            ),
+        ]
     for failure in report["failures"]:
         lines += ["", "启动失败: chunk=%s — %s" % (failure["budget"], failure["error"])]
     return "\n".join(lines) + "\n"
@@ -203,16 +234,18 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--plan", default="dp2-ep2")
     parser.add_argument("--devices", default="0,1")
-    parser.add_argument("--budgets", default="4096,2048,1024,512")
+    parser.add_argument("--budgets", default="8192,4096,2048,1024")
+    parser.add_argument("--preset", default=None, choices=sorted(BUDGET_PRESETS))
     parser.add_argument("--port", type=int, default=18861)
     parser.add_argument("--seed", type=int, default=20261223)
     parser.add_argument("--waves", type=int, default=6)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=3600)
     args = parser.parse_args(argv)
+    budgets = None if args.preset else [int(x) for x in args.budgets.split(",") if x.strip()]
     report = sweep(
         args.out, args.model, devices=args.devices, spec=args.plan,
-        budgets=[int(x) for x in args.budgets.split(",") if x.strip()], port=args.port,
+        budgets=budgets, preset=args.preset, port=args.port,
         seed=args.seed, waves=args.waves, warmup=args.warmup, timeout=args.timeout,
     )
     print(markdown(report))
