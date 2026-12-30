@@ -924,3 +924,35 @@ gates：`tok_gain=False, goodput=False, mean_ms=False, ttft_ms=False, worst_tpot
 1. **让「合并准入」真正生效**：现在 `Feedback.decide` 的 coalesce hold 受 `max(ages) <= wait` 限制（16 条同时到达→age 很快超窗→hold 失效→一有空槽就准入→14 个 prefill 步/wave）。新规则应是「等到 ≥k 个槽位空出来再一次准入」（k=2–3），并允许 age 超过 wait（用 `gain = n*penalty - a*pure` 判定已经含了 delay 成本）。预计 prefill 步 14 → 6–8 → wave 6.58 s → 4.9–5.4 s（**+22%~+34%**）。
 2. **把预算（`max_num_batched_tokens`）从 4096 放到 8192 并让它进 RSI 的动作空间**：4096 时一步最多 3 条长 prompt（3.3k tok），7 槽位需 3 步；8192 可一步装满 7 条（7.7k tok）→ 4 批 × 1 步 = 4 个 prefill 步/wave。注意 native 是同引擎同预算，所以这属于「控制器选配置」的收益，需要同时给 native 相同预算基线才算公平对照（`replay.Policy` 的 `budget <= 4096` 需同时放开）。
 3. **降单次卡顿**：227 ms/步是 aclnn 调度固定开销，policy 层动不了；只能靠 prefill/decode 解耦（PD 分离，需第二张卡）或更少的 prefill 步（即路径 1）。
+
+---
+
+## 11. L1-DIST v2 深度架构升级（严格边界 · 零越界 · 10 条形式化不变量）
+
+在 PR #3（`45a4d85`）合入 `main` 之后，v2 在**100% 严格限定于 `L1-DIST` 独占目录**（`recursinfer/level1/distributed/`、`tests/test_l1_dist_*.py`）的前提下，不改动任何公共文件、不新增任何跨组件 `import`（由 `tests/test_l1_dist_audit.py` AST 静态检查强制守卫），完成了 6 大核心子系统的全面纵深升级：
+
+| 子系统 | 模块 | 核心能力 |
+|---|---|---|
+| ① 启动期拓扑/显存/通信建模与约束求解 | `topology.py`, `hardware.py`, `comm_model.py`, `plan.py`, `planner.py` | Ascend 910C/A3 多 Die 卡内/卡间 HCCS/RoCE 拓扑与卡内优先 TP 放置；Qwen4 6-Group 混合 KV（`Ring + Attn 1152 + 4×Mamba 12288`）与 PLE `/dev/shm` 防溢出建模；Alpha-Beta Ring All-Reduce + Zipf 偏斜 MoE All-to-All + LES Host 卸载 + Roofline 步时预测与实测校准；2/4/8-Die 及 LES 扩展目录与多约束可行性证明器 `FeasibilityProof` |
+| ② Chunked-Prefill Pareto 前沿与 ACLGraph 分析 | `pareto.py`, `chunk_sweep.py`, `bench.py` | N 维非支配排序、NSGA-II 分层、2D 归一化超体积、utopia 拐点提取；`FULL_DECODE_ONLY` ACLGraph `<4096` 退化悬崖自动分类；`chunk_sweep` 扩充 `legacy/pareto/aclgraph_safe/extended` 预设（512..16384）、卡顿连击聚簇与 6 桶直方图；`bench` 集成波次稳定度 CV/漂移斜率与 `comm_model` 实测校准 |
+| ③ 自包含 `dp > 1` 前缀亲和与负载有界路由引擎 | `dp_router.py` | 纯 stdlib 128-token `blake2b` 滚动哈希前缀树 + Dual-EMA 热度（`ema_short=0.9786`, `ema_long=0.999965`）；多 Rank 温主副本防溢出覆盖；可插拔策略（`round_robin`, `least_loaded`, `prefix_sticky`, `power_of_two_prefix`）与离散事件多 Rank 仿真器（Jain 公平度、不均衡比、前缀命中率与 TTFT 收益） |
+| ④ 多模型自动迁移与升级版 G0–G4 验证 | `model_registry.py`, `accuracy.py`, `migrate.py` | 可插拔 G0 适配器注册表（自动识别 `Qwen4-35B-A3B`、`GLM-5.3-Flash` 与通用 HF 权重）；G3 引擎内首 token top-k logprobs / KL / 对称 JS 散度跨计划对齐通道；G4 Newcombe-Wilson 配对差值 CI、TOST 非劣性检验与分层子任务审计 |
+| ⑤ 预注册统计决策引擎与多臂/脆弱性审计 | `stats.py`, `prereg.py`, `pool.py`, `rsi_bench.py` | 纯 stdlib 确定性 Bootstrap 百分位/BCa CI、Leave-One-Out 敏感度、精确 Wilcoxon 符号秩、Holm-Bonferroni 校正、功效与最小样本量曲线、Mann-Kendall 漂移检验；Rule A/B/C 组合穷举功效（精确复现 `drain11` 1331 元组 78.81% 功效与 5.41% 否决率）、门余量与脆弱性剖析、多臂（`train`/`cold`/`frozen`）偏差检验、`rsi_bench` 预检与报告代数守恒校验 |
+| ⑥ 10 条形式化不变量审计器 + 黄金回归数据集 | `audit.py`, `data/golden_l1_dist.json` | 覆盖计划拓扑闭合（INV-1）、显存/PLE 守恒（INV-2）、默认配置逐位一致（INV-3）、8 门代数（INV-4）、批聚合与零泄漏（INV-5）、零抢占与 TPOT 安全（INV-6）、Rule C 代数（INV-7）、G0–G4 单调性（INV-8）、Pareto 非支配与直方图守恒（INV-9）、DP 路由守恒（INV-10）；内置基于 18 轮真实 Qwen4-35B-A3B 真机报告蒸馏的黄金回归基线 |
+
+### 11.1 常用 v2 命令行示例
+
+```bash
+# 全量单测与模块边界审计（含 10 条形式化不变量 + AST 零跨模块依赖检查）
+python -m unittest discover -s tests -q
+python tools/scope.py --check
+
+# 升级版 chunk_sweep（含 8192 Pareto 预设与 ACLGraph 区间分类）
+python -m recursinfer.level1.distributed.chunk_sweep --model <model> --out runs/chunk-v2 --plan dp2-ep2 --preset pareto
+
+# 升级版多模型 migrate（含 G3 引擎内跨计划 logprobs/KL 对齐 + G4 TOST 非劣性）
+python -m recursinfer.level1.distributed.migrate --model <hf_model_dir> --work runs/mig-v2 --plan tp2 --parity-plan dp2-ep2 --g3-prompts 8
+
+# 升级版 pool（含 Bootstrap BCa、LOO、Rule C 与门脆弱性审计）
+python -m recursinfer.level1.distributed.pool --extended runs/ep*/report.json --json runs/pool-ext.json
+```
