@@ -36,7 +36,7 @@
 |---|---|---|---|---|
 | L2-KV | [在线 KV 管理](../recursinfer/level2/kv/) |  | `recursinfer/level2/kv/` `tests/test_l2_kv_*.py` | 已有剩余长度、释放时机和峰值估算。负责容量建议与保留策略，不改物理页格式。 |
 | L2-SCHED | [请求处理与调度](../recursinfer/level2/scheduling/) |  | `recursinfer/level2/scheduling/` `recursinfer/feedback.py` `tests/test_feedback.py` `tests/test_l2_sched_*.py` | 已有排序、准入、合批和等待决策。向引擎适配层返回动作，不直接分配 KV 块。 |
-| L2-STREAM | [多流重叠](../recursinfer/level2/streams/) |  | `recursinfer/level2/streams/` `tests/test_l2_stream_*.py` `tools/graph_memory_report.py` `docs/L2_STREAM_BASELINE_2026-12-28.md` `docs/L2_STREAM_DEV_2026-12-29.md` | 预留。安排已有流之间的依赖、同步和重叠时机。 |
+| L2-STREAM | [多流重叠](../recursinfer/level2/streams/) |  | `recursinfer/level2/streams/` `tests/test_l2_stream_*.py` `tools/graph_memory_report.py` `docs/L2_STREAM_BASELINE_2026-12-28.md` `docs/L2_STREAM_DEV_2026-12-29.md` `docs/L2_STREAM_EXP_2026-12-30.md` | 预留。安排已有流之间的依赖、同步和重叠时机。 |
 | L2-COMM | [FlashComm](../recursinfer/level2/flashcomm/) |  | `recursinfer/level2/flashcomm/` `tests/test_l2_comm_*.py` | 预留。在已准备好的通信路径之间选择，保证各参与进程采用一致动作。 |
 | L2-SPEC | [投机解码](../recursinfer/level2/speculative/) |  | `recursinfer/level2/speculative/` `tests/test_l2_spec_*.py` | 预留。在已有验证路径支持的范围内调整草稿长度或停用投机。 |
 | L2-EPLB | [专家负载均衡](../recursinfer/level2/eplb/) |  | `recursinfer/level2/eplb/` `tests/test_l2_eplb_*.py` | 预留。采集专家负载，提出重映射方案，核算迁移开销。 |
