@@ -42,6 +42,21 @@ class OptimizerTest(unittest.TestCase):
         self.assertTrue(candidate.is_keep_current)
         self.assertEqual(candidate.evaluation.net_gain_us, 0)
 
+    def test_incremental_swap_matches_full_evaluation(self):
+        placement = Placement.round_robin(1, 8, 2)
+        collector = ExpertLoadCollector(1, 8, 2)
+        collector.record(0, 0, [10, 9, 8, 7, 0, 0, 0, 0], step=0)
+        collector.record(0, 1, [0, 0, 0, 0, 6, 5, 4, 3], step=0)
+        snapshot = collector.snapshot()
+        evaluator = LatencyEvaluator(HardwareProfile(expert_token_us=1.0))
+        candidate = placement.swap(0, 0, 7)
+        baseline = evaluator.evaluate(placement, placement, snapshot, horizon_steps=64)
+        fast = evaluator.evaluate_swap(placement, candidate, snapshot, horizon_steps=64, baseline=baseline,
+                                       prepared=evaluator.prepare_incremental(placement, snapshot))
+        full = evaluator.evaluate(placement, candidate, snapshot, horizon_steps=64)
+        self.assertAlmostEqual(fast.after.critical_path_us, full.after.critical_path_us)
+        self.assertAlmostEqual(fast.net_gain_us, full.net_gain_us)
+
 
 if __name__ == "__main__":
     unittest.main()

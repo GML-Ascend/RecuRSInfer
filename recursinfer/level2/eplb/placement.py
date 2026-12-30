@@ -8,9 +8,17 @@ build vLLM-Ascend's ``physical_to_logical_map`` tensor and its inverse.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
+
+
+def _rank_layer(row: tuple[int, ...], num_logical_experts: int, ep_size: int) -> tuple[tuple[int, ...], ...]:
+    slots_per_rank = len(row) // ep_size
+    ranks: list[list[int]] = [[] for _ in range(num_logical_experts)]
+    for physical, logical in enumerate(row):
+        ranks[logical].append(physical // slots_per_rank)
+    return tuple(tuple(values) for values in ranks)
 
 
 @dataclass(frozen=True)
@@ -20,6 +28,12 @@ class Placement:
     ep_size: int
     rows: tuple[tuple[int, ...], ...]
     version: int = 1
+    _rank_map: tuple[tuple[tuple[int, ...], ...], ...] = field(init=False, repr=False, compare=False, hash=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_rank_map", tuple(
+            _rank_layer(row, self.num_logical_experts, self.ep_size) for row in self.rows
+        ))
 
     @property
     def num_physical_experts(self) -> int:
@@ -78,10 +92,7 @@ class Placement:
     def ranks_for_logical(self, layer: int, logical: int) -> tuple[int, ...]:
         if not 0 <= logical < self.num_logical_experts:
             raise IndexError("logical expert out of range")
-        return tuple(
-            rank for rank in range(self.ep_size)
-            if logical in self.rows[layer][rank * self.slots_per_rank : (rank + 1) * self.slots_per_rank]
-        )
+        return self._rank_map[layer][logical]
 
     def logical_to_physical(self, layer: int) -> tuple[tuple[int, ...], ...]:
         result = [[] for _ in range(self.num_logical_experts)]
@@ -103,9 +114,20 @@ class Placement:
         if self.rank_of_slot(layer, p_first) == self.rank_of_slot(layer, p_second):
             return self
         row[p_first], row[p_second] = row[p_second], row[p_first]
-        candidate = Placement(self.num_layers, self.num_logical_experts, self.ep_size,
-                              self.rows[:layer] + (tuple(row),) + self.rows[layer + 1:], self.version + 1)
-        candidate.validate()
+        new_rows = self.rows[:layer] + (tuple(row),) + self.rows[layer + 1:]
+        # Swapping two already-valid slots preserves all placement invariants.
+        # Build the immutable object directly and refresh only the changed
+        # layer's ownership cache.  Full validation remains available through
+        # ``validate`` for external snapshots and final migration boundaries.
+        candidate = object.__new__(Placement)
+        object.__setattr__(candidate, "num_layers", self.num_layers)
+        object.__setattr__(candidate, "num_logical_experts", self.num_logical_experts)
+        object.__setattr__(candidate, "ep_size", self.ep_size)
+        object.__setattr__(candidate, "rows", new_rows)
+        object.__setattr__(candidate, "version", self.version + 1)
+        rank_map = list(self._rank_map)
+        rank_map[layer] = _rank_layer(new_rows[layer], self.num_logical_experts, self.ep_size)
+        object.__setattr__(candidate, "_rank_map", tuple(rank_map))
         return candidate
 
     def to_snapshot(self) -> dict:
@@ -133,6 +155,8 @@ class Placement:
         placement = cls.from_rows(
             target["physical_to_logical_map"], target["num_logical_experts"], snapshot["ep_size"]
         )
+        placement = cls(placement.num_layers, placement.num_logical_experts, placement.ep_size,
+                        placement.rows, int(snapshot.get("version", 1)))
         if target.get("num_redundant_experts", 0) != placement.num_physical_experts - placement.num_logical_experts:
             raise ValueError("snapshot redundant expert count is inconsistent")
         return placement

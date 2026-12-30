@@ -31,16 +31,38 @@ class EplbController:
                                        decision_us=config.decision_cost_us, collection_us=config.collection_cost_us)
         self.backend, self.workload_key = backend, workload_key
         self.last_snapshot: LoadSnapshot | None = None; self.last_candidate: Candidate | None = None
+        self._snapshot_dirty = True
         self.last_decision_reason = ""
         self.experience = ExperienceStore(Path(run_dir) / "decision_log.jsonl") if run_dir else None
 
     def record(self, *args: Any, **kwargs: Any) -> None:
-        if self.config.enabled: self.collector.record(*args, **kwargs)
+        if self.config.enabled:
+            self.collector.record(*args, **kwargs)
+            self._snapshot_dirty = True
     def snapshot(self) -> LoadSnapshot:
-        self.last_snapshot = self.collector.snapshot(self.config.phase); return self.last_snapshot
+        if self.last_snapshot is None or self._snapshot_dirty:
+            self.last_snapshot = self.collector.snapshot(self.config.phase)
+            self._snapshot_dirty = False
+        return self.last_snapshot
     def decide(self, snapshot: LoadSnapshot | None = None) -> Candidate | None:
         snapshot = snapshot or self.snapshot()
         if snapshot.samples < self.config.min_windows or snapshot.last_step - snapshot.first_step + 1 < self.config.min_windows or not snapshot.logical_by_layer:
+            return None
+        reused = self._reuse_historical_layout()
+        if reused is not None:
+            self.last_candidate = reused
+            self.last_decision_reason = "historical_layout_reused"
+            if self.experience:
+                self.experience.append({
+                    "event": "decision", "accepted": True, "reason": self.last_decision_reason,
+                    "workload_key": self.workload_key,
+                    "current": self.placement.to_snapshot(),
+                    "candidate": reused.placement.to_snapshot(),
+                    "predicted_net_gain_us": reused.evaluation.net_gain_us,
+                })
+            return reused
+        if self._has_negative_history():
+            self.last_decision_reason = "historical_candidate_was_negative"
             return None
         candidate = self.optimizer.best(self.placement, snapshot); self.last_candidate = candidate
         current_layer = max(snapshot.logical_by_layer, key=snapshot.imbalance)
@@ -106,6 +128,49 @@ class EplbController:
             ):
                 return float(record["actual_net_gain_us"])
         return None
+
+    def _matching_outcomes(self) -> list[dict[str, Any]]:
+        if self.experience is None:
+            return []
+        current = self.placement.to_snapshot()
+        return [record for record in self.experience.read()
+                if record.get("event") == "outcome"
+                and record.get("workload_key") == self.workload_key
+                and record.get("current") == current]
+
+    def _has_negative_history(self) -> bool:
+        outcomes = self._matching_outcomes()
+        return bool(outcomes) and float(outcomes[-1].get("actual_net_gain_us", 0.0)) <= 0.0
+
+    def _reuse_historical_layout(self) -> Candidate | None:
+        outcomes = self._matching_outcomes()
+        if not outcomes:
+            return None
+        record = outcomes[-1]
+        if float(record.get("actual_net_gain_us", 0.0)) <= 0.0:
+            return None
+        try:
+            placement = Placement.from_snapshot(record["candidate"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        swaps: list[tuple[int, int]] = []
+        for old_row, new_row in zip(self.placement.rows, placement.rows):
+            old_values = [old for old, new in zip(old_row, new_row) if old != new]
+            new_values = [new for old, new in zip(old_row, new_row) if old != new]
+            swaps.extend(zip(old_values, new_values))
+        if not swaps:
+            return None
+        before_us = float(record.get("actual_before_us", 0.0))
+        after_us = float(record.get("actual_after_us", 0.0))
+        migration_us = float(record.get("actual_migration_us", 0.0))
+        horizon = max(1, int(record.get("effective_steps", self.config.horizon_steps)))
+        from .evaluator import PlacementEstimate, CandidateEvaluation
+        evaluation = CandidateEvaluation(
+            PlacementEstimate({}, {}, before_us, 0.0),
+            PlacementEstimate({}, {}, after_us, migration_us),
+            horizon, horizon * (before_us - after_us), float(record.get("actual_net_gain_us", 0.0)),
+        )
+        return Candidate(placement, evaluation, 0, tuple(swaps))
     def apply_candidate(self, candidate: Candidate | None = None, *, safe_point: bool = False) -> MigrationResult | None:
         candidate = candidate or self.last_candidate
         if candidate is None: return None
@@ -155,6 +220,7 @@ class EplbController:
             self.experience.append({
                 "event": "outcome",
                 "workload_key": self.workload_key,
+                "current": self.placement.to_snapshot(),
                 "candidate": candidate.placement.to_snapshot(),
                 "predicted_net_gain_us": candidate.evaluation.net_gain_us,
                 **value,

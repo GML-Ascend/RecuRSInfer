@@ -11,6 +11,7 @@ The script requires a real Ascend environment and local Qwen4 safetensors.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import statistics
 import sys
@@ -276,6 +277,7 @@ def main() -> None:
     all_results = []
     for index, ratio in enumerate((0.50, 0.55, 0.60, 0.70, 0.80, 0.90)):
         hidden, route, route_weights = make_route(ratio, SEED_BASE + index)
+        route_signature = hashlib.sha1(route.cpu().numpy().tobytes()).hexdigest()[:16]
         base_map = {logical: logical - RANK * 128 for logical in range(RANK * 128, (RANK + 1) * 128)}
         backend_name = os.environ.get("RSI_MOE_BACKEND", "python")
         baseline_runner = lambda: RoutedExpertRunner(hidden, route, route_weights, gate_up, down, base, backend_name)
@@ -319,7 +321,7 @@ def main() -> None:
             table_path = os.environ.get("RSI_EPLB_LATENCY_TABLE")
             latency_table = HardwareLatencyTable.read(table_path) if table_path else None
             controller = EplbController(config, placement=base, profile=profile,
-                                        workload_key=f"phase3-layer-{TOKENS}-{ratio:.2f}",
+                                        workload_key=f"phase3-layer-{TOKENS}-{ratio:.2f}-{route_signature}",
                                         latency_table=latency_table, run_dir=OUT.parent)
             route_cpu = route.cpu().tolist()
             source_counts = []

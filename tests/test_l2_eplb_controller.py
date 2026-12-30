@@ -67,6 +67,24 @@ class ControllerTest(unittest.TestCase):
             self.assertIsNone(second)
             self.assertEqual(controller.last_decision_reason, "historical_candidate_was_negative")
 
+    def test_positive_history_reuses_layout_without_search(self):
+        config = EplbConfig(num_layers=1, num_logical_experts=4, ep_size=2, enabled=True, min_windows=1)
+        with tempfile.TemporaryDirectory() as directory:
+            first = EplbController(config, backend=InMemoryMigrationBackend(), run_dir=directory, workload_key="reuse")
+            first.record(0, 0, [10, 9, 8, 7], step=0)
+            first.record(0, 1, [0, 0, 6, 5], step=0)
+            candidate = first.decide()
+            first.record_outcome(candidate, actual_before_us=1000, actual_after_us=900,
+                                 actual_migration_us=100, effective_steps=4, kept=True)
+
+            second = EplbController(config, backend=InMemoryMigrationBackend(), run_dir=directory, workload_key="reuse")
+            second.record(0, 0, [10, 9, 8, 7], step=0)
+            second.record(0, 1, [0, 0, 6, 5], step=0)
+            reused = second.decide()
+            self.assertIsNotNone(reused)
+            self.assertEqual(second.last_decision_reason, "historical_layout_reused")
+            self.assertEqual(reused.placement, candidate.placement)
+
 
 if __name__ == "__main__":
     unittest.main()
