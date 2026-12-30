@@ -193,3 +193,6 @@ class DualEMATinyLFUEvictor:
 
     def remove(self, key):
         self._entries.pop(key, None)
+
+    def __len__(self):
+        return len(self._entries)

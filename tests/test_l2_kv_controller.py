@@ -95,3 +95,13 @@ class KVPrefixControllerTests(TestCase):
             {"seqs": 16, "budget": 8192, "reserve": 0.0, "planner": "experience"}, 4, 84
         )
         self.assertGreater(h_elev["watermark"], 0)
+
+
+    def test_controller_dual_ema_evictor_protects_hot_prefixes(self):
+        ctrl = KVPrefixController()
+        for _ in range(6):
+            ctrl.record_prefix_access("hot_tenant", cost_weight=2.0)
+        ctrl.record_prefix_access("cold_oneoff", cost_weight=1.0)
+        victims = ctrl.evict_cold_prefixes(["hot_tenant", "cold_oneoff"], count=1)
+        self.assertEqual(victims, ["cold_oneoff"])
+        self.assertEqual(ctrl.snapshot()["evictor_entries"], 2)

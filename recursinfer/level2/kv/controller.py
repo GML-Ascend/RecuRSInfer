@@ -2,7 +2,7 @@
 
 from ...records import check
 from .prefix_gate import PrefixDPIndex, ShortPrefixGate
-from .retention import RetentionAdvice, retention_advice
+from .retention import DualEMATinyLFUEvictor, RetentionAdvice, retention_advice
 
 
 class KVPrefixController:
@@ -48,6 +48,7 @@ class KVPrefixController:
             ttl_s=ttl_s,
         )
         self.dp_index = PrefixDPIndex(stride=dp_stride, min_prefix=dp_min_prefix)
+        self.evictor = DualEMATinyLFUEvictor()
         self.pressure = "normal"
         self.advice = RetentionAdvice(
             pressure="normal",
@@ -142,6 +143,14 @@ class KVPrefixController:
             return False
         return self.gate.allow(token_ids, junction, request_id=request_id, now=now)
 
+    def record_prefix_access(self, key, cost_weight=1.0):
+        """Record a prefix/block access in the Dual-EMA + TinyLFU residency evictor."""
+        return self.evictor.touch(key, cost_weight=cost_weight)
+
+    def evict_cold_prefixes(self, candidates, count=1, active=(), protected=()):
+        """Select coldest unpinned prefix keys via two-pass Dual-EMA + TinyLFU eviction."""
+        return self.evictor.select_victims(candidates, count=count, active=active, protected=protected)
+
     def select_dp(self, token_ids, loads, kv_usages=None, now=None):
         """Route a request across DP ranks using live prefix affinity and load/KV guards."""
         return self.dp_index.select_dp(
@@ -230,4 +239,5 @@ class KVPrefixController:
             "expert_miss_rate": self.expert_miss_rate,
             "throttle_prefill": self.pressure == "critical",
             "gate_stats": dict(self.gate.stats),
+            "evictor_entries": len(self.evictor),
         }
